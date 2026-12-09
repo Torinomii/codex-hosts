@@ -48,9 +48,7 @@
 最快的方式是让 Codex 安装。把以下内容粘贴给 Codex：
 
 ```text
-从 https://github.com/Torinomii/codex-hosts/releases/latest 安装 codex-hosts 的最新发布版：下载 codex-hosts-windows-x86_64.zip 和 codex-hosts-windows-x86_64.zip.sha256，校验和不一致就停止。
-先问我要安装到哪个目录，并告诉我已安装的 Skill 会链接到该目录，因此之后不能移动它。把 ZIP 解压到那里并运行 install-local-skill.ps1 -ReleasePackage；替换旧安装前先让我确认。
-确认已安装的 Skill 目录是指向解压目录下 skill/codex-hosts 的符号链接。在 config.toml 的 [mcp_servers.codex-hosts] 中，将 command 设为已安装 Skill 内 bin/codex-hosts.exe 的绝对路径，并设置 args = ["--mcp"]、startup_timeout_sec = 20 和 tool_timeout_sec = 86400。
+从 https://github.com/Torinomii/codex-hosts/releases/latest 安装最新版 codex-hosts 并校验 .sha256。先问我要安装到哪个固定目录，解压后运行 pwsh -NoProfile -File .\install-local-skill.ps1 -ReleasePackage -NonInteractive -Install（覆盖旧安装前先问我再加 -ReplaceExisting，失败时不要改用复制），再按包内 skill/codex-hosts/references/setup.md 注册 MCP 服务器。
 ```
 
 Codex 会下载并校验最新 Release、安装到你选择的位置并注册 MCP 服务器，全程无需编译。

@@ -48,9 +48,7 @@ Codex 向けの Windows SSH / Telnet ホスト管理ツール兼 MCP サーバ�
 最も手早いのは Codex に依頼する方法です。次の内容を Codex に貼り付けてください。
 
 ```text
-https://github.com/Torinomii/codex-hosts/releases/latest から codex-hosts の最新リリースをインストールしてください。codex-hosts-windows-x86_64.zip と codex-hosts-windows-x86_64.zip.sha256 をダウンロードし、チェックサムが一致しなければ中止してください。
-インストール先のディレクトリを私に尋ね、インストールされた Skill がそこへリンクするため移動してはいけないことを伝えてください。ZIP をそこに展開して install-local-skill.ps1 -ReleasePackage を実行し、以前のインストールを置き換える前に私に確認してください。
-インストールされたスキルのディレクトリが、展開したパッケージの skill/codex-hosts へのシンボリックリンクであることを確認してください。config.toml の [mcp_servers.codex-hosts] に、そのスキル内の bin/codex-hosts.exe の絶対パスを command として登録し、args = ["--mcp"]、startup_timeout_sec = 20、tool_timeout_sec = 86400 を設定してください。
+https://github.com/Torinomii/codex-hosts/releases/latest から最新版の codex-hosts をインストールし、.sha256 を検証してください。まず固定のインストール先フォルダーを私に尋ね、そこへ展開して pwsh -NoProfile -File .\install-local-skill.ps1 -ReleasePackage -NonInteractive -Install を実行し（既存の置き換え前に確認してから -ReplaceExisting を使用、シンボリックリンク失敗時はコピーにフォールバックしない）、パッケージ内の skill/codex-hosts/references/setup.md に従って MCP サーバーを登録してください。
 ```
 
 Codex が最新 Release をダウンロード・検証して配置し、コンパイルなしで MCP サーバーを登録します。

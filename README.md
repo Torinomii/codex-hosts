@@ -48,9 +48,7 @@ A Windows SSH / Telnet host manager and MCP server for Codex. Save hosts once—
 The quickest way is to ask Codex. Paste this into Codex:
 
 ```text
-Install the latest release of codex-hosts from https://github.com/Torinomii/codex-hosts/releases/latest: download codex-hosts-windows-x86_64.zip and codex-hosts-windows-x86_64.zip.sha256, and stop if the checksum does not match.
-Ask me which directory to install it in, and tell me it must stay in place because the installed Skill links to it. Extract the ZIP there and run install-local-skill.ps1 -ReleasePackage; ask me before replacing an earlier installation.
-Confirm that the installed Skill directory links to skill/codex-hosts in the extracted package. In config.toml, register the absolute path to bin/codex-hosts.exe inside the installed Skill under [mcp_servers.codex-hosts], with args = ["--mcp"], startup_timeout_sec = 20 and tool_timeout_sec = 86400.
+Install the latest release of codex-hosts from https://github.com/Torinomii/codex-hosts/releases/latest (verify .sha256). Ask me for a permanent install folder first, extract there, run pwsh -NoProfile -File .\install-local-skill.ps1 -ReleasePackage -NonInteractive -Install (ask before -ReplaceExisting; no copy fallback), then register the MCP server per skill/codex-hosts/references/setup.md.
 ```
 
 Codex downloads and verifies the latest Release, installs it where you choose, and registers the MCP server without compiling.
