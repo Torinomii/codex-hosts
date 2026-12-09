@@ -164,6 +164,26 @@ impl HostsApp {
     }
 
     pub(super) fn any_dialog_open(&self) -> bool {
+        self.host_dialog_open() || self.file_transfer.is_some() || self.tunnels_window.open
+    }
+
+    pub(super) fn has_blocking_modal(&self) -> bool {
+        self.host_dialog_open()
+            || self
+                .temporary
+                .as_ref()
+                .is_some_and(crate::temporary_secrets::SecretsApp::has_blocking_modal)
+    }
+
+    pub(super) fn shortcuts_blocked(&self) -> bool {
+        self.host_dialog_open()
+            || self
+                .temporary
+                .as_ref()
+                .is_some_and(crate::temporary_secrets::SecretsApp::has_modal_or_window)
+    }
+
+    fn host_dialog_open(&self) -> bool {
         self.fingerprint_prompt.is_some()
             || self.fido_setup_prompt.is_some()
             || self.import_window_open
@@ -292,9 +312,14 @@ impl HostsApp {
                     ui.add(
                         egui::Label::new(RichText::new(&identity.public_key).monospace()).wrap(),
                     );
-                    if ui.button(catalog.text("copy_public_key")).clicked() {
-                        ui.ctx().copy_text(identity.public_key.clone());
-                    }
+                    super::theme::copy_button(
+                        ui,
+                        catalog,
+                        "copy_public_key",
+                        egui::Id::new("fido_copy_public_key"),
+                        Some(&identity.public_key),
+                        false,
+                    );
                 }
                 ui.add_space(16.0);
                 let mut close = false;
@@ -594,15 +619,17 @@ impl HostsApp {
         if !self.batch_delete_prompt {
             return;
         }
-        let count = self.batch_selected.len().to_string();
+        let (count, vault) = self
+            .store
+            .served_hosts()
+            .filter(|host| self.batch_selected.contains(&host.id))
+            .fold((0, false), |(count, vault), host| {
+                (count + 1, vault || host.is_vault_host())
+            });
+        let count = count.to_string();
         let catalog = &self.catalog;
         let mut message = catalog.format("batch_delete_message", &[("count", count.as_str())]);
-        if self
-            .store
-            .hosts
-            .iter()
-            .any(|host| self.batch_selected.contains(&host.id) && host.is_vault_host())
-        {
+        if vault {
             message = format!("{message} {}", catalog.text("batch_delete_vault_note"));
         }
         let choice = confirm_dialog(

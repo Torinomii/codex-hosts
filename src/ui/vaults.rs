@@ -182,9 +182,36 @@ pub(super) struct LiveVaults {
     /// Opened only when the job touches Bitwarden.
     bitwarden: Option<BitwardenBackend>,
     onepassword: OnePasswordBackend,
+    onepassword_result: Option<Result<(), &'static str>>,
 }
 
 impl LiveVaults {
+    pub(super) fn onepassword_result(&self) -> Option<Result<(), &'static str>> {
+        self.onepassword_result
+    }
+
+    fn with_provider<T>(
+        &mut self,
+        provider: VaultProvider,
+        work: impl FnOnce(&mut dyn VaultBackend) -> JobResult<T>,
+    ) -> JobResult<T> {
+        let result = work(self.backend(provider)?);
+        if provider == VaultProvider::OnePassword {
+            let status = match &result {
+                Ok(_) | Err(JobError::Conflict | JobError::Problem(_)) => Ok(()),
+                Err(JobError::Remote(error)) => Err(error.code),
+                Err(_) => Err("ONEPASSWORD_UNAVAILABLE"),
+            };
+            if self
+                .onepassword_result
+                .is_none_or(|previous| previous.is_ok())
+            {
+                self.onepassword_result = Some(status);
+            }
+        }
+        result
+    }
+
     /// The backend of `provider`; one the job did not open reads as locked.
     fn backend(&mut self, provider: VaultProvider) -> JobResult<&mut dyn VaultBackend> {
         match provider {
@@ -200,22 +227,22 @@ impl LiveVaults {
 impl Vaults for LiveVaults {
     fn read_password(&mut self, host: &HostProfile) -> JobResult<Option<Zeroizing<String>>> {
         match host.vault_provider() {
-            Some(provider) => self.backend(provider)?.read_password(host),
+            Some(provider) => self.with_provider(provider, |backend| backend.read_password(host)),
             None => Ok(None),
         }
     }
 
     fn list(&mut self, provider: VaultProvider) -> JobResult<Vec<(ItemKey, HostFacts)>> {
-        self.backend(provider)?.list()
+        self.with_provider(provider, |backend| backend.list())
     }
 
     fn save(&mut self, write: HostWrite) -> JobResult<(ItemKey, HostFacts)> {
-        self.backend(write.provider)?.save(write)
+        self.with_provider(write.provider, |backend| backend.save(write))
     }
 
     fn remove(&mut self, host: &HostProfile) -> JobResult<()> {
         match host.vault_provider() {
-            Some(provider) => self.backend(provider)?.remove(host),
+            Some(provider) => self.with_provider(provider, |backend| backend.remove(host)),
             None => Ok(()),
         }
     }
@@ -243,6 +270,7 @@ impl VaultAccess {
         let mut vaults = LiveVaults {
             bitwarden: None,
             onepassword: OnePasswordBackend,
+            onepassword_result: None,
         };
         if providers.contains(&VaultProvider::Bitwarden) {
             let account = Account::from_settings(&self.settings)
@@ -324,6 +352,7 @@ mod tests {
         let mut vaults = LiveVaults {
             bitwarden: None,
             onepassword: OnePasswordBackend,
+            onepassword_result: None,
         };
         let write = HostWrite {
             provider: VaultProvider::Bitwarden,

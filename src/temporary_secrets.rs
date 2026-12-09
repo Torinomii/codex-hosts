@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::activity::{
+    ActivityEntry, CallCategory, EventTime, NormalCallEvent, collect_repaint, format_event_time,
+    format_full_timestamp, is_active, single_line, status_tone, valid_call_status,
+};
 use crate::i18n::Catalog;
 
 #[cfg(windows)]
@@ -22,6 +26,7 @@ mod ipc;
 const MAX_FIELDS: usize = 64;
 const MAX_VALUE_BYTES: usize = 32 * 1024;
 const MAX_OPERATIONS: usize = 16;
+const MAX_NORMAL_EVENTS: usize = 64;
 const APPROVAL_LIFETIME: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -47,6 +52,7 @@ pub enum Request {
     },
     #[serde(rename = "manual_clear_execute", alias = "execute")]
     Execute(Execution),
+    RecordCall(NormalCallEvent),
     ReviewSsh {
         id: Uuid,
         review: crate::approval::Review,
@@ -151,6 +157,7 @@ impl Field {
     fn clear(&mut self) {
         self.draft = Zeroizing::new(String::new());
         self.value = None;
+        audit_fields("field_cleared", std::slice::from_ref(&self.name));
     }
     fn save(&mut self) -> Result<(), &'static str> {
         if self.draft.is_empty() || self.draft.len() > MAX_VALUE_BYTES || self.draft.contains('\0')
@@ -161,6 +168,7 @@ impl Field {
             &mut self.draft,
             Zeroizing::new(String::new()),
         ));
+        audit_fields("field_saved", std::slice::from_ref(&self.name));
         Ok(())
     }
 }
@@ -219,6 +227,7 @@ impl Vault {
                 });
             }
         }
+        audit_fields("fields_declared", names);
         Ok(())
     }
     /// Sets the window-wide default and every field's switch to `on`.
@@ -314,12 +323,84 @@ struct Operation {
     result: OperationStatus,
     execution: Execution,
     expires: Instant,
+    executed_at: EventTime,
+    sequence: u64,
+}
+
+impl Operation {
+    fn mark_decision(&mut self, status: &str, sequence: &mut u64) {
+        self.result.status = status.into();
+        self.executed_at = EventTime::now();
+        self.sequence = next_sequence(sequence);
+    }
+}
+
+fn audit_fields(event: &'static str, fields: &[String]) {
+    crate::logging::record("temp_secret", event, || {
+        crate::logging::Fields {
+            status: Some("completed"),
+            ..Default::default()
+        }
+        .with_metrics(serde_json::json!({"field_count": fields.len(), "field_names": fields}))
+    });
+}
+
+fn audit_operation(
+    operation: &Operation,
+    event: &'static str,
+    status: &str,
+    elapsed: Duration,
+    error_code: Option<&str>,
+) {
+    audit_execution(
+        &operation.execution,
+        &operation.result,
+        event,
+        status,
+        Some(elapsed),
+        error_code,
+    );
+}
+
+fn audit_execution(
+    execution: &Execution,
+    result: &OperationStatus,
+    event: &'static str,
+    status: &str,
+    elapsed: Option<Duration>,
+    error_code: Option<&str>,
+) {
+    crate::logging::record("temp_secret", event, || {
+        let fields: std::collections::BTreeSet<_> = execution.env.values().collect();
+        crate::logging::Fields {
+            call_id: Some(result.id),
+            status: Some(status),
+            error_code,
+            duration_ms: elapsed.map(crate::logging::ms),
+            ..Default::default()
+        }
+        .with_metrics(serde_json::json!({
+            "program": program_name(execution),
+            "field_count": fields.len(), "field_names": fields,
+            "exit_code": result.exit_code,
+        }))
+    });
+}
+
+struct NormalCallRecord {
+    event: NormalCallEvent,
+    at: EventTime,
+    sequence: u64,
+}
+
+fn next_sequence(sequence: &mut u64) -> u64 {
+    *sequence += 1;
+    *sequence
 }
 
 /// The program's file name, which the overview shows instead of its path.
-fn program_name(operation: &Operation) -> String {
-    operation
-        .execution
+fn program_name(execution: &Execution) -> String {
+    execution
         .program
         .file_name()
         .unwrap_or_default()
@@ -332,7 +413,7 @@ fn operation_summary(catalog: &Catalog, operation: &Operation) -> String {
     let mut message = catalog.format(
         "temp_result",
         &[
-            ("program", &program_name(operation)),
+            ("program", &program_name(&operation.execution)),
             (
                 "status",
                 catalog.text(&format!("temp_op_{}", operation.result.status)),
@@ -346,16 +427,6 @@ fn operation_summary(catalog: &Catalog, operation: &Operation) -> String {
         ));
     }
     message
-}
-
-fn status_tone(status: &str) -> crate::approval_ui::Tone {
-    use crate::approval_ui::Tone;
-    match status {
-        "completed" => Tone::Success,
-        "pending" | "queued" | "running" => Tone::Info,
-        "cancelled" | "expired" => Tone::Warning,
-        _ => Tone::Error,
-    }
 }
 
 pub(super) struct Envelope {
@@ -385,10 +456,28 @@ fn run_child(
     environment: Vec<(String, Zeroizing<String>)>,
     cancel: &AtomicBool,
 ) -> OperationStatus {
-    let outcome = |status: &str, exit_code| OperationStatus {
-        id,
-        status: status.into(),
-        exit_code,
+    let started = crate::logging::is_enabled().then(Instant::now);
+    let outcome = |status: &str, exit_code| {
+        let result = OperationStatus {
+            id,
+            status: status.into(),
+            exit_code,
+        };
+        let (audit_status, code) = match status {
+            "completed" => ("completed", None),
+            "cancelled" => ("cancelled", None),
+            "timed_out" => ("failed", Some("TIMEOUT")),
+            _ => ("failed", None),
+        };
+        audit_execution(
+            &execution,
+            &result,
+            "temp_run_finished",
+            audit_status,
+            started.map(|start| start.elapsed()),
+            code,
+        );
+        result
     };
     if cancel.load(Ordering::Relaxed) {
         return outcome("cancelled", None);
@@ -462,6 +551,9 @@ pub(crate) struct SecretsApp {
     pub(crate) visible: bool,
     restore_requested: bool,
     operations: VecDeque<Operation>,
+    normal_events: VecDeque<NormalCallRecord>,
+    activity_seq: u64,
+    cleared_before_seq: u64,
     running: Option<Running>,
     new_name: String,
     delete_all_prompt: Option<Vec<String>>,
@@ -480,6 +572,8 @@ pub(crate) struct SecretsApp {
     approval_off_prompt: bool,
     /// A changed window-wide switch the main window has yet to save.
     approval_default_change: Option<bool>,
+    /// Suppress bottom-right toasts while a bottom-right status popover is open.
+    suppress_toasts: bool,
 }
 
 impl SecretsApp {
@@ -500,17 +594,29 @@ impl SecretsApp {
             Request::Clear { .. } => {
                 return Response::error(self.session, "SECRET_CLEAR_UI_ONLY");
             }
+            Request::RecordCall(event) => {
+                let id = event.id;
+                self.record_call(event);
+                return self.approval_response(id, "ok");
+            }
             Request::ReviewSsh { id, review } => {
+                let event = review.activity(id);
                 let status = self.ssh_approvals.submit(id, review);
+                self.sync_approval_activity();
+                if status == "pending" {
+                    self.record_call(event);
+                }
                 self.restore_requested |= status == "pending";
                 return self.approval_response(id, status);
             }
             Request::TakeSshApproval { id } => {
                 let status = self.ssh_approvals.take(id);
+                self.sync_approval_activity();
                 return self.approval_response(id, status);
             }
             Request::CancelSshApproval { id } => {
                 self.ssh_approvals.cancel(id);
+                self.sync_approval_activity();
                 return self.approval_response(id, "cancelled");
             }
             Request::UnlockBitwarden { id } => {
@@ -583,6 +689,8 @@ impl SecretsApp {
                         },
                         execution,
                         expires: Instant::now() + APPROVAL_LIFETIME,
+                        executed_at: EventTime::now(),
+                        sequence: next_sequence(&mut self.activity_seq),
                     });
                     operation_id = Some(id);
                     self.start_queued();
@@ -590,6 +698,7 @@ impl SecretsApp {
                 }
             },
             Request::Clear { .. }
+            | Request::RecordCall(_)
             | Request::ReviewSsh { .. }
             | Request::TakeSshApproval { .. }
             | Request::CancelSshApproval { .. }
@@ -604,6 +713,133 @@ impl SecretsApp {
         response.operation_id = operation_id;
         response
     }
+
+    fn record_call(&mut self, mut event: NormalCallEvent) {
+        if !valid_call_status(&event.status) {
+            return;
+        }
+        event.sanitize();
+        if let Some(record) = self
+            .normal_events
+            .iter_mut()
+            .find(|record| record.event.id == event.id)
+        {
+            let was_pending = record.event.status == "pending";
+            let was_active = is_active(&record.event.status);
+            let started = was_active
+                && record.event.tool == "ssh"
+                && event.tool != "ssh"
+                && event.status == "running";
+            record.event.merge(event);
+            if started || (was_pending && record.event.status != "pending") {
+                record.at = EventTime::now();
+                record.sequence = next_sequence(&mut self.activity_seq);
+            } else if was_active && !is_active(&record.event.status) {
+                record.sequence = next_sequence(&mut self.activity_seq);
+            }
+            return;
+        }
+        if self.normal_events.len() >= MAX_NORMAL_EVENTS {
+            let oldest_finished = self
+                .normal_events
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| !is_active(&record.event.status))
+                .min_by_key(|(_, record)| record.sequence)
+                .map_or(0, |(index, _)| index);
+            self.normal_events.remove(oldest_finished);
+        }
+        self.normal_events.push_back(NormalCallRecord {
+            event,
+            at: EventTime::now(),
+            sequence: next_sequence(&mut self.activity_seq),
+        });
+    }
+
+    fn sync_approval_activity(&mut self) {
+        for (id, status) in self.ssh_approvals.take_activity_decisions() {
+            if self
+                .normal_events
+                .iter()
+                .any(|record| record.event.id == id)
+            {
+                let mut update = NormalCallEvent::new(id, "ssh", [], "");
+                update.status = if status == "approved" {
+                    "running"
+                } else {
+                    status
+                }
+                .into();
+                self.record_call(update);
+            }
+        }
+    }
+
+    pub(crate) fn activity_entries(&self) -> Vec<ActivityEntry> {
+        let visible = |sequence, status| sequence > self.cleared_before_seq || is_active(status);
+        let normal = self
+            .normal_events
+            .iter()
+            .filter(|record| visible(record.sequence, &record.event.status))
+            .map(|record| {
+                let event = &record.event;
+                ActivityEntry {
+                    id: event.id,
+                    at: record.at,
+                    sequence: record.sequence,
+                    category: CallCategory::Normal,
+                    tool: event.tool.clone(),
+                    hosts: event.hosts.clone(),
+                    host_count: event.host_count,
+                    summary: event.summary.clone(),
+                    status: event.status.clone(),
+                    exit_code: event.exit_code,
+                    error_code: event.error_code.clone(),
+                    detail: event.detail.clone(),
+                }
+            });
+        let temporary = self
+            .operations
+            .iter()
+            .filter(|operation| visible(operation.sequence, &operation.result.status))
+            .map(|operation| ActivityEntry {
+                id: operation.result.id,
+                at: operation.executed_at,
+                sequence: operation.sequence,
+                category: CallCategory::TemporarySecret,
+                tool: single_line(&program_name(&operation.execution)),
+                hosts: Vec::new(),
+                host_count: 0,
+                summary: String::new(),
+                status: operation.result.status.clone(),
+                exit_code: operation.result.exit_code,
+                error_code: None,
+                detail: None,
+            });
+        let mut entries = normal.chain(temporary).collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|entry| std::cmp::Reverse((entry.at.instant, entry.sequence)));
+        entries
+    }
+
+    pub(crate) fn has_clearable_activity(&self) -> bool {
+        self.normal_events.iter().any(|record| {
+            record.sequence > self.cleared_before_seq && !is_active(&record.event.status)
+        }) || self.operations.iter().any(|operation| {
+            operation.sequence > self.cleared_before_seq && !is_active(&operation.result.status)
+        })
+    }
+
+    pub(crate) fn clear_completed_activity(&mut self) {
+        self.cleared_before_seq = self.activity_seq;
+    }
+
+    pub(crate) fn stop_temporary_operation(&mut self, id: Uuid) {
+        if let Some(running) = &self.running
+            && running.id == id
+        {
+            running.cancel.store(true, Ordering::Relaxed);
+        }
+    }
     /// The saved window-wide Call approval switch, before any field exists.
     pub(crate) fn set_approval_default(&mut self, on: bool) {
         self.vault.set_all_approval(on);
@@ -617,9 +853,17 @@ impl SecretsApp {
 
     /// Applies the window-wide switch to every field and later fields.
     fn apply_approval_default(&mut self, on: bool) {
+        let changed = self
+            .vault
+            .fields
+            .iter()
+            .any(|field| field.requires_approval != on);
         self.vault.set_all_approval(on);
         self.approval_default_change = Some(on);
-        self.record_input_status("ok");
+        self.input_status = "ok";
+        if changed {
+            self.cancel_pending();
+        }
     }
 
     /// The Bitwarden unlock prompt a tool call is waiting on, if any.
@@ -638,6 +882,7 @@ impl SecretsApp {
     pub(crate) fn finish_approval_unlock(&mut self, result: Result<(), String>) {
         let catalog = self.catalog.clone();
         self.ssh_approvals.finish_unlock(result, &catalog);
+        self.sync_approval_activity();
     }
 
     /// The window's answer to an unlock prompt: `unlocked` or `cancelled`.
@@ -675,7 +920,14 @@ impl SecretsApp {
         let mut count = 0;
         for operation in &mut self.operations {
             if matches!(operation.result.status.as_str(), "pending" | "queued") {
-                operation.result.status = "cancelled".into();
+                audit_operation(
+                    operation,
+                    "temp_run_decision",
+                    "cancelled",
+                    operation.executed_at.instant.elapsed(),
+                    None,
+                );
+                operation.mark_decision("cancelled", &mut self.activity_seq);
                 count += 1;
             }
         }
@@ -691,7 +943,14 @@ impl SecretsApp {
         let mut count = 0;
         for operation in &mut self.operations {
             if operation.result.status == "pending" && Instant::now() >= operation.expires {
-                operation.result.status = "expired".into();
+                audit_operation(
+                    operation,
+                    "temp_run_decision",
+                    "expired",
+                    operation.executed_at.instant.elapsed(),
+                    None,
+                );
+                operation.mark_decision("expired", &mut self.activity_seq);
                 count += 1;
             }
         }
@@ -712,6 +971,7 @@ impl SecretsApp {
     }
     fn poll(&mut self) {
         self.ssh_approvals.expire();
+        self.sync_approval_activity();
         self.bitwarden_unlocks.expire();
         if let Some(running) = &self.running {
             let result = match running.result.try_recv() {
@@ -731,6 +991,16 @@ impl SecretsApp {
                     .find(|o| o.result.id == result.id)
                 {
                     operation.result = result;
+                    operation.sequence = next_sequence(&mut self.activity_seq);
+                    if operation.result.status == "worker_failed" {
+                        audit_operation(
+                            operation,
+                            "temp_run_finished",
+                            "failed",
+                            operation.executed_at.instant.elapsed(),
+                            None,
+                        );
+                    }
                 }
                 self.running = None;
                 self.result_feedback(id);
@@ -741,7 +1011,7 @@ impl SecretsApp {
             let Ok(envelope) = self.inbox.try_recv() else {
                 break;
             };
-            if !envelope.reply.is_closed() {
+            if !envelope.reply.is_closed() || matches!(&envelope.request, Request::RecordCall(_)) {
                 let response = self.handle(envelope.request);
                 let _ = envelope.reply.send(response);
             }
@@ -787,7 +1057,14 @@ impl SecretsApp {
                 .iter_mut()
                 .find(|o| o.result.id == id)
                 .expect("validated pending operation");
-            operation.result.status = "cancelled".into();
+            audit_operation(
+                operation,
+                "temp_run_decision",
+                "rejected",
+                operation.executed_at.instant.elapsed(),
+                None,
+            );
+            operation.mark_decision("cancelled", &mut self.activity_seq);
             self.feedback.set_tone(
                 self.catalog.format(
                     "temp_decided",
@@ -816,10 +1093,29 @@ impl SecretsApp {
         }) else {
             return;
         };
+        audit_operation(
+            operation,
+            "temp_run_decision",
+            if operation.result.status == "pending" {
+                "approved"
+            } else {
+                "not_required"
+            },
+            operation.executed_at.instant.elapsed(),
+            None,
+        );
+        operation.mark_decision("running", &mut self.activity_seq);
         let environment = match self.vault.environment(&operation.execution) {
             Ok(environment) => environment,
-            Err(_) => {
+            Err(code) => {
                 operation.result.status = "secret_missing".into();
+                audit_operation(
+                    operation,
+                    "temp_run_finished",
+                    "failed",
+                    operation.executed_at.instant.elapsed(),
+                    Some(code),
+                );
                 return;
             }
         };
@@ -832,7 +1128,6 @@ impl SecretsApp {
             let _ = sender.send(run_child(id, execution, environment, &flag));
             context.request_repaint();
         });
-        operation.result.status = "running".into();
         self.running = Some(Running {
             id,
             cancel,
@@ -858,6 +1153,9 @@ impl SecretsApp {
             visible: false,
             restore_requested: false,
             operations: VecDeque::new(),
+            normal_events: VecDeque::new(),
+            activity_seq: 0,
+            cleared_before_seq: 0,
             running: None,
             new_name: String::new(),
             delete_all_prompt: None,
@@ -873,6 +1171,7 @@ impl SecretsApp {
             history_open: false,
             approval_off_prompt: false,
             approval_default_change: None,
+            suppress_toasts: false,
         })
     }
     pub(crate) fn logic(&mut self, context: &egui::Context) -> bool {
@@ -888,6 +1187,22 @@ impl SecretsApp {
         }
         std::mem::take(&mut self.restore_requested)
     }
+    pub(crate) fn set_suppress_toasts(&mut self, suppress: bool) {
+        self.suppress_toasts = suppress;
+    }
+
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.ssh_approvals.pending()
+            || self.bitwarden_unlocks.pending().is_some()
+            || self.operations.iter().any(|o| o.result.status == "pending")
+            || self.delete_all_prompt.is_some()
+            || self.approval_off_prompt
+    }
+
+    pub(crate) fn has_modal_or_window(&self) -> bool {
+        self.visible || self.has_blocking_modal()
+    }
+
     pub(crate) fn show(&mut self, context: &egui::Context, catalog: &Catalog) {
         self.catalog = catalog.clone();
         self.expire_pending();
@@ -904,8 +1219,13 @@ impl SecretsApp {
                 .set(self.catalog.text("approval_detail_invalid").to_owned());
         }
         if !self.visible {
-            self.ssh_approvals.show(context, catalog);
-            if !self.ssh_approvals.pending() {
+            self.ssh_approvals
+                .show_with_toast(context, catalog, !self.suppress_toasts);
+            self.sync_approval_activity();
+            if !self.suppress_toasts
+                && !self.ssh_approvals.pending()
+                && !self.ssh_approvals.has_toast()
+            {
                 self.feedback.show(context, "temporary_feedback");
             }
             return;
@@ -950,6 +1270,7 @@ impl SecretsApp {
                 context.input(|input| input.time) + crate::approval_ui::ARM_SECONDS;
         }
         self.ssh_approvals.show(context, catalog);
+        self.sync_approval_activity();
         if !ssh_pending {
             self.show_delete_all(context);
             self.show_approval_off(context);
@@ -1504,7 +1825,9 @@ impl SecretsApp {
 
     /// The kept runs, newest first, unfolded above the activity bar.
     fn history(&mut self, ui: &mut egui::Ui) {
-        let mut stop = false;
+        let mut stop = None;
+        let mut next_repaint = None;
+        let now = EventTime::now();
         ui.add_space(4.0);
         let frame = egui::Frame::new()
             .fill(crate::ui::theme::section_fill(ui.visuals()))
@@ -1532,26 +1855,69 @@ impl SecretsApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for operation in self.operations.iter().rev() {
-                            ui.horizontal(|ui| {
+                            let (time, delay) = format_event_time(
+                                operation.executed_at,
+                                now.instant,
+                                now.wall.date(),
+                                &self.catalog,
+                            );
+                            let row = ui.horizontal(|ui| {
                                 let tone = status_tone(&operation.result.status);
                                 ui.label(egui::RichText::new("●").color(tone.color(ui.visuals())));
-                                if operation.result.status == "running"
-                                    && ui.small_button(self.catalog.text("temp_stop")).clicked()
-                                {
-                                    stop = true;
-                                }
-                                ui.add(
-                                    egui::Label::new(operation_summary(&self.catalog, operation))
-                                        .truncate(),
-                                )
-                                .on_hover_text(operation.execution.program.display().to_string());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(time).weak().monospace().small(),
+                                        )
+                                        .on_hover_text(
+                                            format_full_timestamp(operation.executed_at.wall),
+                                        );
+                                        if operation.result.status == "running"
+                                            && ui
+                                                .small_button(self.catalog.text("temp_stop"))
+                                                .clicked()
+                                        {
+                                            stop = Some(operation.result.id);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(operation_summary(
+                                                        &self.catalog,
+                                                        operation,
+                                                    ))
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(
+                                                    operation
+                                                        .execution
+                                                        .program
+                                                        .display()
+                                                        .to_string(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
                             });
+                            if ui.is_rect_visible(row.response.rect) {
+                                collect_repaint(
+                                    &mut next_repaint,
+                                    delay,
+                                    is_active(&operation.result.status),
+                                );
+                            }
                         }
                     });
             });
         });
-        if stop && let Some(running) = &self.running {
-            running.cancel.store(true, Ordering::Relaxed);
+        if let Some(id) = stop {
+            self.stop_temporary_operation(id);
+        }
+        if let Some(delay) = next_repaint {
+            ui.ctx().request_repaint_after(delay);
         }
     }
 }
@@ -1617,6 +1983,17 @@ pub(crate) fn request_gui(request: Request) -> Result<Response, &'static str> {
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+pub(crate) fn report_call_activity(event: NormalCallEvent) {
+    #[cfg(windows)]
+    {
+        let mut event = event;
+        event.sanitize();
+        let _ = ipc::discover_with_timeout(Request::RecordCall(event), Duration::from_millis(200));
+    }
+    #[cfg(not(windows))]
+    let _ = event;
 }
 
 /// Starts the tray holder outside the caller's job object, so a window first
@@ -1691,7 +2068,7 @@ pub fn call(session: Uuid, request: Request) -> Result<Response, &'static str> {
 }
 
 #[cfg(all(test, windows))]
-pub(crate) use tests::app as isolated_test_app;
+pub(crate) use tests::{add_test_activity, add_test_pending_approval, app as isolated_test_app};
 
 #[cfg(test)]
 mod tests {
@@ -1886,6 +2263,9 @@ mod tests {
             visible: false,
             restore_requested: false,
             operations: VecDeque::new(),
+            normal_events: VecDeque::new(),
+            activity_seq: 0,
+            cleared_before_seq: 0,
             running: None,
             new_name: String::new(),
             delete_all_prompt: None,
@@ -1901,8 +2281,151 @@ mod tests {
             history_open: false,
             approval_off_prompt: false,
             approval_default_change: None,
+            suppress_toasts: false,
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn add_test_pending_approval(app: &mut SecretsApp) {
+        let response = app.handle(Request::Execute(execution()));
+        assert_eq!(response.operations[0].status, "pending");
+        app.visible = false;
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn add_test_activity(app: &mut SecretsApp) {
+        let mut event = NormalCallEvent::new(
+            Uuid::new_v4(),
+            "exec_stdin",
+            ["test-host"],
+            "python3 --password secret-sentinel",
+        );
+        event.status = "completed".into();
+        event.exit_code = Some(0);
+        app.handle(Request::RecordCall(event));
+        for (program, status, age) in [
+            ("old-job.exe", "completed", 120),
+            ("active-job.exe", "running", 0),
+        ] {
+            let mut execution = execution();
+            execution.program.set_file_name(program);
+            execution.args.push("temporary-sentinel".into());
+            let mut executed_at = EventTime::now();
+            executed_at.instant -= Duration::from_secs(age);
+            executed_at.wall.hour = 4;
+            executed_at.wall.minute = 5;
+            executed_at.wall.second = 9;
+            app.operations.push_back(Operation {
+                execution,
+                executed_at,
+                sequence: next_sequence(&mut app.activity_seq),
+                expires: Instant::now() + APPROVAL_LIFETIME,
+                result: OperationStatus {
+                    id: Uuid::new_v4(),
+                    status: status.into(),
+                    exit_code: (status == "completed").then_some(0),
+                },
+            });
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn normal_activity_stays_in_the_background_and_clear_preserves_active_calls() {
+        let mut app = app();
+        add_test_activity(&mut app);
+        assert!(!app.visible && !app.restore_requested);
+        assert!(app.has_clearable_activity());
+        let entries = app.activity_entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].tool, "active-job.exe");
+        assert_eq!(entries[2].tool, "old-job.exe");
+        let id = Uuid::new_v4();
+        let mut event = NormalCallEvent::new(id, "exec", ["worker"], "uptime");
+        event.status = "running".into();
+        app.handle(Request::RecordCall(event.clone()));
+        app.clear_completed_activity();
+        assert_eq!(app.handle(Request::Status).operations.len(), 2);
+        assert!(!app.has_clearable_activity());
+        assert_eq!(app.activity_entries().len(), 2);
+        event.status = "failed".into();
+        app.handle(Request::RecordCall(event.clone()));
+        assert!(app.has_clearable_activity());
+        app.clear_completed_activity();
+        event.status = "running".into();
+        app.handle(Request::RecordCall(event));
+        assert_eq!(app.activity_entries().len(), 1);
+        assert!(!app.visible && !app.restore_requested);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn temporary_history_renders_live_and_exact_times_and_stops_idle_repaints() {
+        fn painted(shape: &egui::Shape, clip: egui::Rect, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => {
+                    text.galley.job.text == expected
+                        && clip.contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                egui::Shape::Vec(items) => items.iter().any(|shape| painted(shape, clip, expected)),
+                _ => false,
+            }
+        }
+        let has_text = |output: &egui::FullOutput, expected: &str| {
+            output
+                .shapes
+                .iter()
+                .any(|clipped| painted(&clipped.shape, clipped.clip_rect, expected))
+        };
+        for locale in ["en", "ja", "zh-CN", "zh-TW"] {
+            let mut app = app();
+            app.catalog = Catalog::for_locale(Some(locale));
+            add_test_activity(&mut app);
+            let context = egui::Context::default();
+            crate::ui::configure_fonts(&context, locale);
+            let render = |app: &mut SecretsApp| {
+                context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(440.0, 360.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| app.history(ui));
+                    },
+                )
+            };
+            let initial = render(&mut app);
+            let relative = app
+                .catalog
+                .format("activity_seconds_ago", &[("seconds", "0")]);
+            assert!(has_text(&initial, &relative), "{locale}");
+            assert!(has_text(&initial, "04:05:09"), "{locale}");
+            assert!(
+                initial.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                    <= Duration::from_secs(1)
+            );
+            app.operations.back_mut().unwrap().executed_at.instant -= Duration::from_secs(120);
+            let active = render(&mut app);
+            assert!(!has_text(&active, &relative));
+            assert!(
+                active.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                    <= Duration::from_secs(1)
+            );
+            app.operations.back_mut().unwrap().result.status = "completed".into();
+            for _ in 0..3 {
+                render(&mut app);
+            }
+            let idle = render(&mut app);
+            assert_eq!(
+                idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                Duration::MAX,
+                "{locale}"
+            );
+        }
+    }
+
     #[test]
     #[cfg(windows)]
     fn ssh_call_approval_transport_consumes_decisions_and_cancels_abandoned_calls() {
@@ -1915,6 +2438,7 @@ mod tests {
         crate::ui::configure_fonts(&context, "en");
         let catalog = Catalog::for_locale(Some("en"));
         for outcome in ["approved", "cancelled", "abandoned"] {
+            let id = Uuid::new_v4();
             let review = crate::approval::Review::new(
                 std::slice::from_ref(&host),
                 std::slice::from_ref(&host),
@@ -1923,8 +2447,11 @@ mod tests {
                 None,
             )
             .unwrap();
-            let task = crate::ssh::runtime()
-                .spawn(crate::approval::authorize_session(app.session, review));
+            let task = crate::ssh::runtime().spawn(crate::approval::authorize_session(
+                app.session,
+                id,
+                review,
+            ));
             let deadline = Instant::now() + WAIT;
             while !app.ssh_approvals.pending() && !task.is_finished() && Instant::now() < deadline {
                 app.poll();
@@ -1936,7 +2463,14 @@ mod tests {
             }
             assert!(app.running.is_none());
             assert!(app.restore_requested);
-            let id = app.ssh_approvals.active_id().unwrap();
+            assert_eq!(app.ssh_approvals.active_id(), Some(id));
+            let entries = app.activity_entries();
+            assert_eq!(entries.iter().filter(|entry| entry.id == id).count(), 1);
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.id == id && entry.status == "pending")
+            );
             if outcome == "abandoned" {
                 task.abort();
             } else {
@@ -2043,6 +2577,41 @@ mod tests {
     }
 
     #[test]
+    fn typing_in_an_unrelated_field_does_not_revoke_a_queued_run() {
+        let mut app = app();
+        app.vault.request(&["unrelated-field".into()]).unwrap();
+        app.vault.fields[0].requires_approval = false;
+        let mut call = execution();
+        call.program = std::env::temp_dir().join(format!("missing-{}.exe", Uuid::new_v4()));
+        app.handle(Request::Execute(call.clone()));
+        app.handle(Request::Execute(call));
+        assert_eq!(app.operations[1].result.status, "queued");
+        app.visible = true;
+        let context = egui::Context::default();
+        let catalog = Catalog::for_locale(Some("en"));
+        warm_approval(&mut app, &context, &catalog);
+        let input = context
+            .data(|data| {
+                data.get_temp::<egui::Rect>(egui::Id::new((
+                    "temporary_layout_input",
+                    "unrelated-field",
+                )))
+            })
+            .unwrap();
+        approval_click(&mut app, &context, &catalog, input.center());
+        approval_frame(
+            &mut app,
+            &context,
+            &catalog,
+            egui::vec2(820.0, 620.0),
+            vec![egui::Event::Text("draft-only".into())],
+        );
+        assert_eq!(app.vault.fields[1].draft.as_str(), "draft-only");
+        assert!(app.vault.fields[1].value.is_none());
+        assert_eq!(app.operations[1].result.status, "queued");
+    }
+
+    #[test]
     #[cfg(windows)]
     fn changes_revoke_queued_runs_without_restarting_the_running_child() {
         for clear in [false, true] {
@@ -2056,6 +2625,11 @@ mod tests {
                 .unwrap();
             app.handle(Request::Execute(call));
             assert_eq!(app.operations[1].result.status, "queued");
+            let running_time = app.operations[0].executed_at.instant;
+            let stop = app.running.as_ref().unwrap().cancel.clone();
+            app.stop_temporary_operation(app.operations[1].result.id);
+            assert!(!stop.load(Ordering::Relaxed));
+            let decision = Instant::now();
             if clear {
                 app.delete_all_fields();
             } else {
@@ -2063,8 +2637,12 @@ mod tests {
                 app.record_input_status("ok");
             }
             assert_eq!(app.operations[1].result.status, "cancelled");
+            assert!(app.operations[1].executed_at.instant >= decision);
             assert_eq!(app.running.as_ref().unwrap().id, first);
             assert_eq!(app.operations[0].result.status, "running");
+            assert_eq!(app.operations[0].executed_at.instant, running_time);
+            app.stop_temporary_operation(first);
+            assert!(stop.load(Ordering::Relaxed));
         }
     }
 
@@ -2144,11 +2722,13 @@ mod tests {
         assert!(response.operation_id.is_some());
         assert!(app.running.is_none());
         assert_eq!(response.operations[0].status, "pending");
+        let decision = Instant::now();
         app.delete_all_fields();
         let id = response.operation_id.unwrap();
         app.approve(id, &egui::Context::default());
         assert!(app.running.is_none());
         assert_eq!(app.operations[0].result.status, "cancelled");
+        assert!(app.operations[0].executed_at.instant >= decision);
         assert_eq!(
             app.handle(Request::Execute(execution())).code.as_deref(),
             Some("SECRET_MISSING")
@@ -2170,7 +2750,10 @@ mod tests {
                 ),
             ];
             let id = app.handle(Request::Execute(run)).operation_id.unwrap();
+            let start = Instant::now();
             app.approve(id, &egui::Context::default());
+            let executed_at = app.operations.back().unwrap().executed_at.instant;
+            assert!(executed_at >= start);
             let deadline = Instant::now() + WAIT;
             while app.running.is_some() && Instant::now() < deadline {
                 app.poll();
@@ -2179,6 +2762,10 @@ mod tests {
             let rejected = app.handle(Request::Clear {
                 fields: vec!["project-local-qwen-apikey".into()],
             });
+            assert_eq!(
+                app.operations.back().unwrap().executed_at.instant,
+                executed_at
+            );
             assert_eq!(rejected.code.as_deref(), Some("SECRET_CLEAR_UI_ONLY"));
             let response = app.handle(Request::Status);
             assert!(response.fields[0].ready);
@@ -2231,8 +2818,10 @@ mod tests {
             Some("OPERATION_LIMIT")
         );
         app.operations[0].expires = Instant::now();
+        let decision = Instant::now();
         app.poll();
         assert_eq!(app.operations[0].result.status, "expired");
+        assert!(app.operations[0].executed_at.instant >= decision);
         assert_eq!(app.handle(Request::Execute(execution())).status, "ok");
         assert_eq!(app.operations.len(), MAX_OPERATIONS);
     }
@@ -2877,6 +3466,8 @@ mod tests {
         app.operations.push_back(Operation {
             execution: execution(),
             expires: Instant::now() + APPROVAL_LIFETIME,
+            executed_at: EventTime::now(),
+            sequence: next_sequence(&mut app.activity_seq),
             result: OperationStatus {
                 id: Uuid::new_v4(),
                 status: "queued".into(),
@@ -2914,6 +3505,8 @@ mod tests {
             app.operations.push_back(Operation {
                 execution: execution(),
                 expires: Instant::now() + APPROVAL_LIFETIME,
+                executed_at: EventTime::now(),
+                sequence: next_sequence(&mut app.activity_seq),
                 result: OperationStatus {
                     id,
                     status: status.into(),
@@ -3253,6 +3846,8 @@ mod tests {
         app.operations.push_back(Operation {
             execution: execution(),
             expires: Instant::now() + APPROVAL_LIFETIME,
+            executed_at: EventTime::now(),
+            sequence: next_sequence(&mut app.activity_seq),
             result: OperationStatus {
                 id: Uuid::new_v4(),
                 status: "queued".into(),
@@ -3370,6 +3965,8 @@ mod tests {
                     app.operations.push_back(Operation {
                         execution: run,
                         expires: Instant::now() + APPROVAL_LIFETIME,
+                        executed_at: EventTime::now(),
+                        sequence: next_sequence(&mut app.activity_seq),
                         result: OperationStatus {
                             id: Uuid::new_v4(),
                             status: if failed { "failed" } else { "completed" }.into(),

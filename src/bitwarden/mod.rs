@@ -135,21 +135,30 @@ async fn ensure_fresh(
     vault: &mut Vault,
     max_age_seconds: u64,
 ) -> Result<(), RemoteFailure> {
-    if session::sync_is_fresh(account.id(), max_age_seconds) {
-        return Ok(());
-    }
-    match vault.sync().await {
-        Ok(()) => session::mark_synced(account.id()).map_err(unavailable),
-        Err(VaultError::Locked) => {
-            let _ = session::forget(account.id());
-            Err(VaultError::Locked.into_remote(&account.profile.email))
+    let audit = crate::logging::Span::new("vault", "vault_refresh", None);
+    let cache_hit = session::sync_is_fresh(account.id(), max_age_seconds);
+    let outcome = async {
+        if cache_hit {
+            return Ok(());
         }
-        Err(VaultError::SignedOut) => {
-            let _ = session::forget(account.id());
-            Err(VaultError::SignedOut.into_remote(&account.profile.email))
+        match vault.sync().await {
+            Ok(()) => session::mark_synced(account.id()).map_err(unavailable),
+            Err(VaultError::Locked) => {
+                let _ = session::forget(account.id());
+                Err(VaultError::Locked.into_remote(&account.profile.email))
+            }
+            Err(VaultError::SignedOut) => {
+                let _ = session::forget(account.id());
+                Err(VaultError::SignedOut.into_remote(&account.profile.email))
+            }
+            Err(_) => Err(VaultError::SyncRequired.into_remote(&account.profile.email)),
         }
-        Err(_) => Err(VaultError::SyncRequired.into_remote(&account.profile.email)),
     }
+    .await;
+    audit.finish(&outcome, || {
+        vault_hosts::audit_metrics(crate::model::VaultProvider::Bitwarden, cache_hit)
+    });
+    outcome
 }
 
 /// How long a key obtained by one step of a call (a prompt, a discovery)
@@ -187,6 +196,15 @@ pub(super) fn clear_cached_session(profile_id: Uuid) {
     {
         *slot = None;
     }
+}
+
+pub(crate) fn retains_unlock() -> bool {
+    settings().is_ok_and(|settings| {
+        settings.available()
+            && settings
+                .profile
+                .is_some_and(|profile| profile.policy != crate::model::ReauthPolicy::PerCall)
+    })
 }
 
 /// Whether reading the vault now would ask for the master password: it is
@@ -290,39 +308,49 @@ pub(crate) struct VaultLogin {
 /// the endpoint, account and password the vault holds now. Every call goes
 /// through here, including one that reuses a retained session.
 pub(crate) async fn admit(host: &HostProfile) -> Result<AdmittedLogin, RemoteFailure> {
-    let _turn = CLI_GATE.lock().await;
-    let settings = settings()?;
-    let account = Account::from_settings(&settings)?;
-    let mut vault = unlocked_or_prompt(&account).await?;
-    let (read, fresh) =
-        cache::read(&account, &mut vault, settings.sync_max_age_seconds, host).await?;
-    let refreshed = match vault_hosts::persist_refreshed(&read.key, &read.facts) {
-        Ok(Some(stored)) => stored,
-        _ => {
-            let mut copy = host.clone();
-            vault_hosts::apply(&read.facts, &read.key, &mut copy);
-            copy
+    let audit = crate::logging::Span::new("vault", "vault_read", Some(&host.alias));
+    let mut cache_hit = false;
+    let outcome = async {
+        let _turn = CLI_GATE.lock().await;
+        let settings = settings()?;
+        let account = Account::from_settings(&settings)?;
+        let mut vault = unlocked_or_prompt(&account).await?;
+        let (read, fresh) =
+            cache::read(&account, &mut vault, settings.sync_max_age_seconds, host).await?;
+        cache_hit = !fresh;
+        let refreshed = match vault_hosts::persist_refreshed(&read.key, &read.facts) {
+            Ok(Some(stored)) => stored,
+            _ => {
+                let mut copy = host.clone();
+                vault_hosts::apply(&read.facts, &read.key, &mut copy);
+                copy
+            }
+        };
+        session::touch(account.id()).map_err(unavailable)?;
+        if fresh {
+            cache::remember(&account, &vault, settings.sync_max_age_seconds, &read)?;
         }
-    };
-    session::touch(account.id()).map_err(unavailable)?;
-    if fresh {
-        cache::remember(&account, &vault, settings.sync_max_age_seconds, &read)?;
+        let session = vault
+            .take_session()
+            .ok_or_else(|| VaultError::Locked.into_remote(&account.profile.email))?;
+        Ok(AdmittedLogin {
+            host: refreshed,
+            admission: Admission {
+                item_id: read.key.id,
+                revision: read.facts.revision,
+                session_fingerprint: session::fingerprint(&session),
+            },
+            login: VaultLogin {
+                session,
+                password: read.password,
+            },
+        })
     }
-    let session = vault
-        .take_session()
-        .ok_or_else(|| VaultError::Locked.into_remote(&account.profile.email))?;
-    Ok(AdmittedLogin {
-        host: refreshed,
-        admission: Admission {
-            item_id: read.key.id,
-            revision: read.facts.revision,
-            session_fingerprint: session::fingerprint(&session),
-        },
-        login: VaultLogin {
-            session,
-            password: read.password,
-        },
-    })
+    .await;
+    audit.finish(&outcome, || {
+        vault_hosts::audit_metrics(crate::model::VaultProvider::Bitwarden, cache_hit)
+    });
+    outcome
 }
 
 /// Reads the login password of a vault-backed host from its item, with the
@@ -332,24 +360,34 @@ pub(crate) async fn resolve_login_password(
     host: &HostProfile,
     session: Option<SessionKey>,
 ) -> Result<Zeroizing<String>, RemoteFailure> {
-    let _turn = CLI_GATE.lock().await;
-    let settings = settings()?;
-    let account = Account::from_settings(&settings)?;
-    let mut vault = match session {
-        Some(session) => account.vault(Some(session)),
-        None => unlocked_or_prompt(&account).await?,
-    };
-    let (read, fresh) =
-        cache::read(&account, &mut vault, settings.sync_max_age_seconds, host).await?;
-    if read.facts.username != host.username.trim() {
-        return Err(VaultError::UsernameMismatch.into_remote(&host.alias));
+    let audit = crate::logging::Span::new("vault", "vault_read", Some(&host.alias));
+    let mut cache_hit = false;
+    let outcome = async {
+        let _turn = CLI_GATE.lock().await;
+        let settings = settings()?;
+        let account = Account::from_settings(&settings)?;
+        let mut vault = match session {
+            Some(session) => account.vault(Some(session)),
+            None => unlocked_or_prompt(&account).await?,
+        };
+        let (read, fresh) =
+            cache::read(&account, &mut vault, settings.sync_max_age_seconds, host).await?;
+        cache_hit = !fresh;
+        if read.facts.username != host.username.trim() {
+            return Err(VaultError::UsernameMismatch.into_remote(&host.alias));
+        }
+        if fresh {
+            cache::remember(&account, &vault, settings.sync_max_age_seconds, &read)?;
+        }
+        session::touch(account.id()).map_err(unavailable)?;
+        read.password
+            .ok_or_else(|| VaultError::PasswordMissing.into_remote(&host.alias))
     }
-    if fresh {
-        cache::remember(&account, &vault, settings.sync_max_age_seconds, &read)?;
-    }
-    session::touch(account.id()).map_err(unavailable)?;
-    read.password
-        .ok_or_else(|| VaultError::PasswordMissing.into_remote(&host.alias))
+    .await;
+    audit.finish(&outcome, || {
+        vault_hosts::audit_metrics(crate::model::VaultProvider::Bitwarden, cache_hit)
+    });
+    outcome
 }
 
 /// Lists the folder and mirrors it into the store (saved when something
@@ -361,22 +399,30 @@ pub(crate) async fn refresh_store(
     vault: &mut Vault,
     max_age_seconds: u64,
 ) -> Result<(Reconciled, Vec<codex_hosts_bw::ItemSummary>), RemoteFailure> {
-    cache::clear();
-    let folder = folder_of(account)?;
-    ensure_fresh(account, vault, max_age_seconds).await?;
-    let items = vault
-        .list_items(Some(folder))
-        .await
-        .map_err(|error| item_failure(error, account, &account.profile.folder_name))?;
-    let _write = crate::storage::write_lock();
-    let mut store = HostStore::load().map_err(unavailable)?;
-    let result = hosts::reconcile(&mut store, &items, folder);
-    if result.changed {
-        store.save().map_err(unavailable)?;
+    let audit = crate::logging::Span::new("vault", "vault_store_refresh", None);
+    let outcome = async {
+        cache::clear();
+        let folder = folder_of(account)?;
+        ensure_fresh(account, vault, max_age_seconds).await?;
+        let items = vault
+            .list_items(Some(folder))
+            .await
+            .map_err(|error| item_failure(error, account, &account.profile.folder_name))?;
+        let _write = crate::storage::write_lock();
+        let mut store = HostStore::load().map_err(unavailable)?;
+        let result = hosts::reconcile(&mut store, &items, folder);
+        if result.changed {
+            store.save().map_err(unavailable)?;
+        }
+        session::touch(account.id()).map_err(unavailable)?;
+        cache::remember_listing(account, vault, max_age_seconds);
+        Ok((result, items))
     }
-    session::touch(account.id()).map_err(unavailable)?;
-    cache::remember_listing(account, vault, max_age_seconds);
-    Ok((result, items))
+    .await;
+    audit.finish(&outcome, || {
+        vault_hosts::audit_metrics(crate::model::VaultProvider::Bitwarden, false)
+    });
+    outcome
 }
 
 /// Mirrors the folder before an alias lookup fails, so a host created in the
@@ -413,6 +459,9 @@ pub(crate) async fn refresh_quietly() -> Result<Option<Reconciled>, RemoteFailur
     };
     let mut vault = account.vault(Some(session));
     if cache::listing_fresh(&account, &vault, settings.sync_max_age_seconds) {
+        crate::logging::Span::new("vault", "vault_refresh", None).finish(&Ok(()), || {
+            vault_hosts::audit_metrics(crate::model::VaultProvider::Bitwarden, true)
+        });
         return Ok(None);
     }
     refresh_store(&account, &mut vault, settings.sync_max_age_seconds)

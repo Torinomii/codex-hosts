@@ -20,7 +20,7 @@ if ((Test-Path -LiteralPath $archivePath) -or (Test-Path -LiteralPath "$archiveP
 $required = @('SKILL.md', 'VERSION', 'agents/openai.yaml', 'references/approvals.md', 'references/sudo.md',
     'references/su.md', 'references/hardware-keys.md', 'references/host-editor.md',
     'references/long-running.md', 'references/temporary-secrets.md', 'references/tool-protocol.md',
-    'references/setup.md', 'references/vault-hosts.md', 'references/file-transfer.md', 'references/errors.md')
+    'references/setup.md', 'references/vault-hosts.md', 'references/file-transfer.md', 'references/port-forwarding.md', 'references/errors.md')
 foreach ($relative in $required) {
     if (-not (Test-Path -LiteralPath (Join-Path $skill $relative) -PathType Leaf)) { throw "Required Skill file missing: $relative" }
 }

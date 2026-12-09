@@ -381,8 +381,9 @@ fn connection_section(
     ui: &mut egui::Ui,
     editor: &mut HostEditor,
     catalog: &Catalog,
-    hosts: &[HostProfile],
+    store: &crate::storage::HostStore,
 ) {
+    let hosts = &store.hosts;
     section(ui, catalog.text("section_connection"), |ui| {
         let mut form = Form::new(ui, catalog);
         form.required_row(ui, "protocol", false, None, |ui, _| {
@@ -469,7 +470,7 @@ fn connection_section(
                                 catalog.text("direct_connection"),
                             );
                             let mut count = 0;
-                            for candidate in hosts {
+                            for candidate in store.served_hosts() {
                                 if can_use_as_jump(candidate, &editor.profile, hosts) {
                                     count += 1;
                                     ui.selectable_value(
@@ -1421,12 +1422,12 @@ impl HostsApp {
     pub(super) fn editor_panel(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         theme::host_pane_type(ui);
         let catalog = self.catalog.clone();
-        let hosts = self.store.hosts.clone();
         let testing =
             self.testing_all || self.selected.is_some_and(|id| self.host_test_running(id));
         let codex_edit = self.launch.codex_edit;
         let draft = self.editor.as_ref().is_some_and(|editor| editor.draft);
         let saving = self.editor.as_ref().is_some_and(|editor| editor.saving);
+        let file_transfer = !draft && !codex_edit && self.saved_transfer_host().is_some();
         let unsaved = self
             .editor
             .as_ref()
@@ -1444,14 +1445,23 @@ impl HostsApp {
                 .show(ui, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(!testing, theme::primary_button(ui, catalog.text("save")))
+                            .add_enabled(
+                                !testing && !saving,
+                                theme::primary_button(ui, catalog.text("save")),
+                            )
+                            .on_hover_text(theme::shortcut_hint(
+                                ui.ctx(),
+                                &catalog,
+                                "save_shortcut_hint",
+                                egui::Key::S,
+                            ))
                             .clicked()
                         {
                             action = Some(EditorAction::Save);
                         }
                         if ui
                             .add_enabled(
-                                !testing,
+                                !testing && !saving,
                                 egui::Button::new(if testing {
                                     catalog.text("testing")
                                 } else {
@@ -1465,7 +1475,14 @@ impl HostsApp {
                         if codex_edit && ui.button(catalog.text("cancel")).clicked() {
                             action = Some(EditorAction::CancelCodex);
                         }
-                        if draft && ui.button(catalog.text("discard_draft")).clicked() {
+                        if draft
+                            && ui
+                                .add_enabled(
+                                    !saving,
+                                    egui::Button::new(catalog.text("discard_draft")),
+                                )
+                                .clicked()
+                        {
                             action = Some(EditorAction::DiscardDraft);
                         }
                         if !draft
@@ -1499,6 +1516,26 @@ impl HostsApp {
                                     {
                                         action = Some(EditorAction::Delete);
                                     }
+                                    if file_transfer
+                                        && ui
+                                            .add_enabled(
+                                                !testing && !saving,
+                                                egui::Button::new(catalog.text("sftp_title")),
+                                            )
+                                            .clicked()
+                                    {
+                                        action = Some(EditorAction::FileTransfer);
+                                    }
+                                    if file_transfer
+                                        && ui
+                                            .add_enabled(
+                                                !testing && !saving,
+                                                egui::Button::new(catalog.text("tunnel_title")),
+                                            )
+                                            .clicked()
+                                    {
+                                        action = Some(EditorAction::PortForwarding);
+                                    }
                                 },
                             );
                         }
@@ -1516,7 +1553,7 @@ impl HostsApp {
                     ui.allocate_ui_with_layout(
                         egui::vec2(form_width, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
-                        |ui| self.editor_contents(ui, &catalog, &hosts, codex_edit, &mut action),
+                        |ui| self.editor_contents(ui, &catalog, codex_edit, &mut action),
                     );
                 });
                 ui.add_space(16.0);
@@ -1526,6 +1563,12 @@ impl HostsApp {
             Some(EditorAction::Save) => self.save(context),
             Some(EditorAction::SaveTags) => self.save_tags(),
             Some(EditorAction::Test) => self.start_test(),
+            Some(EditorAction::FileTransfer) => self.open_file_transfer(),
+            Some(EditorAction::PortForwarding) => {
+                if let Some(id) = self.saved_transfer_host().map(|host| host.id) {
+                    self.open_tunnels(Some(id));
+                }
+            }
             Some(EditorAction::CancelCodex) => {
                 let alias = self
                     .editor
@@ -1537,10 +1580,19 @@ impl HostsApp {
                 }
             }
             Some(EditorAction::BrowsePrivateKey) => {
-                if let Some(path) = rfd::FileDialog::new().pick_file()
-                    && let Some(editor) = &mut self.editor
-                {
-                    editor.profile.private_key_path = path.display().to_string();
+                if let Some(id) = self.editor.as_ref().map(|editor| editor.profile.id) {
+                    self.start_file_picker(
+                        || rfd::FileDialog::new().pick_file(),
+                        move |app, path| {
+                            if let Some(editor) = app
+                                .editor
+                                .as_mut()
+                                .filter(|editor| editor.profile.id == id && !editor.saving)
+                            {
+                                editor.profile.private_key_path = path.display().to_string();
+                            }
+                        },
+                    );
                 }
             }
             Some(EditorAction::DiscoverFido) => {
@@ -1572,7 +1624,6 @@ impl HostsApp {
         &mut self,
         ui: &mut egui::Ui,
         catalog: &Catalog,
-        hosts: &[HostProfile],
         codex_edit: bool,
         action: &mut Option<EditorAction>,
     ) {
@@ -1588,7 +1639,7 @@ impl HostsApp {
             } else {
                 catalog.text("editor_edit_title")
             });
-            if editor.connection_changed() {
+            if editor.has_unsaved_changes() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let color = ui.visuals().warn_fg_color;
                     egui::Frame::new()
@@ -1647,15 +1698,17 @@ impl HostsApp {
             vault_banner(ui, editor, catalog);
             ui.add_space(12.0);
         }
-        basic_section(ui, editor, catalog, self.testing_all, action);
-        connection_section(ui, editor, catalog, hosts);
-        auth_section(ui, editor, catalog, action);
-        if editor.profile.protocol == Protocol::Ssh {
-            host_key_section(ui, editor, catalog);
-        } else {
-            warning_callout(ui, catalog.text("telnet_warning"));
-        }
-        advanced_section(ui, editor, catalog, action);
+        ui.add_enabled_ui(!editor.saving, |ui| {
+            basic_section(ui, editor, catalog, self.testing_all, action);
+            connection_section(ui, editor, catalog, &self.store);
+            auth_section(ui, editor, catalog, action);
+            if editor.profile.protocol == Protocol::Ssh {
+                host_key_section(ui, editor, catalog);
+            } else {
+                warning_callout(ui, catalog.text("telnet_warning"));
+            }
+            advanced_section(ui, editor, catalog, action);
+        });
     }
 }
 
@@ -2419,6 +2472,106 @@ mod tests {
             "the test runs once the write lands"
         );
         assert!(!app.editor.as_ref().unwrap().saving);
+    }
+
+    #[test]
+    fn test_all_waits_for_vault_password_and_tag_drafts_and_skips_disabled_hosts() {
+        if !in_isolated_store(
+            "ui::host_form::tests::test_all_waits_for_vault_password_and_tag_drafts_and_skips_disabled_hosts",
+        ) {
+            return;
+        }
+        let context = egui::Context::default();
+        let profile = vault_profile();
+        let mut disabled = profile.clone();
+        disabled.id = uuid::Uuid::new_v4();
+        disabled.alias = "disabled".into();
+        disabled.vault.as_mut().unwrap().provider = crate::model::VaultProvider::OnePassword;
+        disabled.vault.as_mut().unwrap().item_id = disabled.id;
+        let mut app = metadata_test_app(&context, "en", profile.clone());
+        app.store.onepassword.enabled = false;
+        app.store.hosts.push(disabled.clone());
+        app.store.save().unwrap();
+        let editor = app.editor.as_mut().unwrap();
+        editor.password.push_str("synthetic");
+        editor.tag_input = "draft-tag".into();
+        app.start_all_tests();
+        assert!(app.pending_vault_save.as_ref().unwrap().then_test_all);
+        assert!(app.test_operations.is_empty());
+
+        app.vault_job = None;
+        app.finish_vault_save(
+            &crate::vault_hosts::ItemKey::bitwarden(profile.id),
+            &crate::vault_hosts::HostFacts {
+                alias: profile.alias,
+                protocol: profile.protocol,
+                address: profile.address,
+                port: profile.port,
+                username: profile.username,
+                description: profile.description,
+                tags: vec!["draft-tag".into()],
+                revision: "rev-2".into(),
+            },
+        );
+        assert!(app.testing_all);
+        assert!(app.host_test_running(profile.id));
+        assert!(!app.host_test_running(disabled.id));
+        assert_eq!(stored_host().tags, ["draft-tag"]);
+    }
+
+    #[test]
+    fn an_inflight_vault_save_cannot_discard_a_draft_or_replace_another_editor() {
+        if !in_isolated_store(
+            "ui::host_form::tests::an_inflight_vault_save_cannot_discard_a_draft_or_replace_another_editor",
+        ) {
+            return;
+        }
+        let context = egui::Context::default();
+        let local = HostProfile {
+            alias: "local".into(),
+            ..metadata_profile()
+        };
+        let mut app = metadata_test_app(&context, "en", local.clone());
+        app.store.save().unwrap();
+        let mut draft = HostEditor::load(vault_profile());
+        draft.draft = true;
+        draft.password_mode = PasswordMode::NoPassword;
+        let draft_id = draft.profile.id;
+        app.selected = None;
+        app.editor = Some(draft);
+        assert!(!app.persist_editor().unwrap());
+        app.discard_draft();
+        app.switch_editor(super::super::EditorSwitch::Select(local.id));
+        assert_eq!(app.editor.as_ref().unwrap().profile.id, draft_id);
+        assert!(app.pending_switch.is_none());
+
+        // The item can still finish if another editor was opened externally.
+        app.select(local.id);
+        app.editor.as_mut().unwrap().tag_input = "keep draft".into();
+        let item_id = uuid::Uuid::new_v4();
+        app.vault_job = None;
+        app.finish_vault_save(
+            &crate::vault_hosts::ItemKey::bitwarden(item_id),
+            &crate::vault_hosts::HostFacts {
+                alias: "saved-vault".into(),
+                protocol: Protocol::Ssh,
+                address: "10.0.0.5".into(),
+                port: 22,
+                username: "deploy".into(),
+                description: String::new(),
+                tags: Vec::new(),
+                revision: "rev-2".into(),
+            },
+        );
+        assert_eq!(app.selected, Some(local.id));
+        assert_eq!(app.editor.as_ref().unwrap().tag_input, "keep draft");
+        assert!(
+            crate::storage::HostStore::load()
+                .unwrap()
+                .hosts
+                .iter()
+                .any(|host| host.id == item_id)
+        );
     }
 
     #[test]

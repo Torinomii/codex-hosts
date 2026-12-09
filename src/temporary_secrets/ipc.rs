@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{Envelope, Request, Response};
 
-// SSH reviews may include the exact 1 MiB stdin, escaped as JSON.
+// An approval review can contain several commands and their host chains.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -155,7 +155,11 @@ pub(super) fn call(session: Uuid, request: Request) -> io::Result<Response> {
 }
 
 pub(super) fn discover(request: Request) -> io::Result<Response> {
-    call_named(discovery_name()?, None, request)
+    discover_with_timeout(request, IO_TIMEOUT)
+}
+
+pub(super) fn discover_with_timeout(request: Request, timeout: Duration) -> io::Result<Response> {
+    call_named_with_timeout(discovery_name()?, None, request, timeout)
 }
 
 fn call_named(name: String, expected: Option<Uuid>, request: Request) -> io::Result<Response> {
@@ -353,6 +357,38 @@ fn discovery_name() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_reporting_returns_quickly_with_no_discovery_holder() {
+        const TEST: &str = "temporary_secrets::ipc::tests::activity_reporting_returns_quickly_with_no_discovery_holder";
+        if std::env::var("CODEX_HOSTS_ISOLATED_TEST").as_deref() == Ok(TEST) {
+            assert!(discover(Request::Status).is_err());
+            let update = crate::activity::NormalCallEvent::new(
+                Uuid::new_v4(),
+                "probe",
+                ["fixture"],
+                "hostname",
+            );
+            let before = std::time::Instant::now();
+            super::super::report_call_activity(update);
+            assert!(before.elapsed() < Duration::from_secs(2));
+            assert!(discover(Request::Status).is_err());
+            return;
+        }
+        let directory = std::env::temp_dir().join(format!("activity-pipe-test-{}", Uuid::new_v4()));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST])
+            .env("CODEX_HOSTS_DATA_DIR", &directory)
+            .env("CODEX_HOSTS_ISOLATED_TEST", TEST)
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+        assert!(!directory.exists());
+    }
 
     #[test]
     fn legacy_holder_rejects_vault_operations_and_gui_handoff_before_dispatch() {

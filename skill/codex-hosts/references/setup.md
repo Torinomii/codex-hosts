@@ -1,15 +1,15 @@
-# Installation and version checks
+# Installation, registration, and version checks
 
-Install the whole Skill directory as a symbolic link. Use PowerShell 7.2 or later.
+Install the Skill directory as a symbolic link (PowerShell 7.2+):
 
-| Starting point | Command |
+| Source | Command |
 |---|---|
 | Source checkout | `pwsh -NoProfile -File .\scripts\install-local-skill.ps1` |
-| Extracted release ZIP | `pwsh -NoProfile -File .\install-local-skill.ps1 -ReleasePackage` or double-click `install.cmd` |
+| Extracted release ZIP | `pwsh -NoProfile -File .\install-local-skill.ps1 -ReleasePackage` (or `install.cmd`) |
 
-The source installer checks Rust, MSVC and the Windows SDK and asks before compiling and installing links. The release already contains the executable. Let the user confirm replacements when the installer shows old and new targets. It retains backups. Use `-CodexHome` for another client's Skill home. Keep the source or extracted directory in place and rerun the installer if it moves. [Installer options and upgrades](https://github.com/Torinomii/codex-hosts#installation)
+Let the user confirm link replacements (backups are kept). Use `-CodexHome` for another client's Skill home; rerun if the source/release folder moves.
 
-Register the linked executable in the client's MCP configuration. For Codex, use `~/.codex/config.toml` or the workspace's `.codex/config.toml` and substitute the actual installed path.
+Register the linked binary in `~/.codex/config.toml` (or workspace `.codex/config.toml`) with the actual user path:
 
 ```toml
 [mcp_servers.codex-hosts]
@@ -19,8 +19,7 @@ startup_timeout_sec = 20
 tool_timeout_sec = 86400
 ```
 
-The client timeout is in seconds and includes the user's review time. Remote tool timeouts are in milliseconds. For a client approval card on each probe, set `approval_mode = "prompt"` for `probe` and `batch_probe`.
-
-Click the version in the lower-right corner of the app to compare **Installed app** with **Installed Skill**, read from the installed [VERSION](../VERSION) file. **Bundled Skill** appears if that file is missing, invalid or differs from the embedded version. From the Skill directory, `bin\codex-hosts.exe --version | more` prints the windowed program's version.
-
-Use the running server's `initialize` instructions and tool schemas to establish available features. If they differ from the Skill, report the mismatch and arrange an authorized app update or restart. Editing linked documentation takes effect on the next Skill read. A client that cached its instructions may need a new session.
+- `tool_timeout_sec` (seconds) includes user approval wait time; remote tool timeout parameters are in milliseconds.
+- To prompt in the client on read-only open-world calls, configure `approval_mode = "prompt"` for `probe`, `batch_probe`, `sftp_stat`, and `sftp_list`.
+- **Version checks**: click the lower-right version in the app to compare **Installed app** with **Installed Skill** ([VERSION](../VERSION)), or run `bin\codex-hosts.exe --version | more` from the Skill folder.
+- **Schema mismatch**: treat the running server's `initialize` instructions and live tool schemas as authoritative. If they differ from this Skill, report the mismatch so the user can update or restart the server/session.

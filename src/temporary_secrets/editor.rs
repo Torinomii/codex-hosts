@@ -85,7 +85,7 @@ fn secret_cell(
     field: &mut Field,
     catalog: &Catalog,
     notice: &mut Option<&'static str>,
-    change: &mut Option<&'static str>,
+    change: &mut Option<(&'static str, bool)>,
 ) {
     let key = egui::Id::new(("temporary_secret_input", &field.name));
     // Ctrl+Enter saves; taken before the editor so it never adds a line.
@@ -114,9 +114,6 @@ fn secret_cell(
         })
         .inner;
     crate::ui::forget_password_history(ui, &output.response);
-    if output.response.changed() {
-        *change = Some("ok");
-    }
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
         data.insert_temp(
@@ -144,10 +141,11 @@ fn secret_cell(
             .inner
             .on_hover_text(catalog.text("temp_save_hint"));
         if save.clicked() || (submit && typed) {
+            let changed = field.value.as_deref() != Some(&*field.draft);
             match field.save() {
                 Ok(()) => {
                     *notice = None;
-                    *change = Some("saved");
+                    *change = Some(("saved", changed));
                 }
                 Err(_) => *notice = Some("temp_invalid_value"),
             }
@@ -165,8 +163,9 @@ fn secret_cell(
             data.insert_temp(egui::Id::new(("temporary_clear", &field.name)), clear.rect)
         });
         if clear.clicked() {
+            let changed = field.value.is_some();
             field.clear();
-            *change = Some("ok");
+            *change = Some(("ok", changed));
         }
     });
 }
@@ -175,7 +174,7 @@ fn approval_cell(
     ui: &mut egui::Ui,
     field: &mut Field,
     catalog: &Catalog,
-    change: &mut Option<&'static str>,
+    change: &mut Option<(&'static str, bool)>,
     labelled: bool,
 ) {
     // The exact standard Checkbox used by the main host form (not a separate slider).
@@ -190,7 +189,7 @@ fn approval_cell(
         )
         .on_hover_text(catalog.text("temp_field_approval_hint"));
     if response.changed() {
-        *change = Some("ok");
+        *change = Some(("ok", true));
     }
     #[cfg(test)]
     ui.ctx().data_mut(|data| {
@@ -298,8 +297,9 @@ impl SecretsApp {
             Some(true) => self.apply_approval_default(true),
             None => {}
         }
-        if add && !self.new_name.trim().is_empty() {
-            match self.vault.request(std::slice::from_ref(&self.new_name)) {
+        let name = self.new_name.trim();
+        if add && !name.is_empty() {
+            match self.vault.request(&[name.to_owned()]) {
                 Ok(()) => {
                     self.new_name.clear();
                     self.notice = None;
@@ -321,6 +321,13 @@ impl SecretsApp {
 
     pub(super) fn delete_all_fields(&mut self) {
         // Dropping Field zeroizes both the stored secret and the unsaved draft.
+        crate::logging::record("temp_secret", "all_cleared", || {
+            crate::logging::Fields {
+                status: Some("completed"),
+                ..Default::default()
+            }
+            .with_metrics(serde_json::json!({"field_count": self.vault.fields.len()}))
+        });
         self.vault.fields.clear();
         self.new_name.clear();
         self.notice = None;
@@ -473,8 +480,11 @@ impl SecretsApp {
                     }
                 }
             });
-        if let Some(status) = change {
-            self.record_input_status(status);
+        if let Some((status, changed)) = change {
+            self.input_status = status;
+            if changed {
+                self.cancel_pending();
+            }
         }
     }
 }

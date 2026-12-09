@@ -150,6 +150,7 @@ const STEPS: [(Step, &str); 3] = [
 
 /// The setup wizard's answers so far.
 struct Wizard {
+    id: uuid::Uuid,
     step: Step,
     cli_path: String,
     /// The path was found by the search, not typed.
@@ -167,6 +168,7 @@ struct Wizard {
 impl Wizard {
     fn new(settings: &OnePasswordSettings) -> Self {
         let mut wizard = Self {
+            id: uuid::Uuid::new_v4(),
             step: Step::Cli,
             cli_path: String::new(),
             found: false,
@@ -240,6 +242,10 @@ impl OnePasswordUi {
     }
 
     /// The wizard or the page is open in the credential services.
+    pub(super) fn setting_up(&self) -> bool {
+        self.view == View::Wizard
+    }
+
     pub(super) fn showing(&self) -> bool {
         self.view != View::Closed
     }
@@ -281,6 +287,7 @@ pub(super) enum PageAction {
     Refresh,
     RemoveSetup,
     Search,
+    BrowseCli,
     Check,
     Authorize,
     Finish,
@@ -421,15 +428,27 @@ impl HostsApp {
         let Ok(op) = Op::from_settings(&self.store.onepassword) else {
             return;
         };
-        let mut store = self.store.clone();
-        let result = onepassword::reconcile(&op, &mut store, items);
-        if result.changed
-            && let Err(error) = store.save()
-        {
-            self.set_status_format("storage_error", &[("error", &error.to_string())]);
-            return;
-        }
-        self.store = store;
+        let account = self.store.onepassword.account.clone();
+        let cli_path = self.store.onepassword.cli_path.clone();
+        let conflict = self.catalog.text("host_changed").to_owned();
+        let result = self.mutate_store_if_changed(|store| {
+            if store.onepassword.account != account
+                || store.onepassword.cli_path != cli_path
+                || !store.onepassword.enabled
+            {
+                return Err(conflict);
+            }
+            let result = onepassword::reconcile(&op, store, items);
+            let changed = result.changed;
+            Ok((result, changed))
+        });
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.set_status_format("storage_error", &[("error", &error)]);
+                return;
+            }
+        };
         self.forget_missing_selection();
         let mut text = self
             .catalog
@@ -461,30 +480,22 @@ impl HostsApp {
     }
 
     fn forget_missing_selection(&mut self) {
-        if self
-            .selected
-            .is_some_and(|id| !self.store.hosts.iter().any(|host| host.id == id))
-        {
-            self.selected = None;
-        }
+        super::reconcile_host_editor(&mut self.editor, &mut self.selected, &self.store);
     }
 
-    fn save_onepassword_settings(&mut self) {
-        if let Err(error) = self.store.save() {
-            self.set_status_format("storage_error", &[("error", &error.to_string())]);
-        } else if let Err(error) = crate::vault_hosts::cache::reset(VaultProvider::OnePassword) {
+    fn save_onepassword_settings(
+        &mut self,
+        update: impl FnOnce(&mut crate::storage::HostStore) -> Result<(), String>,
+    ) -> bool {
+        if let Err(error) = self.mutate_store(update) {
+            self.set_status_format("storage_error", &[("error", &error)]);
+            return false;
+        }
+        self.forget_missing_selection();
+        if let Err(error) = crate::vault_hosts::cache::reset(VaultProvider::OnePassword) {
             self.set_status_format("storage_error", &[("error", &error)]);
         }
-    }
-
-    /// The hosts of another account or vault mean nothing any more.
-    fn drop_onepassword_mirrors(&mut self) {
-        self.store
-            .hosts
-            .retain(|host| host.vault_provider() != Some(VaultProvider::OnePassword));
-        self.onepassword.note = None;
-        self.onepassword.problems.clear();
-        self.forget_missing_selection();
+        true
     }
 
     /// Saves the wizard's choice, closes the dialog and says what is next.
@@ -493,6 +504,7 @@ impl HostsApp {
             return;
         };
         let Some(chosen) = wizard.account().cloned() else {
+            self.onepassword.wizard = Some(wizard);
             return;
         };
         let account = OnePasswordAccount {
@@ -502,17 +514,7 @@ impl HostsApp {
             vault_id: vault.id,
             vault_name: vault.name,
         };
-        let same_place = self
-            .store
-            .onepassword
-            .account
-            .as_ref()
-            .is_some_and(|known| {
-                known.account_id == account.account_id && known.vault_id == account.vault_id
-            });
-        if !same_place {
-            self.drop_onepassword_mirrors();
-        }
+        let previous = self.store.onepassword.account.clone();
         let done = SetupDone {
             service: HostGroup::OnePassword,
             account: if account.email.is_empty() {
@@ -523,13 +525,29 @@ impl HostsApp {
             place: account.vault_name.clone(),
             store_error: None,
         };
-        self.store.onepassword = OnePasswordSettings {
-            enabled: true,
-            cli_path: Some(PathBuf::from(wizard.cli_path.trim())),
-            account: Some(account),
-            login_cache_minutes: self.store.onepassword.login_cache_minutes,
-        };
-        self.save_onepassword_settings();
+        let conflict = self.catalog.text("host_changed").to_owned();
+        if !self.save_onepassword_settings(|store| {
+            if store.onepassword.account != previous {
+                return Err(conflict);
+            }
+            let same_place = previous.as_ref().is_some_and(|known| {
+                known.account_id == account.account_id && known.vault_id == account.vault_id
+            });
+            if !same_place {
+                store
+                    .hosts
+                    .retain(|host| host.vault_provider() != Some(VaultProvider::OnePassword));
+            }
+            store.onepassword.enabled = true;
+            store.onepassword.cli_path = Some(PathBuf::from(wizard.cli_path.trim()));
+            store.onepassword.account = Some(account);
+            Ok(())
+        }) {
+            self.onepassword.wizard = Some(wizard);
+            return;
+        }
+        self.onepassword.note = None;
+        self.onepassword.problems.clear();
         self.close_credential_services();
         self.set_status_key("op_setup_done");
         self.setup_done = Some(done);
@@ -550,19 +568,55 @@ impl HostsApp {
                 panel.message = None;
             }
             PageAction::SetEnabled(enabled) => {
-                self.store.onepassword.enabled = enabled;
-                self.save_onepassword_settings();
+                self.save_onepassword_settings(|store| {
+                    store.onepassword.enabled = enabled;
+                    Ok(())
+                });
             }
             PageAction::Back => panel.close(),
             PageAction::Refresh => self.refresh_onepassword_hosts(),
             PageAction::RemoveSetup => {
-                panel.confirm_remove = false;
-                panel.state = None;
-                panel.message = None;
-                self.store.onepassword = OnePasswordSettings::default();
-                self.drop_onepassword_mirrors();
-                self.save_onepassword_settings();
-                self.onepassword.close();
+                let account = self.store.onepassword.account.clone();
+                let conflict = self.catalog.text("host_changed").to_owned();
+                if self.save_onepassword_settings(|store| {
+                    if store.onepassword.account != account {
+                        return Err(conflict);
+                    }
+                    store.onepassword = OnePasswordSettings::default();
+                    store
+                        .hosts
+                        .retain(|host| host.vault_provider() != Some(VaultProvider::OnePassword));
+                    Ok(())
+                }) {
+                    self.onepassword.state = None;
+                    self.onepassword.message = None;
+                    self.onepassword.note = None;
+                    self.onepassword.problems.clear();
+                    self.onepassword.close();
+                }
+            }
+            PageAction::BrowseCli => {
+                if let Some(id) = panel.wizard.as_ref().map(|wizard| wizard.id) {
+                    self.start_file_picker(
+                        || {
+                            rfd::FileDialog::new()
+                                .add_filter("op", &["exe"])
+                                .pick_file()
+                        },
+                        move |app, path| {
+                            if let Some(wizard) = app
+                                .onepassword
+                                .wizard
+                                .as_mut()
+                                .filter(|wizard| wizard.id == id && wizard.step == Step::Cli)
+                            {
+                                wizard.cli_path = path.display().to_string();
+                                wizard.found = false;
+                                wizard.version = None;
+                            }
+                        },
+                    );
+                }
             }
             PageAction::Search => {
                 if let Some(wizard) = panel.wizard.as_mut() {
@@ -916,12 +970,8 @@ fn wizard_body(
                 if ui
                     .add_enabled(!busy, egui::Button::new(catalog.text("wizard_browse_cli")))
                     .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("op", &["exe"])
-                        .pick_file()
                 {
-                    wizard.cli_path = path.display().to_string();
-                    wizard.found = false;
+                    action = Some(PageAction::BrowseCli);
                 }
                 if ui
                     .add_enabled(!busy, egui::Button::new(catalog.text("op_search_again")))
@@ -942,9 +992,14 @@ fn wizard_body(
                 ui.add(egui::Label::new(catalog.text("op_install_hint")).wrap());
                 ui.horizontal(|ui| {
                     ui.code(INSTALL_COMMAND);
-                    if ui.small_button(catalog.text("op_copy_command")).clicked() {
-                        ui.ctx().copy_text(INSTALL_COMMAND.to_owned());
-                    }
+                    theme::copy_button(
+                        ui,
+                        catalog,
+                        "op_copy_command",
+                        egui::Id::new("op_copy_install_command"),
+                        Some(INSTALL_COMMAND),
+                        true,
+                    );
                 });
             }
             ui.add_space(4.0);
@@ -1103,6 +1158,41 @@ fn wizard_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_setup_reconciles_a_dirty_editor_to_a_served_host() {
+        if !super::super::tests::in_isolated_store(
+            "ui::onepassword::tests::removing_setup_reconciles_a_dirty_editor_to_a_served_host",
+        ) {
+            return;
+        }
+        use crate::model::{HostProfile, VaultHostRef};
+        let context = egui::Context::default();
+        let mut vaulted = HostProfile::new("removed".into());
+        vaulted.vault = Some(VaultHostRef {
+            item_id: vaulted.id,
+            provider: VaultProvider::OnePassword,
+            ..Default::default()
+        });
+        let mut disabled = HostProfile::new("hidden".into());
+        disabled.vault = Some(VaultHostRef {
+            item_id: disabled.id,
+            provider: VaultProvider::Bitwarden,
+            ..Default::default()
+        });
+        let local = HostProfile::new("local".into());
+        let mut app = super::super::tests::metadata_test_app(&context, "en", vaulted);
+        app.store.bitwarden.enabled = false;
+        app.store.hosts.extend([disabled, local.clone()]);
+        app.store.save().unwrap();
+        app.editor.as_mut().unwrap().tag_input = "dirty".into();
+
+        app.onepassword_act(PageAction::RemoveSetup);
+
+        assert_eq!(app.selected, Some(local.id));
+        assert_eq!(app.editor.as_ref().unwrap().profile, local);
+        assert_eq!(app.store.hosts.len(), 2);
+    }
 
     #[test]
     fn codes_tell_the_state_of_the_app() {

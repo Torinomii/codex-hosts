@@ -1,7 +1,47 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+
+#[derive(Deserialize)]
+struct Language {
+    locale: String,
+    display_name: String,
+    #[serde(deserialize_with = "unique_strings")]
+    strings: BTreeMap<String, String>,
+}
+
+fn unique_strings<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    struct UniqueStrings;
+
+    impl<'de> Visitor<'de> for UniqueStrings {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with unique translation keys")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut strings = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if strings.contains_key(&key) {
+                    return Err(de::Error::custom(format_args!(
+                        "duplicate translation key {key:?}"
+                    )));
+                }
+                strings.insert(key, value);
+            }
+            Ok(strings)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueStrings)
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
@@ -36,22 +76,22 @@ fn main() {
     for path in paths {
         let contents = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-        let value: serde_json::Value = serde_json::from_str(&contents)
+        let Language {
+            locale,
+            display_name,
+            strings,
+        } = serde_json::from_str(&contents)
             .unwrap_or_else(|error| panic!("invalid JSON in {}: {error}", path.display()));
-        let locale = value
-            .get("locale")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| panic!("{} has no locale", path.display()));
-        let display_name = value
-            .get("display_name")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| panic!("{} has no display_name", path.display()));
-        let strings = value
-            .get("strings")
-            .and_then(serde_json::Value::as_object)
-            .unwrap_or_else(|| panic!("{} has no strings object", path.display()));
+        assert!(
+            !locale.trim().is_empty(),
+            "{} has no locale",
+            path.display()
+        );
+        assert!(
+            !display_name.trim().is_empty(),
+            "{} has no display_name",
+            path.display()
+        );
         assert!(
             locales.insert(locale.to_ascii_lowercase()),
             "duplicate locale {locale}"
@@ -75,8 +115,8 @@ fn main() {
         }
         for (key, translated) in strings {
             assert!(
-                translated.as_str().is_some_and(|value| !value.is_empty()),
-                "{} contains an empty or non-string value for {key}",
+                !translated.is_empty(),
+                "{} contains an empty value for {key}",
                 path.display()
             );
         }

@@ -1,70 +1,78 @@
 # Tool protocol
 
-Use the running server's tool schemas and `initialize` instructions for the installed version.
+Use the running server's live schemas and `initialize` instructions as authoritative for the installed build. All parameterized tools reject unknown fields (`additionalProperties: false`) before connecting; fix invalid calls rather than dropping fields.
 
 ## Tools
 
-| tool | required | optional |
+| Tool | Required | Optional |
 |---|---|---|
-| `list_hosts` | | `tags` (a host must carry every tag, ignoring case) |
+| `list_hosts` | | `tags` (must match every tag, case-insensitive) |
 | `agent_identities` | | |
 | `fido_identities` | | |
 | `probe` | `alias` | `connect_timeout_ms`, `command_timeout_ms` |
 | `exec` | `alias`, `command` | `connect_timeout_ms`, `command_timeout_ms` |
 | `exec_stdin` | `alias`, `command`, `stdin` | `connect_timeout_ms`, `command_timeout_ms` |
-| `exec_sudo` | `alias`, `program` (absolute path, SSH only), `user` | `args` (argv array), `connect_timeout_ms`, `command_timeout_ms` |
-| `exec_su` | `alias`, `program` (absolute path, SSH only), `user` | `args` (argv array), `connect_timeout_ms`, `command_timeout_ms` |
-| `exec_many` | `alias`, `commands` (1–64, none empty) | `max_concurrency`, `connect_timeout_ms`, `command_timeout_ms` |
-| `batch_probe` | `aliases` (1–256, unique) | `max_concurrency`, `connect_timeout_ms`, `command_timeout_ms`, `batch_timeout_ms`, `continue_on_error` (default true) |
+| `exec_sudo` | `alias`, `program` (abs, SSH), `user` | `args`, `connect_timeout_ms`, `command_timeout_ms` |
+| `exec_su` | `alias`, `program` (abs, SSH), `user` | `args`, `connect_timeout_ms`, `command_timeout_ms` |
+| `exec_many` | `alias`, `commands` (1–64, nonempty) | `max_concurrency`, `connect_timeout_ms`, `command_timeout_ms` |
+| `batch_probe` | `aliases` (1–256, unique) | `max_concurrency`, `connect_timeout_ms`, `command_timeout_ms`, `batch_timeout_ms`, `continue_on_error` (default `true`) |
 | `batch_exec` | `aliases`, `command` | same as `batch_probe` |
-| `disconnect` | | `alias` (only sessions involving this host; omitted: all) |
+| `sftp_stat` | `alias`, `remote_path` | `follow_symlinks` (default `true`), `connect_timeout_ms` |
+| `sftp_list` | `alias`, `remote_path` | `max_entries` (default `1000`, cap `5000`), `connect_timeout_ms` |
+| `upload_file` | `alias`, `local_path` (abs), `remote_path` | `overwrite`, `create_parents`, `mode` (POSIX int), `atomic` (default `true` unless `resume`), `resume`, `background`, `connect_timeout_ms`, `timeout_ms` |
+| `download_file` | `alias`, `remote_path`, `local_path` (abs) | `overwrite`, `create_parents`, `resume`, `background`, `connect_timeout_ms`, `timeout_ms` |
+| `upload_dir` | `alias`, `local_path` (abs), `remote_path` | `overwrite`, `skip_existing`, `create_parents`, `exclude`, `max_files` (default `2000`, cap `10000`), `atomic` (default `true` unless `resume`), `resume`, `background`, `connect_timeout_ms`, `timeout_ms` |
+| `download_dir` | `alias`, `remote_path`, `local_path` (abs) | `overwrite`, `skip_existing`, `create_parents`, `exclude`, `max_files` (default `2000`, cap `10000`), `resume`, `background`, `connect_timeout_ms`, `timeout_ms` |
+| `transfer_status` | | `transfer_id` (UUID), `alias` (list filter; conflicts with `transfer_id`), `wait_ms` (requires `transfer_id`, cap `60000`) |
+| `transfer_cancel` | | `transfer_id` (UUID; omit to cancel all active) |
+| `tunnel_start` | `alias`, `remote_port` (1–65535) | `remote_host` (`127.0.0.1`), `local_port` (`0`), `local_bind` (`127.0.0.1` or `::1`), `connect_timeout_ms` |
+| `tunnel_list` | | `alias` |
+| `tunnel_stop` | | `tunnel_id` (UUID; omit to stop all) |
+| `disconnect` | | `alias` (matching sessions & tunnels; omit for all) |
 | `open_host_editor` | `alias` | `host`, `port`, `user`, `protocol`, `auth`, `key_path`, `agent_key_fingerprint`, `jump_host`, `description`, `tags`, `sudo_enabled`, `sudo_users`, `su_enabled`, `observed_fingerprint`, `observed_algorithm` |
-| `temporary_secrets_open` | `fields` | see [temporary-secrets.md](temporary-secrets.md) |
+| `temporary_secrets_open` | `fields` | |
 | `temporary_secrets_status` | `session` | |
-| `temporary_secrets_run` | `session`, `program`, `cwd`, `env` | `args`, `timeout_ms` |
+| `temporary_secrets_run` | `session`, `program`, `cwd`, `env` | `args`, `timeout_ms` (default `60000`, range `1–600000`) |
 
-- Remote timeouts are milliseconds, capped at 24 hours. Connection and command timeouts use the host profile's defaults when set, otherwise 120,000 and 600,000 ms respectively. SSH applies `connect_timeout_ms` to individual connection, handshake and authentication phases. Telnet uses it for the TCP connection and uses `command_timeout_ms` for login and command execution together. The optional `batch_timeout_ms` starts after batch admission and any required approval. Workers share that deadline. A host picked up after expiry gets `BATCH_TIMEOUT`.
-- `max_concurrency` defaults to 8 and is clamped to 1–16. `exec_many` also caps concurrent command channels by the host's `max_channels`. `batch_probe` and `batch_exec` cap host workers by the number of requested hosts.
-- `stdin` (`exec_stdin`, SSH only) is UTF-8 of at most 1 MiB, sent byte for byte without an added newline, then EOF; `""` sends EOF at once. A program may exit before reading all of it; its exit status stands.
-- Aliases are 1–256 bytes, matched ignoring ASCII case and surrounding whitespace.
-- Annotations: `list_hosts`, `agent_identities`, `fido_identities`, `probe`, `batch_probe`, and `temporary_secrets_status` are read-only (`probe` still updates local trust metadata); every `exec*`, `batch_exec`, and `temporary_secrets_run` executes code; `disconnect` is idempotent.
-- SSH call approval is a per-host Advanced switch, default off. If enabled on any SSH target or jump host, one blue GUI review shows the entire call's targets, jumps, exact commands, and supplied stdin or execution user. Approval covers only that call, including its batch workers; retained authentication never extends it. Overview Escape rejects the displayed batch; detail Back/Escape makes no decision. Tools cannot change this policy. See [approvals.md](approvals.md) for frozen batches, expiry and the independent temporary-secret approval flow.
+### Key parameter rules & annotations
 
-## Results
+- **Aliases**: 1–256 bytes, matched ignoring ASCII case and surrounding whitespace.
+- **Timeouts (ms)**: remote timeouts cap at `86400000` (24 h). Defaults use the host profile, else `connect_timeout_ms = 120000` and `command_timeout_ms = 600000`. SSH applies `connect_timeout_ms` per connect/handshake/auth phase; Telnet applies it to TCP only and includes login in `command_timeout_ms`. `batch_timeout_ms` (no default) starts after admission and approval; unstarted hosts after expiry return `BATCH_TIMEOUT`. SFTP idle timeout is `60000`; optional `timeout_ms` (no default) starts after approval and queueing.
+- **Concurrency**: `max_concurrency` defaults to `8` (clamped `1–16`). `exec_many` also caps by the host's `max_channels`; batches cap workers by host count.
+- **`stdin` (`exec_stdin`, SSH only)**: UTF-8 up to 1 MiB, written byte-for-byte with no added newline, then EOF (`""` sends immediate EOF).
+- **SFTP defaults**: SSH-only; `overwrite`, `create_parents`, `skip_existing`, `resume`, and `background` default to `false`; `atomic` defaults to `true` on uploads unless `resume:true`.
+- **Annotations**:
+  - Read-only: `list_hosts`, `agent_identities`, `fido_identities`, `probe`, `batch_probe`, `sftp_stat`, `sftp_list`, `transfer_status`, `tunnel_list`, `temporary_secrets_status` (`probe`, `batch_probe`, `sftp_stat`, `sftp_list` still update local trust metadata `verified`).
+  - Idempotent (`destructive_hint:false`): `probe`, `batch_probe`, `disconnect`, `transfer_cancel`, `tunnel_stop`.
+  - Non-destructive open-world: `tunnel_start` (`tunnel_list`/`tunnel_stop` are local).
+  - Code execution / destructive writes: `exec*`, `batch_exec`, `upload_*`, `download_*`, `temporary_secrets_run`.
+- **Call approval**: if `require_call_approval:true` on any SSH target or jump hop, one GUI review covers that call before connecting—including commands, SFTP operations, and `tunnel_start`. See [approvals.md](approvals.md).
 
-`exec_sudo` and `exec_su` return the single-host result plus `sudo_user` or `su_user`, the execution identity required on that call. After READY, a nonzero program exit is `remote_error`. A missing READY marker, cancellation or timeout leaves execution uncertain. For password matching, remote requirements and failures, see [sudo](sudo.md) or [su](su.md).
+## Result shapes
 
-Every tool rejects parameters outside its schema as invalid arguments, before any connection; for example, `stdin` belongs only to `exec_stdin`. Fix the call; do not drop the field and resend. Each result is `structuredContent` plus the same JSON as text and carries `schema_version` (currently 1) and `status`. Structured tool failures set `isError:true`; a completed remote program with nonzero exit code returns `status:"remote_error"` without setting MCP `isError:true`. Always inspect `status` and `exit_code`, not just `isError` or an approval message. A result belongs to its own call: commands have separate SSH channels (Telnet: separate connections), so late output from an earlier call is not delivered as a later call's result.
+Every tool returns `structuredContent` (plus identical JSON text) with `schema_version` (`1`) and `status`. Tool failures set `isError:true` with `{"status":"error","code":"...","message":"..."}` (plus `host_alias`, `expected_*`, `observed_*` when applicable). A completed remote command with non-zero exit returns `status:"remote_error"` with `isError:false`—always check `status` and `exit_code`.
 
-`list_hosts`: `hosts`, each with `alias`, `description`, `tags`, `address`, `port`, `username`, `protocol` (`ssh`, `telnet`), `ssh_auth` (SSH only), `credential_source` (`credential_manager`, `bitwarden`, or `onepassword`, only for hosts that log in with a password), `agent_key_fingerprint` (only when set on an `ssh_agent` host), `jump_host` (alias, when set), `verified`, `auth_persistence` (`{"mode":"per_call"}`, `{"mode":"session"}`, or `{"mode":"idle","minutes":N}`), `require_call_approval` (default false; false for Telnet), `max_channels` (cap on concurrent command sessions; tunnels through a jump host are not counted), `remote_env` (`auto`, `posix`, `windows`), `has_required_secret`, `has_host_fingerprint`, `host_key_algorithm`. The `sudo_enabled` and `su_enabled` fields describe independent permissions for saved-password supply. `sudo_login_password_available` indicates an eligible login password for sudo. Optional `sudo_credentials` entries carry `username` and `has_password`. Passwordless execution can work with supply off or no records. Hosts hidden from Codex are omitted and answer `HOST_HIDDEN`.
+- **`list_hosts`**: `hosts[]` with `alias`, `description`, `tags`, `address`, `port`, `username`, `protocol` (`ssh`|`telnet`), `ssh_auth` (SSH), `credential_source` (`credential_manager`|`bitwarden`|`onepassword`, password hosts only), `agent_key_fingerprint`, `jump_host`, `verified`, `auth_persistence` (`{"mode":"per_call"|"session"}` or `{"mode":"idle","minutes":N}`), `require_call_approval`, `max_channels`, `remote_env` (`auto`|`posix`|`windows`), `has_required_secret`, `has_host_fingerprint`, `host_key_algorithm`, `sudo_enabled`, `su_enabled`, `sudo_login_password_available`, `sudo_credentials[]` (`username`, `has_password`). Hidden hosts are omitted and return `HOST_HIDDEN`. `has_required_secret:false` on a local password host can mean `CREDENTIAL_MISSING` or `CREDENTIAL_READ_FAILED`—follow the actual login error.
+- **`probe`, `exec`, `exec_stdin`**: `alias`, `exit_code`, `stdout`, `stderr`, `output_truncated`; SSH adds `host_fingerprint`, `host_key_algorithm`, `auth_key_fingerprint`, `verified_host_keys`. `status` is `ok` (`exit_code == 0`) or `remote_error`. `exec_sudo` / `exec_su` add `sudo_user` / `su_user`.
+- **`exec_many`**: `alias`, optional SSH `host_fingerprint`/`host_key_algorithm`/`auth_key_fingerprint`/`verified_host_keys`, `results[]` in input order (`index`, `status`: `ok`|`remote_error`|`error`|`cancelled`, `exit_code`, `stdout`, `stderr`, `output_truncated`, `error_code`, `error_message`); overall `status`: `ok` | `completed_with_remote_errors` | `completed_with_errors`.
+- **`batch_probe`, `batch_exec`**: `action`, `duration_ms`, `results[]` in input order, `summary` (`requested`, `succeeded`, `remote_errors`, `failed`, `cancelled`); overall `status` as `exec_many`. With `continue_on_error:false`, the first `error` or `remote_error` stops starting new hosts (`BATCH_CANCELLED`); running hosts finish.
+- **`sftp_stat`**: `host_alias`, `remote_path`, `resolved_remote_path`, `verified_host_keys`, `exists`, and if present `entry_type`, `size`, `permissions`, `permissions_octal`, `uid`, `gid`, `mtime_unix`, `atime_unix`.
+- **`sftp_list`**: `host_alias`, `remote_path`, `resolved_remote_path`, `verified_host_keys`, `total_entries`, `truncated`, `entries[]` (`name`, `entry_type`, `size`, `permissions`, `permissions_octal`, `mtime_unix`).
+- **`upload_file`, `download_file`**: `host_alias`, `direction`, `protocol:"sftp"`, `local_path`, `remote_path`, `resolved_remote_path`, `bytes_transferred`, `resumed_from_bytes`, full-file `sha256`, `duration_ms`, `verified_host_keys`.
+- **`upload_dir`, `download_dir`**: same paths/protocol/bytes/duration/keys plus `files_transferred`, `files_skipped`, `directories_created`, `symlinks_skipped`.
+- **Background transfers**: start returns `status:"started"`, `transfer_id`, `host_alias`, `direction`, `kind` (`file`|`directory`), paths, known totals. `transfer_status` returns `transfer` (single ID) or `transfers[]` (newest first): `id`, `host_alias`, `direction`, `kind`, paths, byte/file counters, `current_file`, `bytes_per_sec`, `percent`, `eta_ms`, `sha256`, `duration_ms`, `verified_host_keys`, `state.status` (`connecting`|`running`|`completed`|`cancelled`|`failed` with `code`/`message`). `transfer_cancel` returns `cancelled` (new cancellations requested).
+- **`tunnel_start`**: `tunnel_id`, `host_alias`, `local_address`, `remote_address`, `url_hint`, `verified_host_keys`. **`tunnel_list`**: `tunnels[]` (`id`, `host_id`, `host_alias`, `label`, `local_addr`, `remote_host`, `remote_port`, `state.status` (`running`|`stopped`|`failed`, plus `state.code`/`state.message`), `active_connections`, `total_connections`, `bytes_tx`, `bytes_rx`, `verified_host_keys`). **`tunnel_stop`**: `stopped`.
+- **`agent_identities`**: `identities[]` (`fingerprint`, `algorithm`, `comment`, `certificate`, `public_key`). **`fido_identities`**: `helper_available`, `identities[]` (`path`, `fingerprint`, `algorithm`, `public_key`).
+- **`disconnect`**: stops active tunnels targeting or jumping through `alias` (or all tunnels when omitted) and drops matching retained SSH sessions. Returns `disconnected` (retained SSH pool sessions closed or scheduled to close—does **not** count stopped tunnels, so a `per_call` host's tunnels stop while returning `disconnected:0`). Does **not** cancel background SFTP transfers.
+- **`open_host_editor`**: `status` (`saved`|`trusted`|`cancelled`), optional `alias`.
+- **`temporary_secrets_*`**: `session`, `status` (`ok`|`saved`), `fields[]` (`name`, `ready`, `requires_approval`), `operations[]` (`id`, `status`, optional `exit_code`), optional `operation_id`, optional `warning`.
 
-- `has_required_secret` is true for private-key, SSH Agent and vault-backed profiles by authentication type or reference. For a local password host it is false if the credential is missing or if Credential Manager cannot be read. Follow the login error for the affected host. `CREDENTIAL_MISSING` calls for the editor, while `CREDENTIAL_READ_FAILED` calls for checking the MCP process's Windows user and credential-store access.
-- For vault-backed entries, see [vault discovery, unlock and caching](vault-hosts.md).
-- `verified` is true only after a successful probe, batch probe, or GUI test with the pinned key. A key accepted in the editor is pinned but not yet verified.
+## Limits & session lifecycle
 
-`probe`, `exec`, `exec_stdin`: `alias`, `exit_code`, `stdout`, `stderr`, `output_truncated`; for SSH also `host_fingerprint`, `host_key_algorithm`, `auth_key_fingerprint` (the public key that authenticated, for key and Agent routes), and `verified_host_keys` per hop. `status` is `ok` when `exit_code` is 0, else `remote_error`. Telnet's `exit_code` is the status the remote shell prints after the command, or 0 when it prints none.
+- **Output budgets**: 1 MiB combined stdout+stderr per single command; 8 MiB shared across `exec_many`; per-batch host cap `min(2 MiB, 8 MiB / hosts)`; whole response capped at 8 MiB with `output_truncated:true`.
+- **Foreground concurrency**: max 4 concurrent calls; same per-call host serializes; retained hosts share up to `max_channels`; batches run exclusively. Hardware-key and Agent signing serialize across processes.
+- **SSH pool & jump chains**: up to 16 idle retained sessions (32 while busy). Non-retained connections close after each call. A hop retains its session only if it and every upstream hop retain sessions; a per-call hop prevents retention downstream.
+- **Tunnels & background SFTP**: per MCP server, max 16 active tunnels (64 streams/tunnel; `tunnel_start` uses the foreground gate only while connecting; per-call hops use a per-tunnel keepalive transport while retained hops share their pooled keepalive session) and max 16 active background SFTP transfers (32 terminal snapshots kept; run outside the 4-call foreground gate on dedicated non-retained keepalive transports).
+- **Cancellation**: drops the server-side task (`CANCELLED` if delivered), but an already-started remote command may keep running—inspect state before retrying.
 
-`exec_many`: `alias`, `results` in input order, each with `index`, `status` (`ok`, `remote_error`, `error`, or `cancelled` with `COMMAND_CANCELLED`), `exit_code`, `stdout`, `stderr`, `output_truncated`, `error_code`, `error_message`; overall `status` is `ok`, `completed_with_remote_errors`, or `completed_with_errors`.
-
-`batch_probe`, `batch_exec`: `action`, `duration_ms`, `results` in input order (each a normal result, or a failure with `host_alias`), and `summary` with `requested`, `succeeded`, `remote_errors`, `failed`, `cancelled`; overall `status` as for `exec_many`. With `continue_on_error:false`, the first host that ends in `error` or `remote_error` (non-zero exit) stops new hosts from starting; hosts already running finish, and hosts never started report `BATCH_CANCELLED`.
-
-`agent_identities`: `identities` with `fingerprint`, `algorithm`, `comment`, `certificate`, `public_key`. `fido_identities`: `helper_available` (whether the Windows OpenSSH FIDO component exists) and `identities` with `path`, `fingerprint`, `algorithm`, `public_key`.
-
-`disconnect` closes retained SSH sessions at the user's request and returns `disconnected` (sessions closed now plus those that close after active calls release them). Already-started remote work may continue. `open_host_editor` returns `status` (`saved`, `trusted`, `cancelled`) and `alias`. An unknown local alias may be saved as a prefilled profile when the window opens. A cancellation or missing callback leaves earlier writes intact.
-
-Failures: `{"status":"error","code":"...","message":"..."}`, plus `host_alias` when a specific host or hop is known, and `expected_fingerprint`, `observed_fingerprint`, `expected_algorithm`, `observed_algorithm` for host-key failures.
-
-## Limits
-
-- One command captures at most 1 MiB of stdout and stderr combined. `exec_many` shares one 8 MiB capture budget; each batch host captures at most 8 MiB divided by the host count, never more than 2 MiB. Results are then trimmed so the whole JSON stays within 8 MiB, marking trimmed entries `output_truncated`.
-- The SSH pool keeps up to 16 authenticated connections, 32 while all are busy. After each call the server closes every connection the call used unless the host's `auth_persistence` keeps it. When planning continuous work, mention retained authentication. Kept sessions send keepalives and close on `disconnect`, their idle limit, or server exit with Codex.
-- At most 4 calls run at once. Calls to the same per-call host run one after another, each authenticating again; calls to a host that keeps its session share it up to its `max_channels`; a batch runs alone.
-- Hardware-key and Agent signing is serialized across processes: one authentication prompt at a time; authenticated channels then run concurrently.
-- Cancellation drops the server-side operation and may return `CANCELLED` if the client still receives a response. An already-started command may keep running remotely. A cancelled batch or `exec_many` may leave the caller without individual outcomes. Check the affected jobs before any retry.
-- Jump chains: a hop keeps its session only when it and every hop before it keep sessions. A per-call hop makes everything behind it per-call; a jump host that keeps sessions keeps its own even when the target is per-call.
-
-## Error codes
-
-For `TEMPORARY_WINDOW_INCOMPATIBLE`, see [tray app restart and session lifetime](temporary-secrets.md#clear-and-lifetime).
-
-Look up the returned [error code and recovery action](errors.md).
+For all error codes and recovery actions, see [errors.md](errors.md).

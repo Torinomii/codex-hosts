@@ -1,4 +1,4 @@
 interface:
   display_name: "Codex Hosts"
-  short_description: "SSH/Telnet, sudo/su, approvals and memory-only secrets"
-  default_prompt: "Use $codex-hosts for saved-host commands, explicit sudo/su user switching, host editing, or memory-only secret field references. Respect the user's app approval dialogs and independent password-supply permissions; never handle password values in chat or tool arguments."
+  short_description: "SSH/Telnet, SFTP, SSH tunnels, sudo/su, and memory-only secrets"
+  default_prompt: "Use $codex-hosts for saved-host commands, SFTP file/directory transfers, loopback SSH port forwarding, explicit sudo/su execution, host editing, or memory-only project secret references. Respect app approvals and never handle secret values in chat or tool arguments."

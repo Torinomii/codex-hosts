@@ -3,7 +3,7 @@
 <p align="center">保存主机，掌握凭据，让 Codex 完成远程任务。</p>
 
 <p align="center">
-  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.4-2563eb" alt="v0.4.4" /></a>
+  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.5-2563eb" alt="v0.4.5" /></a>
   <a href="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml"><img src="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml/badge.svg" alt="Build release" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-D22128.svg" alt="Apache 2.0 许可证" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white" alt="Windows 10 或更高版本" />
@@ -18,7 +18,7 @@
   <a href="https://github.com/Torinomii/codex-hosts/releases">下载</a> · <a href="#安装">安装</a> · <a href="#快速上手">快速上手</a> · <a href="#版本记录">版本记录</a> · <a href="#技术参考">技术参考</a>
 </p>
 
-供 Codex 使用的 Windows SSH / Telnet 主机管理工具与 MCP 服务器。将主机保存在本地、Bitwarden 或 1Password 中，就能让 Codex 连接、执行命令或批量操作多台机器。密码、私钥口令和 FIDO PIN 在本机输入，不进入对话或工具参数。
+供 Codex 使用的 Windows SSH / Telnet 主机管理工具与 MCP 服务器。只需保存一次主机（本地、Bitwarden 或 1Password），就能让 Codex 执行远程命令、通过 SFTP 传输文件、将远端端口转发到本机，或使用内存级临时密码运行本地命令。密码、私钥口令和 FIDO PIN 始终留在本机，从不进入对话或工具参数。
 
 <p align="center">
   <img src="../../Main.png" alt="显示本地、Bitwarden 与 1Password 主机的 Codex Hosts 主界面" width="960" />
@@ -28,19 +28,20 @@
 
 | 能力 | 可以做什么 |
 | --- | --- |
-| 主机管理 | 保存带备注和标签的 SSH / Telnet 主机，支持搜索、筛选、导入和导出。 |
+| 主机管理 | 保存带备注和标签的 SSH / Telnet 主机，支持搜索、筛选、导入导出与批量管理。 |
 | 凭据存放 | 登录凭据可保存在 Windows 凭据管理器、Bitwarden 文件夹或 1Password 保险库。 |
 | 多种认证 | 密码、OpenSSH 私钥、FIDO / YubiKey、Windows OpenSSH Agent 和 Pageant。 |
-| 远程命令 | 执行命令、发送 stdin，或用 sudo / su 以明确指定的用户运行程序。 |
-| 并发与批量 | 在同一 SSH 连接上运行多条命令，或对明确指定的主机列表执行。 |
-| 连接控制 | 验证主机指纹和跳板链；按主机选择逐次认证、会话保持或空闲后断开。 |
-| 调用审批 | 可在每次 SSH 调用连接前进行审阅。 |
-| 临时秘密 | 将 API Key、Token 只保存在内存中，并注入本地程序的环境变量。 |
+| 远程命令 | 执行命令、传入精确 `stdin`、以明确指定的用户运行 `sudo` / `su`，或并发/批量执行。 |
+| 文件传输（SFTP） | 原生 SFTP 流式传输任意大小文件与目录树，支持原子上传、断点续传、后台任务与 SHA-256 校验。 |
+| 端口转发 | 通过已保存主机与跳板链开启仅监听回环地址的 SSH 本地端口转发，方便本机访问远端服务。 |
+| 连接与审批 | 主机指纹校验、跳板链、可选会话保持、按主机开启调用前审批，以及默认关闭的审计日志。 |
+| 临时密码 | 将 API Key、Token 仅保存在进程内存中，并按字段名注入本地程序的环境变量。 |
 
-## 0.4.4 更新亮点
+## 0.4.5 更新亮点
 
-- 可在 Windows 凭据管理器、Bitwarden 和 1Password 之间批量移动或复制主机。
-- Codex 可重复使用已保存的 API 密钥和令牌。只有你能在临时密码窗口中手动清除这些值。
+- **原生 SFTP 文件与目录传输**：支持任意大小文件与递归目录流式传输，提供原子发布、断点校验续传、后台传输池管理与全文件 SHA-256 校验。
+- **SSH 本地端口转发**：通过已保存 SSH 主机与跳板链将远端服务安全转发到本机回环地址，同时支持 MCP 工具与桌面端「端口转发」窗口。
+- **统一历史与可选审计日志**：主界面新增统一「历史事件」面板集中查看主机调用与临时密码执行，并新增默认关闭的 JSONL 审计/调试日志（不记录任何凭据或命令输入输出）。
 
 ## 安装
 
@@ -52,11 +53,11 @@
 确认已安装的 Skill 目录是指向解压目录下 skill/codex-hosts 的符号链接。在 config.toml 的 [mcp_servers.codex-hosts] 中，将 command 设为已安装 Skill 内 bin/codex-hosts.exe 的绝对路径，并设置 args = ["--mcp"]、startup_timeout_sec = 20 和 tool_timeout_sec = 86400。
 ```
 
-Codex 会下载并校验最新 Release，安装到你选择的位置，并注册 MCP 服务器，全程无需编译。
+Codex 会下载并校验最新 Release、安装到你选择的位置并注册 MCP 服务器，全程无需编译。
 
 | 方式 | 所需环境 | 入口 |
 | --- | --- | --- |
-| 让 Codex 安装（推荐） | Codex + “GitHub Release”的环境 | 上方提示词 |
+| 让 Codex 安装（推荐） | Codex + GitHub Release 环境 | 上方提示词 |
 | GitHub Release | 64 位 Windows 10+、PowerShell 7.2+ | `install.cmd` 或下方命令 |
 | 源码构建 | 上述环境，加 Rust 1.92+、MSVC 和 Windows SDK | `scripts/install.cmd` 或 `scripts/install-local-skill.ps1` |
 
@@ -64,19 +65,17 @@ Codex 会下载并校验最新 Release，安装到你选择的位置，并注册
 
 ### 1. 安装程序包
 
-从 [Releases 页面](https://github.com/Torinomii/codex-hosts/releases)下载 `codex-hosts-windows-x86_64.zip`，用同处发布的 `.sha256` 核对（`(Get-FileHash .\codex-hosts-windows-x86_64.zip).Hash`），解压到固定目录后运行：
+从 [Releases 页面](https://github.com/Torinomii/codex-hosts/releases)下载 `codex-hosts-windows-x86_64.zip`，核对 `.sha256`（`(Get-FileHash .\codex-hosts-windows-x86_64.zip).Hash`），解压到固定目录后运行：
 
 ```powershell
 pwsh -NoProfile -File .\install-local-skill.ps1 -ReleasePackage
 ```
 
-双击 `install.cmd` 会启动同一个引导式安装程序。它会检查环境，并在替换旧安装前征求确认。
-
-**请勿移动解压后的目录。** 已安装的 Skill 是指向它的符号链接，因此 Windows 必须允许当前用户创建符号链接。
+双击 `install.cmd` 会启动同一个引导式安装程序。**请勿移动解压后的目录**，因为已安装的 Skill 是指向它的符号链接。
 
 ### 2. 注册 MCP 服务器
 
-在 `%USERPROFILE%\.codex\config.toml`（或工作区的 `.codex\config.toml`）中加入以下内容，并把 `<user>` 换成你的 Windows 账户名：
+在 `%USERPROFILE%\.codex\config.toml`（或工作区的 `.codex\config.toml`）中加入以下内容，并将 `<user>` 替换为你的 Windows 账户名：
 
 ```toml
 [mcp_servers.codex-hosts]
@@ -85,8 +84,6 @@ args = ["--mcp"]
 startup_timeout_sec = 20
 tool_timeout_sec = 86400
 ```
-
-当 `hosts.json` 的所有者是运行 `codex-hosts` 的 Windows 账户或内置的 `BUILTIN\Administrators` 组时，MCP 服务器会接受该文件。如果 Windows 确认文件属于其他所有者，MCP 会拒绝启动，并在日志中给出修复用的 `icacls /setowner` 命令。如果无法读取所有者，MCP 会记录警告并继续启动。这两种情况下，应用窗口都会显示警告。
 
 <details>
 <summary><strong>从源码构建</strong></summary>
@@ -97,11 +94,7 @@ cd codex-hosts
 pwsh -NoProfile -File .\scripts\install-local-skill.ps1
 ```
 
-脚本会检查 PowerShell、Rust、MSVC 工具链和 Windows SDK，说明缺少的部分，并在编译和创建链接前分别征求确认。已安装的 Skill 链接到 `skill\codex-hosts`，Skill 中的 `bin\codex-hosts.exe` 链接到构建产物，因此重新构建即可更新已安装的程序。被替换的路径保留为 `.codex-hosts.backup-*`。
-
-手动构建时，先运行 `cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target`，再加 `-SkipBuild` 安装。
-
-无法创建符号链接时，请开启开发者模式或使用管理员 PowerShell；脚本不会自行修改系统设置。
+脚本会检查 PowerShell、Rust、MSVC 和 Windows SDK，并在编译与创建链接前征求确认，被替换的路径保留为 `.codex-hosts.backup-*`。手动构建时可先运行 `cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target`，再加 `-SkipBuild` 安装。若无法创建符号链接，请开启 Windows 开发者模式或使用管理员 PowerShell。
 
 | 参数 | 作用 |
 | --- | --- |
@@ -113,106 +106,88 @@ pwsh -NoProfile -File .\scripts\install-local-skill.ps1
 
 ## 快速上手
 
-### 1. 选择主机存储位置（本地、Bitwarden 或 1Password）
+### 1. 选择主机存储位置
 
-打开 `codex-hosts.exe`。本地存储可直接使用。如需将主机存入 Bitwarden 或 1Password，请在“凭据服务”中为该服务选择“开始设置…”。
+打开 `codex-hosts.exe`，本地存储开箱即用。如需使用 Bitwarden 或 1Password，请打开**凭据服务**并点击对应服务的**开始设置…**。
 
-| 存储位置 | 所需环境 | 主机数据存放处 |
+| 存储位置 | 所需环境 | 数据存放处 |
 | --- | --- | --- |
-| 本地（默认） | Windows 内置 | 主机配置保存在 `hosts.json` 中，已保存的登录密码由 Windows 凭据管理器保管 |
-| Bitwarden | 官方 Bitwarden CLI（`bw.exe`）；bitwarden.com、bitwarden.eu 或自托管服务器上的账户 | 一个文件夹中的登录项目 |
-| 1Password | 开启“设置 › 开发者 › 与 1Password CLI 集成”的 1Password 桌面 App，以及官方 1Password CLI（`op.exe`） | 一个保险库中的登录项目；建议使用专用保险库 |
+| 本地（默认） | Windows 内置 | 主机配置存于 `hosts.json`，已保存登录密码由 Windows 凭据管理器保管 |
+| Bitwarden | 官方 Bitwarden CLI（`bw.exe`）；bitwarden.com、bitwarden.eu 或自托管账户 | 指定文件夹中的登录项目 |
+| 1Password | 开启「设置 › 开发者 › 与 1Password CLI 集成」的 1Password 桌面 App + `op.exe` | 指定保险库中的登录项目（建议使用专用保险库） |
 
 <details>
 <summary><strong>在存储位置之间转移或复制主机</strong></summary>
 
-右键单击主机，选择 **转移到** 或 **复制到**，再指定目标位置。如需一次处理多台主机，可在 **批量管理** 中选中主机，再选择 **转移/复制…**。
+右键主机选择**转移到** / **复制到**，或通过**批量管理 › 转移/复制…**在本地、Bitwarden 与 1Password 之间批量迁移。密码、密钥口令、sudo/su 密码、主机指纹信任与高级设置会一并迁移；发生名称或目标冲突时可选择**跳过**（默认）、**覆盖**或**保留两者**。
 
-登录密码直接从一个存储位置写入另一个，密钥口令、sudo 和 su 密码、主机密钥信任及高级设置也会一并带过去。主机名在所有存储位置中必须唯一，因此副本名为 `<别名>-copy`。转移会在副本保存后才移除原主机，Bitwarden / 1Password 中的原项目会移至回收站或归档。
-
-若目标中已有同名主机，或有相同服务器和用户的主机，对话框会列出它们，并可选择：**跳过**（默认，两者都不改动）、**覆盖**（写入现有主机；转移时还会改用此主机的名称，若此主机没有密码则保留现有密码）、**保留两者**（在名称后加编号另行添加）。**批量管理 › 删除** 也会把 Bitwarden / 1Password 主机的项目移至回收站或归档。
-
-Bitwarden / 1Password 主机就是其登录项目本身：别名、连接地址、用户名、密码、备注和标签保存在项目中，其余设置保存在 `codex-hosts`。在窗口中保存主机会写入项目；删除主机会把 Bitwarden 项目移到回收站、把 1Password 项目归档，两者都可恢复。若项目在此期间已在保管库中被改动，编辑不会覆盖它。
-
-如果写入保管库时取消或超时，部分更改可能已经保存。重试前请先刷新并核对结果。
+删除或移出保管库主机时，Bitwarden 原项目会移至回收站、1Password 原项目会归档以便恢复；若保管库中同时存在外部改动会提示冲突而不会静默覆盖。
 
 </details>
 
 ### 2. 添加主机
 
-选择“新建主机”。如果已设置保管库，请选择要使用的存储位置。填写别名、地址、端口、用户名、协议和认证方式，然后保存。
+点击**新建主机**，如有保管库则选择目标位置，填写别名、地址、端口、用户名、协议和认证方式后保存。
 
-| 认证方式 | 使用 |
+| 认证方式 | 说明 |
 | --- | --- |
-| Password | 保存在 Windows 凭据管理器或 Bitwarden / 1Password 项目中的密码 |
-| OpenSSH Key | OpenSSH 私钥文件 |
-| FIDO / 安全密钥 | 硬件密钥上的 OpenSSH FIDO Handle |
-| SSH Agent | 已加载到 Windows OpenSSH Agent 或 Pageant 的身份 |
+| 密码 | 保存在 Windows 凭据管理器或 Bitwarden / 1Password 项目中的密码 |
+| 密钥文件 / 硬件密钥 | OpenSSH 私钥文件或硬件密钥 `*_sk` FIDO Handle |
+| SSH Agent / Pageant | 已加载到运行中的 Windows OpenSSH Agent 或 Pageant 的身份 |
 
 ### 3. 让 Codex 使用主机
 
-告诉 Codex 已保存的别名和任务：
+直接告诉 Codex 已保存的主机别名和任务：
 
 ```text
 连接 example 并执行 hostname。
 检查 web-1 和 web-2 的磁盘使用情况。
+把本地 ./dist 上传到 staging 的 /var/www/app。
+把 dev-box 上的 3000 端口转发到本机，方便我在浏览器里访问。
 ```
 
-Skill 会查找主机、验证主机指纹、完成认证并返回结构化结果；你无需手动调用 MCP 工具。
+Skill 会自动查找主机、验证指纹、完成认证并返回结构化结果。
 
 ## 安全边界
 
 | 控制项 | 行为 |
 | --- | --- |
-| 登录凭据 | 保存在 Windows 凭据管理器或主机的 Bitwarden / 1Password 项目中，从不写入主机配置、工具参数、命令行或结果。FIDO PIN 不保存。 |
-| 密码管理器 | Bitwarden 主密码只在 `codex-hosts` 中输入；1Password 只在 1Password App 中解锁。 |
-| 主机身份 | 未知或变化的 SSH 主机指纹需要确认，跳板链中的每一跳也一样。 |
-| 会话保持 | 保持的会话会跳过后续认证和硬件密钥触碰；调用审批是独立设置。 |
-| sudo / su | 每次调用指定执行用户；供给保存的密码需要单独授权。 |
-| 临时秘密 | 只保存在内存中，每个字段默认需要审批；退出托盘程序后清空。 |
+| 登录凭据 | 保存在 Windows 凭据管理器或保管库项目中，绝不出现在配置、工具参数、命令行或结果中；FIDO PIN 从不保存。 |
+| 密码管理器 | Bitwarden 主密码只在 `codex-hosts` 中输入；1Password 仅在 1Password 桌面 App 中解锁。 |
+| 主机身份 | 未知或变更的 SSH 主机指纹需要用户确认，跳板链每一跳均独立验证。 |
+| 调用审批 | 按主机可选开启**每次 Codex 调用前审批**，在连接前审阅 SSH 命令、SFTP 传输与端口转发（单次有效、绝不复用）。 |
+| sudo / su | 每次调用显式指定执行用户；是否供给已保存密码由独立开关控制。 |
+| 临时密码 | 仅存于进程内存，每个字段默认需审批，退出托盘应用后清空。 |
+| 存储与日志 | MCP 会校验 `hosts.json` 所有者为当前账户或 `BUILTIN\Administrators`（不符时拒绝启动并给出 `icacls /setowner` 提示）；审计日志默认关闭，绝不记录任何密码、命令参数或输入输出。 |
 
-> **Telnet 不提供加密。** 凭据、命令和输出可能以明文传输。仅在可信网络中使用，优先选择 SSH。
+> **Telnet 不提供加密。** 凭据、命令和输出以明文传输，仅在可信网络中使用，优先选择 SSH。
 
 <details>
-<summary><strong>登录凭据的存储与缓存</strong></summary>
+<summary><strong>凭据缓存与会话保持</strong></summary>
 
-本地主机的密码和私钥口令保存在当前登录 Windows 账户的凭据管理器中。FIDO PIN 只用于当次操作。
-
-Bitwarden 可设置重新解锁的时机。如果选择保留会话，会话密钥会存入 Windows 凭据管理器。1Password 的解锁和授权期限由其桌面应用管理。
-
-保管库主机信息和登录密码默认缓存在内存中，闲置 60 分钟后到期，每次读取缓存都会重新计时。可在 **凭据服务 › 登录信息缓存** 调整各服务的期限、设为 0 以停用缓存，或立即清除。Bitwarden 设为“每次调取”时不会缓存登录信息。在 1Password 中锁定保管库或修改项目后，读取缓存仍可能得到原来的登录信息，直到缓存到期或手动清除。
+- **保管库缓存**：Bitwarden 与 1Password 的主机信息和登录密码默认在内存中缓存 60 分钟闲置时间（可在**凭据服务 › 登录信息缓存**按服务设置 `0–1440` 分钟或手动清除，设为 `0` 禁用）。Bitwarden 在“每次调取”策略下不缓存登录密码。
+- **SSH 会话保持**：每台主机可在**每次操作重新认证**（旧版与导入主机默认）、**Codex 会话期间保持**（新建主机建议，退出/断线/`disconnect` 时关闭）或**空闲后断开**之间选择。Telnet 始终每次重新认证。
 
 </details>
 
 <details>
-<summary><strong>主机指纹与认证保持</strong></summary>
+<summary><strong>临时密码</strong></summary>
 
-首次连接时，`codex-hosts` 显示服务器的主机指纹，确认后才保存。指纹变化时不会自动替换。
+`codex-hosts` 可在进程内存中保存与主机登录无关的 API Key、Token 等值，按字段名注入 Codex 运行的本地程序环境变量而不暴露给模型。所有字段默认需审批（可在窗口内按字段或全局开关调整）。重启 Codex 不会清除这些值，仅在退出托盘应用、注销或重启 Windows 时失效。
 
-每台主机在“身份验证”卡片中选择 Codex 保持已认证会话的方式：
-
-| 选项 | 行为 |
-| --- | --- |
-| 每次操作重新认证 | 调用结束即断开连接。旧版本主机与导入的主机使用此项。 |
-| Codex 会话期间保持 | 新建主机的建议选项。会话保持到 Codex 退出、链路断开或调用 `disconnect`。 |
-| 空闲后断开 | 空闲达到设定的分钟数后关闭会话。 |
-
-会话保持期间，该主机后续的命令无需再次认证或触碰安全密钥。编辑器会在首次保存和每次更改时要求确认此选项，列表中这类主机带有标记。Telnet 主机始终重新认证。
-
-</details>
-
-<details>
-<summary><strong>临时秘密</strong></summary>
-
-`codex-hosts` 还能保存与主机登录无关的 API Key、Token 等值。它们只存在于 `codex-hosts` 进程内存中，不会返回给 Codex，而是注入 Codex 运行的本地程序的环境变量。
-
-每个字段默认需要审批：使用它的程序启动前会弹窗询问。可按字段关闭审批，或用窗口级开关一次关闭所有字段的审批（也用于之后新增的字段，重启后仍保留；关闭前会先确认），以直接运行。退出托盘程序、注销或重启 Windows 后这些值失效；Codex 重启不会清除它们。
-
-见 [`temporary-secrets.md`](../../skill/codex-hosts/references/temporary-secrets.md)。
+详见 [`temporary-secrets.md`](../../skill/codex-hosts/references/temporary-secrets.md)。
 
 </details>
 
 ## 版本记录
+
+<details>
+<summary><strong>0.4.4 · 多主机跨库迁移与可复用临时密码</strong></summary>
+
+- 支持在 Windows 凭据管理器、Bitwarden 与 1Password 之间一次性移动或复制多台主机。
+- Codex 可跨次复用已保存的 API Key 与 Token；只有用户可在临时密码窗口手动清除。
+
+</details>
 
 <details>
 <summary><strong>0.4.0 · Bitwarden 与 1Password 主机</strong></summary>
@@ -275,75 +250,37 @@ Bitwarden 可设置重新解锁的时机。如果选择保留会话，会话密�
 ## 技术参考
 
 <details>
-<summary><strong>MCP 工具</strong></summary>
+<summary><strong>MCP 工具（共 27 个）</strong></summary>
 
-每个工具都以 `structuredContent` 和文本两种形式返回相同的 JSON，并带有区分只读工具与执行代码工具的 MCP 注解。
+每个工具均以 `structuredContent` 与文本返回相同的 JSON，并带有区分只读、幂等与执行/写入类操作的 MCP 风险注解。
 
 | 工具 | 用途 |
 | --- | --- |
-| `list_hosts` | 已保存主机的非敏感信息、`credential_source`、信任状态、`auth_persistence`、`require_call_approval`、sudo/su 权限、`max_channels`、`remote_env` |
-| `agent_identities`、`fido_identities` | 已加载 Agent 密钥和 FIDO Handle 的公开信息 |
-| `probe`、`batch_probe` | 认证并执行 `hostname`，报告未知或变化的主机指纹 |
-| `exec`、`exec_stdin`、`exec_many`、`batch_exec` | 执行命令。使用 `exec_stdin` 传入标准输入。自动命令审查规则无法判断任意输入的含义。启用 SSH 调用审批后，用户可在审批窗口查看输入全文。 |
-| `exec_sudo`、`exec_su` | 以每次调用指定的 `user` 运行绝对路径程序和原样参数 |
-| `disconnect` | 断开保持的会话 |
-| `open_host_editor` | 打开预填非敏感信息的编辑器，或确认报告的主机指纹 |
-| `temporary_secrets_open`、`_status`、`_run` | 复用托盘程序在内存中保存的临时密码。只有用户可以在临时密码窗口手动清除已保存的值。 |
+| `list_hosts` | 列出已保存主机的非敏感元数据、信任状态、`credential_source`、`auth_persistence`、`require_call_approval` 及 sudo/su 权限 |
+| `agent_identities`、`fido_identities` | 查看已加载 SSH Agent 密钥及本机 FIDO `*_sk` Handle 的公开信息 |
+| `probe`、`batch_probe` | 认证并执行 `hostname`，用于连通性测试与发现未知/变更的主机指纹 |
+| `exec`、`exec_stdin`、`exec_many`、`batch_exec` | 执行单条、带精确 stdin、同连接多命令或显式多主机命令 |
+| `exec_sudo`、`exec_su` | 以每次调用显式指定的 `user` 运行绝对路径程序与原样参数 |
+| `sftp_stat`、`sftp_list` | 只读查询远端 SFTP 文件元信息与目录列表 |
+| `upload_file`、`download_file`、`upload_dir`、`download_dir` | 原生 SFTP 流式文件/目录传输，支持原子发布、续传、排除规则与 `background:true` |
+| `transfer_status`、`transfer_cancel` | 查询、长轮询等待（`wait_ms`）或取消后台 SFTP 传输 |
+| `tunnel_start`、`tunnel_list`、`tunnel_stop` | 管理仅监听回环地址（`127.0.0.1` / `::1`）的 SSH 本地端口转发 |
+| `disconnect` | 断开保持的 SSH 会话并停止匹配的活动隧道（不取消后台 SFTP 传输） |
+| `open_host_editor` | 打开预填非敏感字段的主机编辑器，或确认报告的主机指纹 |
+| `temporary_secrets_open`、`_status`、`_run` | 声明、检查并使用内存级临时密码运行受信任的本地程序 |
 
-参数中从不包含密码、口令或 PIN。超时（`connect_timeout_ms`、`command_timeout_ms`、`batch_timeout_ms`）按调用设置，默认连接 120 秒、每条命令 10 分钟，或采用主机高级设置中的默认值。`open_host_editor` 的认证方式为 `password`、`private-key`（也用于 FIDO Handle）和 `ssh-agent`。
-
-**每次 Codex 调用前审批**（高级设置，默认关闭）会在连接前显示该次调用的主机和命令。一次审批只覆盖一次调用（包括其批量中的所有主机）；即使连接仍保持，下一次调用也会再次询问。未处理的审批在五分钟后到期。见 [approvals.md](../../skill/codex-hosts/references/approvals.md)。
-
-**sudo / su：** Codex 每次调用都必须指定执行用户（root 用 `"user":"root"`）。高级设置中的“允许 sudo 使用保存的密码”和“允许 su 使用保存的密码”分别授权供给保存的密码：sudo 复用 SSH 登录密码或单独保存的密码，su 使用目标账户的密码。开关关闭时仍可免密执行，要求输入密码时以 `SUDO_AUTO_AUTH_DISABLED` 或 `SU_AUTO_AUTH_DISABLED` 失败。只处理最外层认证，脚本内部的 sudo 不会获得密码。远端要求见 [sudo.md](../../skill/codex-hosts/references/sudo.md) 和 [su.md](../../skill/codex-hosts/references/su.md)。
-
-完整的 Codex 行为与安全规则见 [`SKILL.md`](../../skill/codex-hosts/SKILL.md)。
+完整参数协议、审批流程、sudo/su 要求、SFTP、端口转发及错误恢复见 [`SKILL.md`](../../skill/codex-hosts/SKILL.md) 及参考文档（[approvals.md](../../skill/codex-hosts/references/approvals.md)、[sudo.md](../../skill/codex-hosts/references/sudo.md)、[su.md](../../skill/codex-hosts/references/su.md)、[file-transfer.md](../../skill/codex-hosts/references/file-transfer.md)、[port-forwarding.md](../../skill/codex-hosts/references/port-forwarding.md)）。
 
 </details>
 
 <details>
-<summary><strong>多命令与多主机</strong></summary>
+<summary><strong>限制、超时与客户端确认</strong></summary>
 
-`exec_many` 在同一 SSH 连接上并发运行多条短命令，因此安全密钥只需触碰一次：
-
-```json
-{"alias":"example","commands":["hostname","uptime","df -h"],"max_concurrency":8}
-```
-
-`batch_exec` 和 `batch_probe` 接受明确的主机列表；空列表绝不表示全部主机：
-
-```json
-{"aliases":["web-1","web-2","web-3"],"command":"uptime","max_concurrency":8,"batch_timeout_ms":30000}
-```
-
-`exec_stdin` 将原样的 UTF-8 文本（最多 1 MiB）发送给单台 SSH 主机上的命令，然后发送 EOF：
-
-```json
-{"alias":"example","command":"python3 -","stdin":"print('hello')\n","command_timeout_ms":10000}
-```
-
-</details>
-
-<details>
-<summary><strong>备注、标签与 CSV</strong></summary>
-
-主机可保存多行 `description` 和任意数量的 `tags`。搜索匹配别名、地址、用户名、备注和标签；选择多个标签筛选时必须全部匹配。`list_hosts` 返回这两项并接受 `tags` 筛选，`open_host_editor` 可预填它们。
-
-CSV 导入导出包含可选的 `description` 和 `tags` 列；标签单元格是 `["prod","web"]` 这样的 JSON 数组。
-
-</details>
-
-<details>
-<summary><strong>限制、超时与长时间任务</strong></summary>
-
-- 单次 SSH `exec` 最多捕获合计 **1 MiB** 的标准输出和标准错误。查看 `output_truncated` 可确认输出是否被截断。
-- `exec_many` 的所有命令共享 **8 MiB**。`batch_exec` 和 `batch_probe` 将 **8 MiB** 按主机数均分，每台主机最多 **2 MiB**。这三个工具各自返回的 JSON 总大小上限为 **8 MiB**。请逐项检查 `output_truncated`。
-- 如果 Telnet 在读到命令完成标记前，接收的记录已达到 **1 MiB**，则会返回 `OUTPUT_LIMIT`。
-- `tool_timeout_sec` 只是上限；每次调用都带有自己更短的超时。
-- 远程命令重复执行不一定安全，因此从不自动重试。
-- 取消调用后，客户端可能收到 `CANCELLED`。如果客户端已停止等待，也可能收不到结果。已启动的远程命令可能仍在运行，重试前请先检查其状态。
-- 超过几分钟的工作应放进远端主机的 `tmux` / `screen`，见 [`long-running.md`](../../skill/codex-hosts/references/long-running.md)。
-
-`probe` 和 `batch_probe` 标记为只读，但仍会认证，因此可能需要触碰安全密钥。如需 Codex 也确认这两个工具：
+- **命令输出**：单次 `exec`/`exec_stdin` 合计最多捕获 **1 MiB**；`exec_many` 或批量调用共享 **8 MiB**（批量单机上限 **2 MiB**、整包 JSON 上限 **8 MiB**），可通过 `output_truncated` 判断是否截断；Telnet 达 **1 MiB** 返回 `OUTPUT_LIMIT`。
+- **超时**：默认连接 **120 秒**、命令 **10 分钟**（或采用主机高级默认值），单次上限 24 小时；SFTP 空闲超时 **60 秒**。远程命令从不自动重试。
+- **并发与容量**：单 MCP 进程最多 4 个前台并发调用、16 条活动隧道（每条最多 64 并发连接）、16 个后台 SFTP 传输。跳板链最多 8 跳且始终禁用 Agent 转发。
+- **长时间任务**：数分钟以上的构建或迁移应放进远端 `tmux` / `screen`，见 [`long-running.md`](../../skill/codex-hosts/references/long-running.md)。
+- **只读联网工具的客户端确认**：`probe`、`batch_probe`、`sftp_stat` 与 `sftp_list` 仍会建立连接并认证（可能触发硬件密钥触碰），如需 Codex 端也弹确认：
 
 ```toml
 [mcp_servers.codex-hosts.tools.probe]
@@ -351,16 +288,22 @@ approval_mode = "prompt"
 
 [mcp_servers.codex-hosts.tools.batch_probe]
 approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.sftp_stat]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.sftp_list]
+approval_mode = "prompt"
 ```
 
 </details>
 
 <details>
-<summary><strong>FIDO / 安全密钥、SSH Agent 与跳板主机</strong></summary>
+<summary><strong>FIDO / 安全密钥、SSH Agent 与 CSV</strong></summary>
 
-- **FIDO：** 无需 Agent 即可使用现有的 OpenSSH ECDSA-SK 和 Ed25519-SK Handle（`id_ecdsa_sk`、`id_ed25519_sk`）；私钥留在设备上，可能需要 PIN 或触碰。程序中新建的凭据使用 ECDSA-SK。
-- **SSH Agent：** 认证交给已在运行的 Windows OpenSSH Agent 或 Pageant；`codex-hosts` 从不启动或配置 Agent。
-- **跳板主机：** SSH 主机可经由其他已保存且已验证的 SSH 主机连接，链最多 8 台。每一跳都验证主机指纹，拒绝循环，Agent 转发始终关闭。
+- **FIDO**：支持现有 OpenSSH `id_ecdsa_sk` / `id_ed25519_sk` Handle 直连（无需 Agent），应用内新建凭据使用 ECDSA-SK，私钥永不离开硬件设备。
+- **SSH Agent**：委托给已在运行的 Windows OpenSSH Agent 或 Pageant，从不自行启动或修改服务。
+- **CSV**：导入导出支持可选 `description` 与 JSON 数组格式 `tags` 列（如 `["prod","web"]`）。
 
 </details>
 

@@ -6,30 +6,44 @@
 
 mod editor;
 mod secrets;
+mod sftp_tools;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
-use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
+use rmcp::service::RequestContext;
+use rmcp::{RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
     OwnedSemaphorePermit, RwLock, Semaphore,
 };
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
+use crate::activity::NormalCallEvent;
 use crate::connection;
 use crate::fido;
 use crate::model::{AuthPersistence, HostProfile, resolve_ssh_chain};
+use crate::sftp::InspectionRequest;
+use crate::sftp::manager::TransferManager;
+#[cfg(test)]
+use crate::sftp::{Direction, TransferRequest};
 use crate::ssh::{self, OperationLimits, RemoteFailure};
 use crate::storage::HostStore;
 use crate::tool::{
-    self, AgentIdentitiesResult, BatchAction, DEFAULT_BATCH_CONCURRENCY, FidoIdentitiesResult,
-    MAX_BATCH_CONCURRENCY, MAX_BATCH_OUTPUT_BYTES, SCHEMA_VERSION,
+    self, AgentIdentitiesResult, BatchAction, BatchOptions, DEFAULT_BATCH_CONCURRENCY,
+    FidoIdentitiesResult, MAX_BATCH_CONCURRENCY, MAX_BATCH_OUTPUT_BYTES, SCHEMA_VERSION,
+};
+use crate::tunnel::{self, TunnelManager, TunnelSnapshot, TunnelSpec};
+use sftp_tools::{
+    DownloadDirParams, DownloadFileParams, ListParams, StatParams, TransferCancelParams,
+    TransferStatusParams, UploadDirParams, UploadFileParams,
 };
 
 /// Authentication may involve a hardware touch or PIN, so the default leaves room for it.
@@ -55,14 +69,20 @@ pub fn run() -> i32 {
         }
     }
     ssh::runtime().block_on(async {
-        let service = match Server::new().serve(rmcp::transport::stdio()).await {
+        let server = Server::new();
+        let tunnels = Arc::clone(&server.tunnels);
+        let transfers = Arc::clone(&server.transfers);
+        let service = match server.serve(rmcp::transport::stdio()).await {
             Ok(service) => service,
             Err(error) => {
                 eprintln!("codex-hosts --mcp: initialize failed: {error}");
                 return 2;
             }
         };
-        match service.waiting().await {
+        let result = service.waiting().await;
+        tunnels.shutdown().await;
+        transfers.shutdown().await;
+        match result {
             Ok(_) => 0,
             Err(error) => {
                 eprintln!("codex-hosts --mcp: server task failed: {error}");
@@ -76,12 +96,14 @@ pub fn run() -> i32 {
 struct Server {
     tool_router: ToolRouter<Self>,
     gates: Arc<CallGates>,
+    tunnels: Arc<TunnelManager>,
+    transfers: Arc<TransferManager>,
 }
 
 /// Serialises calls that would otherwise share one authenticated session
 /// without the host having opted in: two calls on the same per-call host run
 /// one after the other, batches run alone, retained hosts run concurrently.
-struct CallGates {
+pub(crate) struct CallGates {
     calls: Arc<Semaphore>,
     batch: Arc<RwLock<()>>,
     hosts: Mutex<HashMap<uuid::Uuid, Weak<AsyncMutex<()>>>>,
@@ -90,7 +112,7 @@ struct CallGates {
     channels: Mutex<HashMap<uuid::Uuid, Weak<Semaphore>>>,
 }
 
-struct CallGuard {
+pub(crate) struct CallGuard {
     _permit: OwnedSemaphorePermit,
     _batch: BatchGuard,
     _hosts: Vec<OwnedMutexGuard<()>>,
@@ -177,7 +199,7 @@ impl CallGates {
         }
     }
 
-    async fn batch(&self) -> CallGuard {
+    pub(crate) async fn batch(&self) -> CallGuard {
         let permit = self.permit().await;
         let batch = BatchGuard::Exclusive(Arc::clone(&self.batch).write_owned().await);
         CallGuard {
@@ -220,7 +242,7 @@ struct ProbeParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DisconnectParams {
-    /// Alias whose retained connections to drop, including chains that pass through it; omit to drop every retained connection.
+    /// Alias whose retained SSH connections and active tunnels (including jump chains through it) to close; omit to close all.
     #[serde(default)]
     alias: Option<String>,
 }
@@ -262,6 +284,75 @@ struct ExecStdinParams {
     /// Bounds the remote command; when omitted, the host profile's default, else 10 minutes.
     #[serde(default)]
     command_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TunnelStartParams {
+    /// Saved SSH host alias.
+    alias: String,
+    /// Destination port from 1 to 65535, reached from the SSH host.
+    remote_port: u16,
+    /// Destination as seen from the SSH host. Defaults to 127.0.0.1.
+    #[serde(default)]
+    remote_host: Option<String>,
+    /// Local port. Zero (the default) asks the OS to choose.
+    #[serde(default)]
+    local_port: Option<u16>,
+    /// Local loopback IP address. Defaults to 127.0.0.1 and also supports ::1.
+    #[serde(default)]
+    local_bind: Option<String>,
+    /// Optional SSH connection and authentication stage timeout, in milliseconds.
+    #[serde(default)]
+    connect_timeout_ms: Option<u64>,
+}
+
+impl TunnelStartParams {
+    fn spec(&self) -> TunnelSpec {
+        let mut spec = TunnelSpec::default();
+        if let Some(bind) = &self.local_bind {
+            spec.local_bind.clone_from(bind);
+        }
+        if let Some(host) = &self.remote_host {
+            spec.remote_host.clone_from(host);
+        }
+        spec.local_port = self.local_port.unwrap_or_default();
+        spec.remote_port = self.remote_port;
+        spec
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TunnelListParams {
+    /// Optional host alias filter.
+    #[serde(default)]
+    alias: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct TunnelStopParams {
+    /// Tunnel UUID. Omit to stop all tunnels in this MCP server.
+    #[serde(default)]
+    tunnel_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct TunnelStarted {
+    status: &'static str,
+    tunnel_id: Uuid,
+    host_alias: String,
+    local_address: std::net::SocketAddr,
+    remote_address: String,
+    url_hint: String,
+    verified_host_keys: Vec<ssh::VerifiedHostKey>,
+}
+
+#[derive(Serialize)]
+struct TunnelsStopped {
+    status: &'static str,
+    stopped: usize,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -338,12 +429,14 @@ impl Server {
         Self {
             tool_router: Self::tool_router(),
             gates: Arc::new(CallGates::new()),
+            tunnels: Arc::new(TunnelManager::default()),
+            transfers: Arc::new(TransferManager::default()),
         }
     }
 
     #[tool(
         name = "disconnect",
-        description = "Drop authenticated connections this server is keeping for hosts whose profile retains sessions (optionally only those involving one alias). The next call to such a host authenticates again. A session a running call still uses is counted but closes when that call ends. Safe to repeat.",
+        description = "Drop retained SSH sessions and stop active tunnels targeting or jumping through one alias (or all when omitted). Returns `disconnected` for retained SSH sessions only (stopping tunnels on a per-call host still reports 0). Does not cancel background SFTP transfers. Safe to repeat.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -352,7 +445,11 @@ impl Server {
         )
     )]
     async fn disconnect(&self, Parameters(params): Parameters<DisconnectParams>) -> CallToolResult {
-        finish(disconnect_hosts(params))
+        let audit = CallActivity::audit_only("disconnect", params.alias.as_deref());
+        audit.finish(
+            disconnect_hosts(&self.tunnels, params).await,
+            |result| serde_json::json!({"disconnected": result.disconnected}),
+        )
     }
 
     #[tool(
@@ -361,8 +458,12 @@ impl Server {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_hosts(&self, Parameters(params): Parameters<ListHostsParams>) -> CallToolResult {
+        let audit = CallActivity::audit_only("list_hosts", None);
         let store = tool::load_store_for_listing().await;
-        finish(store.and_then(|store| tool::list_hosts(&store, params.tags)))
+        audit.finish(
+            store.and_then(|store| tool::list_hosts(&store, params.tags)),
+            |_| serde_json::Value::Null,
+        )
     }
 
     #[tool(
@@ -398,7 +499,7 @@ impl Server {
 
     #[tool(
         name = "probe",
-        description = "Connect to one saved host, authenticate, and run `hostname`. Use it to test a host, to surface an unknown or changed SSH host key (the failure carries observed_fingerprint and observed_algorithm for the editor), or to pre-authenticate a host. Success updates the local trust metadata (verified) for that host and, when the host's profile keeps sessions, leaves the authenticated connection open for later calls.",
+        description = "Connect to one saved host, authenticate, and run `hostname` to test connectivity, surface unknown/changed SSH host keys, or pre-authenticate a retained session. Updates local `verified` metadata on success.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -411,7 +512,9 @@ impl Server {
         Parameters(params): Parameters<ProbeParams>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        finish(cancellable(ct, probe_host(&self.gates, params)).await)
+        let activity = CallActivity::new("probe", [params.alias.as_str()], "hostname");
+        let outcome = cancellable(ct, probe_host(&self.gates, params, &activity)).await;
+        activity.finish(outcome)
     }
 
     #[tool(
@@ -428,7 +531,9 @@ impl Server {
         Parameters(params): Parameters<ExecParams>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        finish(cancellable(ct, exec_host(&self.gates, params, None)).await)
+        let activity = CallActivity::new("exec", [params.alias.as_str()], &params.command);
+        let outcome = cancellable(ct, exec_host(&self.gates, params, None, &activity)).await;
+        activity.finish(outcome)
     }
 
     #[tool(
@@ -452,18 +557,280 @@ impl Server {
             connect_timeout_ms,
             command_timeout_ms,
         } = params;
+        let activity = CallActivity::new("exec_stdin", [alias.as_str()], &command);
         let params = ExecParams {
             alias,
             command,
             connect_timeout_ms,
             command_timeout_ms,
         };
-        finish(cancellable(ct, exec_host(&self.gates, params, Some(stdin))).await)
+        let outcome = cancellable(ct, exec_host(&self.gates, params, Some(stdin), &activity)).await;
+        activity.finish(outcome)
+    }
+
+    #[tool(
+        name = "upload_file",
+        description = "Upload a file over native SFTP with atomic publication by default, optional resume, and background execution.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn upload_file(
+        &self,
+        Parameters(params): Parameters<UploadFileParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        sftp_tools::transfer(self, "upload_file", params.into(), context).await
+    }
+
+    #[tool(
+        name = "download_file",
+        description = "Download a file over native SFTP with optional resume and background execution. Returns the full-file SHA-256.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn download_file(
+        &self,
+        Parameters(params): Parameters<DownloadFileParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        sftp_tools::transfer(self, "download_file", params.into(), context).await
+    }
+
+    #[tool(
+        name = "upload_dir",
+        description = "Upload a directory tree over one SFTP connection, with exclusions, skip-existing, resume, and background execution.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn upload_dir(
+        &self,
+        Parameters(params): Parameters<UploadDirParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        sftp_tools::transfer(self, "upload_dir", params.into(), context).await
+    }
+
+    #[tool(
+        name = "download_dir",
+        description = "Download a directory tree over one SFTP connection, with exclusions, skip-existing, resume, and background execution.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn download_dir(
+        &self,
+        Parameters(params): Parameters<DownloadDirParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        sftp_tools::transfer(self, "download_dir", params.into(), context).await
+    }
+
+    #[tool(
+        name = "sftp_stat",
+        description = "Inspect remote SFTP metadata. A missing path returns exists:false.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn sftp_stat(
+        &self,
+        Parameters(params): Parameters<StatParams>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        sftp_tools::inspect(
+            self,
+            (
+                "sftp_stat",
+                &params.alias,
+                params.remote_path,
+                params.connect_timeout_ms,
+            ),
+            InspectionRequest::Stat {
+                follow_symlinks: params.follow_symlinks.unwrap_or(true),
+            },
+            ct,
+        )
+        .await
+    }
+
+    #[tool(
+        name = "sftp_list",
+        description = "List remote SFTP directory entries, with directories first and a bounded result.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn sftp_list(
+        &self,
+        Parameters(params): Parameters<ListParams>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        sftp_tools::inspect(
+            self,
+            (
+                "sftp_list",
+                &params.alias,
+                params.remote_path,
+                params.connect_timeout_ms,
+            ),
+            InspectionRequest::List {
+                max_entries: params.max_entries.unwrap_or(1000),
+            },
+            ct,
+        )
+        .await
+    }
+
+    #[tool(
+        name = "transfer_status",
+        description = "List background transfers or inspect and optionally wait for a single transfer by UUID.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn transfer_status(
+        &self,
+        Parameters(params): Parameters<TransferStatusParams>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        sftp_tools::status(&self.transfers, params, &ct).await
+    }
+
+    #[tool(
+        name = "transfer_cancel",
+        description = "Cancel a background transfer by UUID or cancel all active transfers in this server.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn transfer_cancel(
+        &self,
+        Parameters(params): Parameters<TransferCancelParams>,
+    ) -> CallToolResult {
+        sftp_tools::cancel(&self.transfers, params)
+    }
+
+    #[tool(
+        name = "tunnel_start",
+        description = "Start loopback-only TCP forwarding through a saved SSH host, with the host's normal approval policy. The destination is reached from the SSH host. The tunnel stays open in this MCP server until stopped, disconnected, or the server exits.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn tunnel_start(
+        &self,
+        Parameters(params): Parameters<TunnelStartParams>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        let activity = CallActivity::new("tunnel_start", [params.alias.as_str()], "");
+        let outcome = start_tunnel(self, &params, &activity, &ct).await;
+        activity.finish(outcome)
+    }
+
+    #[tool(
+        name = "tunnel_list",
+        description = "List this MCP server's SSH tunnels, including their endpoints, state, connection counts and byte counters. Optionally filter by alias.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn tunnel_list(
+        &self,
+        Parameters(params): Parameters<TunnelListParams>,
+    ) -> CallToolResult {
+        let audit = CallActivity::audit_only("tunnel_list", params.alias.as_deref());
+        let tunnels: Vec<_> =
+            self.tunnels
+                .list()
+                .into_iter()
+                .filter(|tunnel| {
+                    params.alias.as_ref().is_none_or(|alias| {
+                        alias.trim().eq_ignore_ascii_case(tunnel.host_alias.trim())
+                    })
+                })
+                .collect();
+        audit.record(
+            &Ok::<_, RemoteFailure>(()),
+            |_| serde_json::json!({"count": tunnels.len()}),
+        );
+        tool_result(
+            &serde_json::json!({"status": "ok", "tunnels": tunnels}),
+            false,
+        )
+    }
+
+    #[tool(
+        name = "tunnel_stop",
+        description = "Stop a tunnel by UUID or stop all tunnels in this MCP server when the UUID is omitted.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn tunnel_stop(
+        &self,
+        Parameters(params): Parameters<TunnelStopParams>,
+    ) -> CallToolResult {
+        let snapshot = params.tunnel_id.and_then(|id| {
+            self.tunnels
+                .list()
+                .into_iter()
+                .find(|tunnel| tunnel.id == id)
+        });
+        let mut activity = CallActivity::new(
+            "tunnel_stop",
+            snapshot.iter().map(|tunnel| tunnel.host_alias.as_str()),
+            "",
+        );
+        if let Some(snapshot) = snapshot {
+            activity.event.detail = Some(tunnel_detail(&snapshot));
+        }
+        let stopped = match params.tunnel_id {
+            Some(id) => match self.tunnels.stop_async(id).await {
+                Some(true) => Ok(1),
+                Some(false) => Ok(0),
+                None => Err(RemoteFailure::new(
+                    "TUNNEL_NOT_FOUND",
+                    "The tunnel ID is unknown to this server.",
+                )),
+            },
+            None => Ok(self.tunnels.stop_all_async().await),
+        };
+        activity.finish(stopped.map(|stopped| TunnelsStopped {
+            status: "ok",
+            stopped,
+        }))
     }
 
     #[tool(
         name = "exec_sudo",
-        description = "Run an absolute program path with exact args as the explicit required user for this call on an SSH host. Advanced settings authorize automatic password supply; passwordless or cached authentication works when it is off. When allowed, ordinary sudo reuses the current SSH user's saved login password; optional Advanced user passwords override it. Passwords are matched to the actual sudo authentication username, sent at most once, and never exposed. An empty sudo_credentials list does not block login-password reuse or passwordless sudo. Requires /usr/bin/sudo and /bin/sh; sudoers must permit the fixed shell launcher. No PTY, business stdin or batch support. For scripts explicitly use /bin/sh with args [\"-c\", \"visible script\"]. Never retry automatically.",
+        description = "Run an absolute program with exact args as an explicit required `user` on a saved SSH host. Requires /usr/bin/sudo and /bin/sh permitted by sudoers. Saved-password supply (reusing SSH login password or an optional override) is controlled by host Advanced settings; passwordless sudo works when off. No PTY, stdin, or batch. For scripts use /bin/sh with args [\"-c\", \"...\"]. Never retry automatically.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -475,12 +842,15 @@ impl Server {
         Parameters(params): Parameters<crate::sudo::Request>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        finish(cancellable(ct, exec_sudo_host(&self.gates, params)).await)
+        let mut activity = CallActivity::new("exec_sudo", [params.alias.as_str()], &params.program);
+        activity.event.detail = Some(crate::activity::single_line(&params.user));
+        let outcome = cancellable(ct, exec_sudo_host(&self.gates, params, &activity)).await;
+        activity.finish(outcome)
     }
 
     #[tool(
         name = "exec_su",
-        description = "Run an absolute program with exact args as another user on an SSH host. Advanced settings authorize automatic password supply; passwordless execution works when it is off. An explicit user is required for each call. su authenticates the target user, using the shared Advanced user-password list when su password supply is allowed; never substitutes another user's SSH password. Passwords are optional: root-to-user or another remote passwordless policy executes without loading or sending a password. Requires util-linux /usr/bin/su, /usr/bin/env and /bin/sh, and a standard Linux-PAM C-locale Password: prompt when authentication is needed. No PTY, business stdin, batch or automatic retry. For scripts explicitly use /bin/sh with args [\"-c\", \"visible script\"].",
+        description = "Run an absolute program with exact args as an explicit required target `user` on a saved SSH host. Authenticates the target user (never another user's SSH password); passwordless policies (e.g. root-to-user) work with password supply off. Requires util-linux /usr/bin/su, /usr/bin/env, and /bin/sh. No PTY, stdin, or batch. For scripts use /bin/sh with args [\"-c\", \"...\"]. Never retry automatically.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -492,7 +862,10 @@ impl Server {
         Parameters(params): Parameters<crate::su::Request>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        finish(cancellable(ct, exec_su_host(&self.gates, params)).await)
+        let mut activity = CallActivity::new("exec_su", [params.alias.as_str()], &params.program);
+        activity.event.detail = Some(crate::activity::single_line(&params.user));
+        let outcome = cancellable(ct, exec_su_host(&self.gates, params, &activity)).await;
+        activity.finish(outcome)
     }
 
     #[tool(
@@ -509,12 +882,19 @@ impl Server {
         Parameters(params): Parameters<ExecManyParams>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        finish(cancellable(ct, exec_many_host(&self.gates, params)).await)
+        let mut activity = CallActivity::new(
+            "exec_many",
+            [params.alias.as_str()],
+            params.commands.first().map_or("", String::as_str),
+        );
+        activity.requested = Some(params.commands.len());
+        let outcome = cancellable(ct, exec_many_host(&self.gates, params, &activity)).await;
+        activity.finish(outcome)
     }
 
     #[tool(
         name = "open_host_editor",
-        description = "Open the codex-hosts editor window for one alias, prefilled with every non-secret detail given, so the user can add the password, passphrase or PIN, or confirm a reported host key. A new local alias and its prefilled details can be stored as the window opens. Continue only on saved or trusted. Cancellation or a lost result leaves earlier writes in place. For an unlisted alias, let the requested host operation attempt vault discovery before creating a local entry.",
+        description = "Open the host editor window for one alias (prefilled with non-secret fields) so the user can enter secrets or confirm a reported host key. A new local alias can save on open; continue only on `saved` or `trusted`. For an unlisted alias, try the host operation first for vault discovery.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -526,7 +906,12 @@ impl Server {
         Parameters(params): Parameters<editor::OpenHostEditorParams>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        finish(cancellable(ct, editor::open_host_editor(params)).await)
+        let audit = CallActivity::audit_only("open_host_editor", Some(&params.alias));
+        let outcome = cancellable(ct, editor::open_host_editor(params)).await;
+        if let Some(mut call) = audit.0 {
+            call.prepare_terminal_event(&outcome);
+        }
+        finish(outcome)
     }
 
     #[tool(
@@ -559,7 +944,7 @@ impl Server {
 
     #[tool(
         name = "temporary_secrets_run",
-        description = "Start a trusted local program with secret fields injected into its environment by name. Saved fields remain available for later runs. Fields require popup approval by default; the user may turn it off per field in the app. If any referenced field requires approval, the popup reviews the exact program, arguments, directory and mappings before launch. Returns an operation_id to poll with temporary_secrets_status; no child output is returned. This executes code and is reviewed like exec.",
+        description = "Run a trusted local program with declared memory-only secret fields injected into its environment by name. Waits for GUI approval if any referenced field requires approval. Returns `operation_id` to poll via `temporary_secrets_status`; child output is discarded.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -575,7 +960,7 @@ impl Server {
 
     #[tool(
         name = "batch_probe",
-        description = "Connect to and authenticate against an explicit list of saved hosts, running `hostname` on each, with results in input order. Host keys are never trusted automatically; failures carry the observed fingerprint for the editor. Success updates local trust metadata and, for hosts whose profile keeps sessions, leaves the authenticated connections open for later calls.",
+        description = "Probe an explicit list of 1–256 saved hosts in input order. Never trusts host keys automatically; failures include observed key info for `open_host_editor`. Updates local `verified` metadata on success.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -588,31 +973,39 @@ impl Server {
         Parameters(params): Parameters<BatchProbeParams>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        finish(
-            cancellable(ct, async move {
-                let _guard = self.gates.batch().await;
-                let hosts = tool::load_store_for_aliases(&params.aliases).await?.hosts;
-                tool::execute_batch(
-                    &hosts,
-                    params.aliases,
-                    BatchAction::Probe,
-                    params.max_concurrency,
-                    Arc::new(batch_timeouts(
+        let activity = CallActivity::new(
+            "batch_probe",
+            params.aliases.iter().map(String::as_str),
+            "hostname",
+        );
+        let report = &activity;
+        let outcome = cancellable(ct, async move {
+            let store = tool::load_store_for_aliases(&params.aliases).await?;
+            tool::execute_batch(
+                store,
+                params.aliases,
+                BatchAction::Probe,
+                BatchOptions {
+                    max_concurrency: params.max_concurrency,
+                    timeouts: Arc::new(batch_timeouts(
                         params.connect_timeout_ms,
                         params.command_timeout_ms,
                     )),
-                    params.batch_timeout_ms,
-                    params.continue_on_error,
-                )
-                .await
-            })
-            .await,
-        )
+                    timeout_ms: params.batch_timeout_ms,
+                    continue_on_error: params.continue_on_error,
+                },
+                report,
+                &self.gates,
+            )
+            .await
+        })
+        .await;
+        activity.finish(outcome)
     }
 
     #[tool(
         name = "batch_exec",
-        description = "Run the same command on an explicit list of saved hosts (fan-out), with results in input order and a per-batch output budget. Partition heterogeneous hosts by shell. Inspect each host result before any retry, including APPROVAL_TARGET_CHANGED. Other hosts may already have executed. On cancellation, commands already started may finish on their hosts.",
+        description = "Run the same command on an explicit list of 1–256 saved hosts in input order (partition heterogeneous hosts by shell). Inspect per-host results before any retry; never replay completed hosts.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -624,31 +1017,89 @@ impl Server {
         Parameters(params): Parameters<BatchExecParams>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        finish(
-            cancellable(ct, async move {
-                let _guard = self.gates.batch().await;
-                let hosts = tool::load_store_for_aliases(&params.aliases).await?.hosts;
-                tool::execute_batch(
-                    &hosts,
-                    params.aliases,
-                    BatchAction::Exec(params.command),
-                    params.max_concurrency,
-                    Arc::new(batch_timeouts(
+        let activity = CallActivity::new(
+            "batch_exec",
+            params.aliases.iter().map(String::as_str),
+            &params.command,
+        );
+        let report = &activity;
+        let outcome = cancellable(ct, async move {
+            let store = tool::load_store_for_aliases(&params.aliases).await?;
+            tool::execute_batch(
+                store,
+                params.aliases,
+                BatchAction::Exec(params.command),
+                BatchOptions {
+                    max_concurrency: params.max_concurrency,
+                    timeouts: Arc::new(batch_timeouts(
                         params.connect_timeout_ms,
                         params.command_timeout_ms,
                     )),
-                    params.batch_timeout_ms,
-                    params.continue_on_error,
-                )
-                .await
-            })
-            .await,
-        )
+                    timeout_ms: params.batch_timeout_ms,
+                    continue_on_error: params.continue_on_error,
+                },
+                report,
+                &self.gates,
+            )
+            .await
+        })
+        .await;
+        activity.finish(outcome)
     }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        use rmcp::handler::server::tool::ToolCallContext;
+        use rmcp::model::CallToolResponse;
+
+        let audit = crate::logging::is_enabled().then(|| {
+            (
+                self.tool_router
+                    .get(&request.name)
+                    .map(|tool| tool.name.clone()),
+                Instant::now(),
+            )
+        });
+        let outcome = self
+            .tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await;
+        if let Some((known_tool, started)) = audit {
+            // Argument failures reach the router before a typed handler exists. rmcp
+            // puts its deserialization message in text content, which we never read.
+            let code = match &outcome {
+                Err(_) if known_tool.is_none() => Some("TOOL_NOT_FOUND"),
+                Err(_) => Some("TOOL_DISPATCH_FAILED"),
+                Ok(CallToolResponse::Complete(result))
+                    if result.is_error == Some(true) && result.structured_content.is_none() =>
+                {
+                    Some("INVALID_PARAMS")
+                }
+                _ => None,
+            };
+            if let Some(code) = code {
+                crate::logging::record(
+                    "mcp",
+                    known_tool.as_deref().unwrap_or("unknown_tool"),
+                    || crate::logging::Fields {
+                        call_id: Some(Uuid::new_v4()),
+                        status: Some("failed"),
+                        error_code: Some(code),
+                        duration_ms: Some(crate::logging::ms(started.elapsed())),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        outcome
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(
@@ -662,18 +1113,21 @@ impl ServerHandler for Server {
 async fn probe_host(
     gates: &CallGates,
     params: ProbeParams,
+    activity: &CallActivity,
 ) -> Result<ssh::RemoteResult, RemoteFailure> {
     let (store, host) = tool::load_host(&params.alias).await?;
     tool::validate_profile(&host)?;
-    let approved = crate::approval::authorize(crate::approval::Review::new(
-        std::slice::from_ref(&host),
-        &store.hosts,
-        vec!["hostname".into()],
-        None,
-        None,
-    )?)
-    .await?;
+    let approved = activity
+        .authorize(crate::approval::Review::new(
+            std::slice::from_ref(&host),
+            &store.hosts,
+            vec!["hostname".into()],
+            None,
+            None,
+        )?)
+        .await?;
     let _guard = gates.single_host(&host, &store.hosts, 1).await;
+    activity.running();
     let result = connection::probe_async(
         &host,
         &store.hosts,
@@ -689,23 +1143,98 @@ async fn probe_host(
     Ok(result)
 }
 
+async fn start_tunnel(
+    server: &Server,
+    params: &TunnelStartParams,
+    activity: &CallActivity,
+    ct: &CancellationToken,
+) -> Result<TunnelStarted, RemoteFailure> {
+    let spec = params.spec();
+    let (_, remote) = spec.validate()?;
+    let remote = tunnel::remote_address(remote, spec.remote_port);
+    let operation = async {
+        let (store, host) = tool::load_host(&params.alias).await?;
+        tunnel::require_ssh(&host)?;
+        tool::validate_profile(&host)?;
+        let bound = server.tunnels.bind(&host, spec).await?;
+        let bound_local = bound.local_addr();
+        let review = crate::approval::Review::new(
+            std::slice::from_ref(&host),
+            &store.hosts,
+            vec![format!("ssh -L {bound_local}:{remote}")],
+            None,
+            None,
+        )?;
+        let (approved, _guard) = tokio::select! {
+            biased;
+            error = bound.cancelled() => return Err(error),
+            result = async {
+                let approved = activity.authorize(review).await?;
+                let guard = server.gates.single_host(&host, &store.hosts, 1).await;
+                Ok((approved, guard))
+            } => result?,
+        };
+        activity.running();
+        let limits = host_limits(&host, params.connect_timeout_ms, None, approved);
+        let snapshot = bound.connect(&store.hosts, limits, ct).await?;
+        let mut publication = TunnelPublication {
+            manager: &server.tunnels,
+            pending: Some(snapshot.id),
+        };
+        tool::merge_verified_host_keys(&store.hosts, &snapshot.verified_host_keys).await?;
+        publication.pending = None;
+        Ok(TunnelStarted {
+            status: "ok",
+            tunnel_id: snapshot.id,
+            host_alias: snapshot.host_alias,
+            local_address: snapshot.local_addr,
+            remote_address: remote,
+            url_hint: tunnel::url_hint(snapshot.local_addr),
+            verified_host_keys: snapshot.verified_host_keys,
+        })
+    };
+    tokio::select! {
+        biased;
+        _ = ct.cancelled() => Err(RemoteFailure::new("CANCELLED", "Port forwarding was cancelled.")),
+        result = operation => result,
+    }
+}
+
+/// An unreported listener must close if writing the verified keys fails or
+/// the tool call is dropped while waiting for that write.
+struct TunnelPublication<'a> {
+    manager: &'a TunnelManager,
+    pending: Option<Uuid>,
+}
+
+impl Drop for TunnelPublication<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.pending {
+            self.manager.stop(id);
+        }
+    }
+}
+
 async fn exec_host(
     gates: &CallGates,
     params: ExecParams,
     stdin: Option<String>,
+    activity: &CallActivity,
 ) -> Result<ssh::RemoteResult, RemoteFailure> {
     let (store, host) = tool::load_host(&params.alias).await?;
     tool::validate_profile(&host)?;
     ssh::validate_stdin(stdin.as_deref())?;
-    let approved = crate::approval::authorize(crate::approval::Review::new(
-        std::slice::from_ref(&host),
-        &store.hosts,
-        vec![params.command.clone()],
-        stdin.as_deref(),
-        None,
-    )?)
-    .await?;
+    let approved = activity
+        .authorize(crate::approval::Review::new(
+            std::slice::from_ref(&host),
+            &store.hosts,
+            vec![params.command.clone()],
+            stdin.as_deref(),
+            None,
+        )?)
+        .await?;
     let _guard = gates.single_host(&host, &store.hosts, 1).await;
+    activity.running();
     connection::execute_with_input_async(
         &host,
         &store.hosts,
@@ -724,18 +1253,20 @@ async fn exec_host(
 async fn exec_many_host(
     gates: &CallGates,
     params: ExecManyParams,
+    activity: &CallActivity,
 ) -> Result<ssh::RemoteManyResult, RemoteFailure> {
     tool::validate_commands(&params.commands)?;
     let (store, host) = tool::load_host(&params.alias).await?;
     tool::validate_profile(&host)?;
-    let approved = crate::approval::authorize(crate::approval::Review::new(
-        std::slice::from_ref(&host),
-        &store.hosts,
-        params.commands.clone(),
-        None,
-        None,
-    )?)
-    .await?;
+    let approved = activity
+        .authorize(crate::approval::Review::new(
+            std::slice::from_ref(&host),
+            &store.hosts,
+            params.commands.clone(),
+            None,
+            None,
+        )?)
+        .await?;
     let concurrency = params
         .max_concurrency
         .unwrap_or(DEFAULT_BATCH_CONCURRENCY)
@@ -744,6 +1275,7 @@ async fn exec_many_host(
     let _guard = gates
         .single_host(&host, &store.hosts, concurrency as u32)
         .await;
+    activity.running();
     let mut limits = host_limits(
         &host,
         params.connect_timeout_ms,
@@ -761,23 +1293,26 @@ async fn exec_many_host(
 async fn exec_sudo_host(
     gates: &CallGates,
     params: crate::sudo::Request,
+    activity: &CallActivity,
 ) -> Result<ssh::RemoteResult, RemoteFailure> {
     let (store, host) = tool::load_host(&params.alias).await?;
     tool::validate_profile(&host)?;
     let target = crate::sudo::validate(&host, &params.program, &params.args, Some(&params.user))?;
-    let approved = crate::approval::authorize(crate::approval::Review::new(
-        std::slice::from_ref(&host),
-        &store.hosts,
-        vec![format!(
-            "{} {}",
-            params.program,
-            serde_json::to_string(&params.args).unwrap_or_default()
-        )],
-        None,
-        Some(target.clone()),
-    )?)
-    .await?;
+    let approved = activity
+        .authorize(crate::approval::Review::new(
+            std::slice::from_ref(&host),
+            &store.hosts,
+            vec![format!(
+                "{} {}",
+                params.program,
+                serde_json::to_string(&params.args).unwrap_or_default()
+            )],
+            None,
+            Some(target.clone()),
+        )?)
+        .await?;
     let _guard = gates.single_host(&host, &store.hosts, 1).await;
+    activity.running();
     connection::execute_sudo_async(
         &host,
         &store.hosts,
@@ -797,23 +1332,29 @@ async fn exec_sudo_host(
 async fn exec_su_host(
     gates: &CallGates,
     params: crate::su::Request,
+    activity: &CallActivity,
 ) -> Result<ssh::RemoteResult, RemoteFailure> {
     let (store, host) = tool::load_host(&params.alias).await?;
     tool::validate_profile(&host)?;
     let target = crate::su::validate(&host, &params.program, &params.args, Some(&params.user))?;
-    let approved = crate::approval::authorize(crate::approval::Review::new(
-        std::slice::from_ref(&host),
-        &store.hosts,
-        vec![format!(
-            "su → {target}: {} {}",
-            params.program,
-            serde_json::to_string(&params.args).unwrap_or_default()
-        )],
-        None,
-        None,
-    )?)
-    .await?;
+    let approved = activity
+        .authorize(
+            crate::approval::Review::new(
+                std::slice::from_ref(&host),
+                &store.hosts,
+                vec![format!(
+                    "{} {}",
+                    params.program,
+                    serde_json::to_string(&params.args).unwrap_or_default()
+                )],
+                None,
+                None,
+            )?
+            .with_su_user(target.clone()),
+        )
+        .await?;
     let _guard = gates.single_host(&host, &store.hosts, 1).await;
+    activity.running();
     connection::execute_su_async(
         &host,
         &store.hosts,
@@ -828,6 +1369,409 @@ async fn exec_su_host(
         ),
     )
     .await
+}
+
+/// Tracks one MCP call, including cancellation while waiting for approval or a slot.
+pub(crate) struct CallActivity {
+    event: NormalCallEvent,
+    finished: bool,
+    started: Instant,
+    requested: Option<usize>,
+    history: bool,
+    audit: bool,
+    transfer: Option<(crate::sftp::TransferAudit, bool)>,
+}
+
+struct AuditOnly(Option<CallActivity>);
+
+impl AuditOnly {
+    fn finish<T: Serialize>(
+        self,
+        outcome: Result<T, RemoteFailure>,
+        metrics: impl FnOnce(&T) -> serde_json::Value,
+    ) -> CallToolResult {
+        self.record(&outcome, metrics);
+        finish(outcome)
+    }
+
+    fn record<T>(
+        self,
+        outcome: &Result<T, RemoteFailure>,
+        metrics: impl FnOnce(&T) -> serde_json::Value,
+    ) {
+        if let Some(call) = self.0 {
+            call.record_plain(outcome, metrics);
+        }
+    }
+}
+
+impl CallActivity {
+    fn new<'a>(tool: &str, hosts: impl IntoIterator<Item = &'a str>, command: &str) -> Self {
+        Self {
+            event: NormalCallEvent::new(Uuid::new_v4(), tool, hosts, command),
+            finished: false,
+            started: Instant::now(),
+            requested: None,
+            history: true,
+            audit: true,
+            transfer: None,
+        }
+    }
+
+    fn audit_only(tool: &str, host: Option<&str>) -> AuditOnly {
+        AuditOnly(crate::logging::is_enabled().then(|| {
+            let mut call = Self::new(tool, host, "");
+            call.history = false;
+            call
+        }))
+    }
+
+    fn record_plain<T>(
+        mut self,
+        outcome: &Result<T, RemoteFailure>,
+        metrics: impl FnOnce(&T) -> serde_json::Value,
+    ) {
+        let mut event = self.event.clone();
+        if let Err(error) = outcome {
+            record_activity_failure(&mut event, error.code);
+        } else {
+            event.status = "completed".into();
+        }
+        self.record_audit(&event, || {
+            outcome.as_ref().map_or(serde_json::Value::Null, metrics)
+        });
+        self.finished = true;
+    }
+
+    pub(crate) async fn authorize(
+        &self,
+        review: crate::approval::Review,
+    ) -> Result<bool, RemoteFailure> {
+        crate::approval::authorize(self.event.id, review).await
+    }
+
+    pub(crate) fn running(&self) {
+        let mut event = self.event.clone();
+        event.status = "running".into();
+        report_activity(event);
+    }
+
+    fn finish<T: Serialize + ActivityResult>(
+        mut self,
+        outcome: Result<T, RemoteFailure>,
+    ) -> CallToolResult {
+        self.record(&outcome);
+        finish(outcome)
+    }
+
+    fn record<T: ActivityResult>(&mut self, outcome: &Result<T, RemoteFailure>) {
+        report_activity(self.prepare_terminal_event(outcome));
+    }
+
+    async fn record_async<T: ActivityResult>(&mut self, outcome: &Result<T, RemoteFailure>) {
+        let event = self.prepare_terminal_event(outcome);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::task::spawn_blocking(move || {
+                crate::temporary_secrets::report_call_activity(event)
+            }),
+        )
+        .await;
+    }
+
+    fn prepare_terminal_event<T: ActivityResult>(
+        &mut self,
+        outcome: &Result<T, RemoteFailure>,
+    ) -> NormalCallEvent {
+        let mut event = self.event.clone();
+        match outcome {
+            Ok(result) => result.record_activity(&mut event),
+            Err(error) => record_activity_failure(&mut event, error.code),
+        }
+        if self.audit {
+            self.record_audit(&event, || match outcome {
+                Ok(result) => result.audit_metrics(),
+                Err(_) => self.failure_metrics(&event),
+            });
+        }
+        self.finished = true;
+        event
+    }
+
+    fn record_audit(&self, event: &NormalCallEvent, metrics: impl FnOnce() -> serde_json::Value) {
+        crate::logging::record("mcp", &event.tool, || {
+            let mut metrics = metrics();
+            if event.tool == "exec_many"
+                && let Some(fields) = metrics.as_object_mut()
+            {
+                fields.insert(
+                    "duration_ms".into(),
+                    serde_json::json!(crate::logging::ms(self.started.elapsed())),
+                );
+            }
+            if let Some((options, background)) = self.transfer
+                && let serde_json::Value::Object(options) = options.metrics(background)
+            {
+                if let Some(fields) = metrics.as_object_mut() {
+                    fields.extend(options);
+                } else {
+                    metrics = serde_json::Value::Object(options);
+                }
+            }
+            if matches!(
+                event.tool.as_str(),
+                "exec" | "exec_stdin" | "exec_sudo" | "exec_su" | "probe"
+            ) {
+                let head = crate::activity::command_preview(&event.summary);
+                if let Some(basename) = head.rsplit('/').next().filter(|name| !name.is_empty()) {
+                    if !metrics.is_object() {
+                        metrics = serde_json::json!({});
+                    }
+                    metrics["command_head"] = serde_json::json!(basename);
+                }
+            }
+            crate::logging::Fields {
+                call_id: Some(event.id),
+                host: if event.host_count == 1 {
+                    event.hosts.first().map(String::as_str)
+                } else {
+                    None
+                },
+                hosts: (event.host_count > 1).then_some(event.hosts.as_slice()),
+                status: Some(&event.status),
+                error_code: event.error_code.as_deref(),
+                duration_ms: Some(crate::logging::ms(self.started.elapsed())),
+                ..Default::default()
+            }
+            .with_metrics(metrics)
+        });
+    }
+
+    fn failure_metrics(&self, event: &NormalCallEvent) -> serde_json::Value {
+        let requested = match event.tool.as_str() {
+            "exec_many" => self.requested.unwrap_or(0),
+            "batch_exec" | "batch_probe" => event.host_count,
+            _ => return serde_json::Value::Null,
+        };
+        let cancelled = event.status == "cancelled";
+        serde_json::json!({
+            "requested": requested, "succeeded": 0, "remote_errors": 0,
+            "failed": if cancelled { 0 } else { requested },
+            "cancelled": if cancelled { requested } else { 0 },
+            "duration_ms": crate::logging::ms(self.started.elapsed()),
+        })
+    }
+}
+
+impl Drop for CallActivity {
+    fn drop(&mut self) {
+        if !self.finished && (self.history || (self.audit && crate::logging::is_enabled())) {
+            let mut event = self.event.clone();
+            record_activity_failure(&mut event, "CANCELLED");
+            if self.audit {
+                self.record_audit(&event, || self.failure_metrics(&event));
+            }
+            if self.history {
+                report_activity(event);
+            }
+        }
+    }
+}
+
+fn report_activity(event: NormalCallEvent) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(move || crate::temporary_secrets::report_call_activity(event));
+    }
+}
+
+fn record_activity_failure(event: &mut NormalCallEvent, code: &str) {
+    event.status = match code {
+        "APPROVAL_CANCELLED" | "CANCELLED" => "cancelled",
+        "APPROVAL_EXPIRED" => "expired",
+        _ => "failed",
+    }
+    .into();
+    event.error_code = Some(code.into());
+}
+
+trait ActivityResult {
+    fn record_activity(&self, event: &mut NormalCallEvent);
+
+    fn audit_metrics(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+}
+
+impl ActivityResult for editor::EditorResult {
+    fn record_activity(&self, event: &mut NormalCallEvent) {
+        event.status = if self.status == "cancelled" {
+            "cancelled"
+        } else {
+            "completed"
+        }
+        .into();
+    }
+}
+
+impl ActivityResult for ssh::RemoteResult {
+    fn audit_metrics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "exit_code": self.exit_code, "stdout_bytes": self.stdout.len(),
+            "stderr_bytes": self.stderr.len(), "output_truncated": self.output_truncated,
+        })
+    }
+
+    fn record_activity(&self, event: &mut NormalCallEvent) {
+        event.exit_code = Some(self.exit_code);
+        event.status = if self.exit_code == 0 && self.status != "remote_error" {
+            "completed"
+        } else {
+            "remote_error"
+        }
+        .into();
+    }
+}
+
+fn tunnel_detail(snapshot: &TunnelSnapshot) -> String {
+    format!(
+        "{} -> {}",
+        snapshot.local_addr,
+        tunnel::remote_address(&snapshot.remote_host, snapshot.remote_port),
+    )
+}
+
+impl ActivityResult for TunnelStarted {
+    fn audit_metrics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tunnel_id": self.tunnel_id, "local_addr": self.local_address,
+            "remote_addr": self.remote_address,
+        })
+    }
+
+    fn record_activity(&self, event: &mut NormalCallEvent) {
+        event.status = "completed".into();
+        event.detail = Some(format!("{} -> {}", self.local_address, self.remote_address));
+    }
+}
+
+impl ActivityResult for TunnelsStopped {
+    fn audit_metrics(&self) -> serde_json::Value {
+        serde_json::json!({"stopped": self.stopped})
+    }
+
+    fn record_activity(&self, event: &mut NormalCallEvent) {
+        event.status = "completed".into();
+        if event.detail.is_none() {
+            event.detail = Some(self.stopped.to_string());
+        }
+    }
+}
+
+impl ActivityResult for ssh::RemoteManyResult {
+    fn audit_metrics(&self) -> serde_json::Value {
+        let count = |status| {
+            self.results
+                .iter()
+                .filter(|result| result.status == status)
+                .count()
+        };
+        serde_json::json!({
+            "requested": self.results.len(), "succeeded": count("ok"),
+            "remote_errors": count("remote_error"), "failed": count("error"),
+            "cancelled": count("cancelled"),
+        })
+    }
+
+    fn record_activity(&self, event: &mut NormalCallEvent) {
+        let succeeded = self
+            .results
+            .iter()
+            .filter(|result| result.status == "ok")
+            .count();
+        record_group(event, self.status, succeeded, self.results.len());
+    }
+}
+
+impl ActivityResult for tool::BatchResult {
+    fn audit_metrics(&self) -> serde_json::Value {
+        self.audit_summary()
+    }
+
+    fn record_activity(&self, event: &mut NormalCallEvent) {
+        let (status, succeeded, requested) = self.activity_summary();
+        record_group(event, status, succeeded, requested);
+    }
+}
+
+fn record_group(event: &mut NormalCallEvent, status: &str, succeeded: usize, requested: usize) {
+    event.status = match status {
+        "ok" => "completed",
+        "remote_error" | "completed_with_remote_errors" => "remote_error",
+        _ => "failed",
+    }
+    .into();
+    event.detail = Some(format!("{succeeded}/{requested}"));
+}
+
+#[cfg(test)]
+#[test]
+fn mcp_audit_records_only_executable_basename_and_output_lengths() {
+    use crate::logging::{self, tests::isolated};
+    if !isolated("mcp::mcp_audit_records_only_executable_basename_and_output_lengths") {
+        return;
+    }
+    logging::set_enabled(true);
+    let path = crate::storage::hosts_path().unwrap();
+    std::fs::write(path, r#"{"logging_enabled":true}"#).unwrap();
+    logging::init("mcp");
+    let activity = CallActivity::new(
+        "exec_stdin",
+        ["test-host"],
+        "/private-home/do-work --token argument-sentinel",
+    );
+    let result = ssh::RemoteResult {
+        status: "remote_error",
+        alias: "test-host".into(),
+        exit_code: 7,
+        stdout: "stdout-sentinel".into(),
+        stderr: "stderr-sentinel".into(),
+        output_truncated: true,
+        sudo_user: None,
+        su_user: None,
+        host_fingerprint: None,
+        host_key_algorithm: None,
+        auth_key_fingerprint: None,
+        verified_host_keys: vec![],
+    };
+    let mut activity = activity;
+    activity.event.detail = Some("stdin-sentinel".into());
+    activity.prepare_terminal_event(&Ok(result));
+    let mut failed = CallActivity::new("upload_file", ["test-host"], "");
+    failed.event.detail = Some("path-sentinel".into());
+    failed.prepare_terminal_event(&Err::<crate::sftp::TransferResult, _>(RemoteFailure::new(
+        "SFTP_FAILED",
+        "server-message-sentinel",
+    )));
+    logging::shutdown(0);
+    let lines = logging::read_recent(10);
+    let command = lines
+        .iter()
+        .find(|entry| entry.event == "exec_stdin")
+        .unwrap();
+    assert_eq!(command.status.as_deref(), Some("remote_error"));
+    let metrics = command.metrics.as_ref().unwrap();
+    assert_eq!(metrics["command_head"], "do-work");
+    assert_eq!(metrics["exit_code"], 7);
+    assert_eq!(metrics["stdout_bytes"], "stdout-sentinel".len());
+    assert_eq!(metrics["stderr_bytes"], "stderr-sentinel".len());
+    assert_eq!(metrics["output_truncated"], true);
+    let upload = lines
+        .iter()
+        .find(|entry| entry.event == "upload_file")
+        .unwrap();
+    assert_eq!(upload.error_code.as_deref(), Some("SFTP_FAILED"));
+    let all = serde_json::to_string(&lines).unwrap();
+    assert!(!all.contains("sentinel") && !all.contains("private-home"));
 }
 
 /// Dropping the operation future on cancellation releases its channel, pooled
@@ -847,14 +1791,21 @@ where
     }
 }
 
-fn disconnect_hosts(params: DisconnectParams) -> Result<DisconnectResult, RemoteFailure> {
+async fn disconnect_hosts(
+    tunnels: &TunnelManager,
+    params: DisconnectParams,
+) -> Result<DisconnectResult, RemoteFailure> {
     let disconnected = match params.alias {
         Some(alias) => {
             let store = load_store()?;
             let host = tool::find_host(&store, &alias)?;
+            tunnels.stop_for_host_async(host.id).await;
             ssh::disconnect_host(Some(host.id))
         }
-        None => ssh::disconnect_all(),
+        None => {
+            tunnels.stop_all_async().await;
+            ssh::disconnect_all()
+        }
     };
     Ok(DisconnectResult {
         schema_version: SCHEMA_VERSION,
@@ -958,80 +1909,34 @@ fn tool_result<T: Serialize>(value: &T, is_error: bool) -> CallToolResult {
 
 fn instructions() -> String {
     format!(
-        "codex-hosts gives Codex access to saved SSH/Telnet hosts without exposing credentials. \
-Passwords, key passphrases, and FIDO PINs are entered only in the app's own windows and never \
-appear in tool parameters or results. Results use tool-protocol schema_version {schema}. A single command returns ok, \
-remote_error (non-zero exit_code), or error with a code. \
-For batches inspect results by host even when the overall status is completed_with_errors. \
-APPROVAL_TARGET_CHANGED stops execution on the affected target. Keep completed hosts out of any retry. \
-Review the updated destination before retrying an affected host within the user's request. \
-After cancellation, a disconnect or a client timeout, an already-started remote command may still be running. \
-Check its state or completion log before any restart. \
-When omitted, connect_timeout_ms and command_timeout_ms use the host profile's defaults, else \
-{connect} ms and {command} ms respectively. SSH applies the connect timeout to individual connection and \
-authentication phases. Telnet uses it for TCP only and includes login in the command timeout. \
-batch_timeout_ms starts after batch admission and any required approval. It has no default deadline. \
-Remote timeout values are capped at {max_timeout} ms. A batch accepts up to {max_hosts} hosts and \
-{max_out} bytes of output. max_concurrency defaults to {default_conc} and ranges from 1 to {max_conc}. \
-A batch caps workers by host count. exec_many accepts up to {max_many} commands on one host and \
-also caps concurrency by that host's max_channels. \
-SSH hosts authenticate with a password, a private key (including OpenSSH FIDO handles), or an \
-SSH agent; Telnet hosts with a password. Every call authenticates again unless the host's profile \
-keeps the session; a hardware key may need a touch on each call. A host's optional require_call_approval \
-setting (default false, changed only in the app) asks for one GUI approval before each SSH tool call, \
-covering all listed commands and hosts from call launch to completion; authorization never carries \
-over to another call, even on a kept connection. Temporary secret fields require approval by default, \
-unless the user has disabled it for every referenced field in the app. Saved fields can be reused \
-across calls. Only the user can clear them in the temporary secrets window. \
-On TEMPORARY_WINDOW_INCOMPATIBLE, ask the user to exit the old tray app when ready to lose its values and reopen the updated app. \
-Use the requested host operation for an unlisted alias so it can discover configured vault hosts. \
-After ALIAS_NOT_FOUND, open the editor if local creation is intended. For PROFILE_INVALID or \
-CREDENTIAL_MISSING, open it for the affected alias. For HOSTKEY_UNKNOWN or HOSTKEY_MISMATCH, \
-use the reported hop and observed key. Only saved or trusted confirms the editor action. \
-Opening a new local alias can persist prefilled details immediately. Cancellation does not undo earlier \
-writes, and after EDITOR_TIMEOUT the window can still save. has_required_secret:false can mean a \
-missing credential or a read failure. For CREDENTIAL_READ_FAILED check the Windows user and \
-Credential Manager access before asking for a replacement. \
-Bitwarden and 1Password can cache host facts and login passwords in process memory. \
-Each service defaults to {cache_minutes} idle minutes, renewed on a hit. Zero disables caching. \
-External edits may remain unseen until a fresh read. The user can clear the cache in Credential services. \
-Bitwarden checks its unlock policy on each use and skips login caching under its every-call policy. \
-A host whose list entry reports \
-credential_source bitwarden is defined by a Login item in one folder of the user's Bitwarden vault \
-(name = alias, ssh:// or telnet:// URI = endpoint, username and password = login). \
-The official bw CLI supplies fresh reads. Looking up an unknown alias can discover a new folder item. \
-While the vault is locked, list_hosts keeps those hosts as last seen and a call to one waits while \
-the codex-hosts window asks the user for the master password (inside the call approval when one is \
-due); BITWARDEN_LOCKED means that prompt was cancelled or expired. BITWARDEN_SIGNED_OUT and \
-BITWARDEN_DISABLED mean the user must log in or enable Bitwarden in the window (switched off, those \
-hosts are not listed). Never ask for the master password in chat or run bw yourself. \
-BITWARDEN_ITEM_MISSING or BITWARDEN_ITEM_MISMATCH means the item was removed or no longer describes a \
-host. Repair it in Bitwarden, or use open_host_editor if the alias still belongs to a listed Bitwarden profile. \
-A host whose list entry reports credential_source onepassword is a Login item in one vault of the \
-user's 1Password account (title = alias, ssh:// or telnet:// URL = endpoint, username and password = \
-login). The official op CLI and the 1Password app supply fresh reads. The window creates, edits \
-and archives items. list_hosts shows the last locally known hosts. A call to such a host may wait while the \
-1Password app asks the user to allow codex-hosts. ONEPASSWORD_LOCKED means that prompt was declined \
-or not answered; ONEPASSWORD_UNAVAILABLE, ONEPASSWORD_NOT_CONFIGURED, ONEPASSWORD_CLI_UNSUPPORTED, \
-and ONEPASSWORD_DISABLED mean the user must open the 1Password app or finish or enable its setup in \
-the codex-hosts window; ONEPASSWORD_ITEM_MISSING or ONEPASSWORD_ITEM_MISMATCH means the item was \
-removed or no longer describes a host. Repair it in 1Password, or use open_host_editor if the alias still belongs to a listed 1Password profile. \
-Never ask for 1Password \
-credentials in chat or run op yourself. \
-exec_sudo accepts an absolute program and argv, \
-requires an explicit user on every call (choose root explicitly), and normally reuses the saved login password of the current SSH user when that user \
-is requested for sudo authentication. Each Advanced switch authorizes saved-password supply for its own purpose; false never rules out passwordless execution. Optional saved account passwords override it. An empty sudo_credentials \
-list does not mean sudo is unavailable; sudo_login_password_available reports login-password availability. \
-It requires the fixed /bin/sh launcher to be allowed by sudoers and accepts no stdin or passwords. \
-For SUDO_AUTO_AUTH_DISABLED or SUDO_CREDENTIAL_MISSING, use open_host_editor. \
-For su use exec_su with required per-call user, an absolute program and exact argv with independent Advanced permission for password supply. \
-Su authenticates the target user; passwords from the shared sudo_credentials list are optional for \
-remote passwordless policies, including root-to-user. No record is required on that path. Results \
-include su_user. For SU_AUTO_AUTH_DISABLED or SU_CREDENTIAL_MISSING, use open_host_editor. Retry corrected pre-execution failures only for the affected work. Reconcile any uncertain execution first.",
+        "codex-hosts provides MCP access to saved SSH/Telnet hosts and memory-only local project secrets without exposing credentials. \
+Secrets stay in app windows or vault prompts and never appear in parameters or results. \
+Results use schema_version {schema} (`ok`, `remote_error` for non-zero exit with isError:false, or `error` with `code`). \
+Inspect per-host results in batches even when overall status is completed_with_errors; on APPROVAL_TARGET_CHANGED, keep completed hosts out of retries and re-verify affected targets. \
+After cancellation, disconnect, or timeout, inspect remote state read-only before retrying. \
+Timeouts (ms, cap {max_timeout} ms): omitted connect_timeout_ms/command_timeout_ms use the host profile's defaults, else {connect} and {command} ms (SSH applies connect timeout per phase; Telnet applies it to TCP only and includes login in command timeout). \
+batch_timeout_ms starts after admission and approval (no default). \
+Batches accept up to {max_hosts} hosts, {max_out} bytes output, max_concurrency {default_conc} (1–{max_conc}); exec_many accepts up to {max_many} commands capped by max_channels. \
+SFTP (SSH only): sftp_stat (missing returns exists:false), sftp_list, upload_file and download_file (absolute local_path, nonempty NUL-free remote_path; overwrite:false and create_parents:false by default; atomic upload by default unless resume:true), upload_dir and download_dir (skip symlinks, exclude globs, skip_existing, max_files cap 10000). \
+SFTP idle timeout is 60000 ms; optional timeout_ms caps at 86400000 ms. \
+Use background:true for a transfer_id, transfer_status (wait_ms up to 60000 requires transfer_id; transfer_id conflicts with alias), transfer_cancel. \
+SFTP errors: UNSUPPORTED_PROTOCOL, LOCAL_FILE_ERROR, SFTP_INVALID_PATH, SFTP_UNAVAILABLE (fallback: exec_stdin up to 1 MiB UTF-8), SFTP_NOT_FOUND, SFTP_PERMISSION_DENIED, SFTP_ALREADY_EXISTS, SFTP_IS_DIRECTORY, SFTP_RESUME_MISMATCH, SFTP_INVALID_OPTIONS, SFTP_LIMIT, SFTP_TIMEOUT, SFTP_FAILED, TRANSFER_LIMIT (16 slots), TRANSFER_NOT_FOUND. \
+Tunnels (SSH only): tunnel_start, tunnel_list, tunnel_stop (local_bind (loopback-only, ::1 supported) and remote_host default to 127.0.0.1; local_port defaults to 0; remote_port 1–65535; limit {max_tunnels} tunnels per manager and {max_streams} streams per tunnel). \
+Tunnels end on tunnel_stop, disconnect, SSH drop, or server exit; disconnect stops matching tunnels while `disconnected` counts retained SSH sessions only. \
+Tunnel errors: TUNNEL_INVALID_SPEC, TUNNEL_BIND_FAILED, TUNNEL_LIMIT, TUNNEL_NOT_FOUND, TUNNEL_DISCONNECTED, TUNNEL_FAILED. \
+Approvals & trust: require_call_approval reviews the whole SSH/SFTP/tunnel call before connecting (single-use; never carries over). \
+Try unlisted aliases with the requested host operation first for vault discovery; use open_host_editor for ALIAS_NOT_FOUND (if creating locally), PROFILE_INVALID, CREDENTIAL_MISSING, or HOSTKEY_UNKNOWN/HOSTKEY_MISMATCH (with reported hop and observed key). \
+Only saved/trusted confirms editor actions; CREDENTIAL_READ_FAILED requires checking Windows Credential Manager access. \
+Vault hosts (`credential_source` bitwarden or onepassword): never ask for vault credentials or run bw/op; process-memory login cache defaults to {cache_minutes} idle minutes (0 disables). \
+Errors BITWARDEN_LOCKED/SIGNED_OUT/DISABLED/ITEM_MISSING/ITEM_MISMATCH and ONEPASSWORD_LOCKED/UNAVAILABLE/NOT_CONFIGURED/CLI_UNSUPPORTED/DISABLED/ITEM_MISSING/ITEM_MISMATCH are resolved by the user in the app or vault provider. \
+Privileged SSH: exec_sudo and exec_su require an explicit user (including root), absolute program, and exact argv; Advanced supply switches are independent and false still allows passwordless execution; open_host_editor handles SUDO_/SU_AUTO_AUTH_DISABLED or CREDENTIAL_MISSING. \
+Temporary secrets: fields require approval by default, persist across calls until cleared by the user in the app; on TEMPORARY_WINDOW_INCOMPATIBLE let the user exit and reopen the tray app.",
         schema = SCHEMA_VERSION,
         connect = DEFAULT_CONNECT_TIMEOUT.as_millis(),
         command = DEFAULT_COMMAND_TIMEOUT.as_millis(),
         max_timeout = tool::MAX_TOOL_TIMEOUT_MS,
+        max_tunnels = tunnel::MAX_TUNNELS,
+        max_streams = tunnel::MAX_STREAMS_PER_TUNNEL,
         max_hosts = tool::MAX_BATCH_HOSTS,
         max_many = tool::MAX_EXEC_MANY_COMMANDS,
         cache_minutes = crate::model::DEFAULT_LOGIN_CACHE_MINUTES,
@@ -1044,6 +1949,77 @@ include su_user. For SU_AUTO_AUTH_DISABLED or SU_CREDENTIAL_MISSING, use open_ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disabled_batch_targets_fail_before_acquiring_the_execution_gate() {
+        use crate::model::{VaultHostRef, VaultProvider};
+        use crate::storage::HostStore;
+
+        let gates = CallGates::new();
+        let _occupied = gates.batch().await;
+        for (provider, expected) in [
+            (VaultProvider::Bitwarden, "BITWARDEN_DISABLED"),
+            (VaultProvider::OnePassword, "ONEPASSWORD_DISABLED"),
+        ] {
+            for action in [BatchAction::Probe, BatchAction::Exec("hostname".into())] {
+                let mut host = HostProfile::new("disabled".into());
+                host.advanced.require_call_approval = true;
+                host.vault = Some(VaultHostRef {
+                    provider,
+                    item_id: host.id,
+                    ..Default::default()
+                });
+                let mut store = HostStore::default();
+                store.bitwarden.enabled = false;
+                store.onepassword.enabled = false;
+                store.hosts.push(host);
+                let activity = CallActivity::new("batch_probe", ["disabled"], "hostname");
+                let result = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    tool::execute_batch(
+                        store,
+                        vec!["disabled".into()],
+                        action,
+                        BatchOptions {
+                            max_concurrency: None,
+                            timeouts: Arc::new(batch_timeouts(None, None)),
+                            timeout_ms: None,
+                            continue_on_error: true,
+                        },
+                        &activity,
+                        &gates,
+                    ),
+                )
+                .await
+                .expect("admission must not wait for the busy execution gate");
+                assert_eq!(result.err().unwrap().code, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn call_activity_classifies_results_without_copying_error_messages() {
+        let mut event = NormalCallEvent::new(Uuid::new_v4(), "batch_exec", ["host"], "uname");
+        for (status, expected) in [
+            ("ok", "completed"),
+            ("completed_with_remote_errors", "remote_error"),
+            ("completed_with_errors", "failed"),
+        ] {
+            record_group(&mut event, status, 2, 3);
+            assert_eq!(event.status, expected);
+            assert_eq!(event.detail.as_deref(), Some("2/3"));
+        }
+        for (code, expected) in [
+            ("APPROVAL_CANCELLED", "cancelled"),
+            ("CANCELLED", "cancelled"),
+            ("APPROVAL_EXPIRED", "expired"),
+            ("SSH_TIMEOUT", "failed"),
+        ] {
+            record_activity_failure(&mut event, code);
+            assert_eq!(event.status, expected);
+            assert_eq!(event.error_code.as_deref(), Some(code));
+        }
+    }
 
     #[test]
     fn tools_declare_risk_annotations_and_stable_names() {
@@ -1061,6 +2037,8 @@ mod tests {
                 "batch_exec",
                 "batch_probe",
                 "disconnect",
+                "download_dir",
+                "download_file",
                 "exec",
                 "exec_many",
                 "exec_stdin",
@@ -1070,9 +2048,18 @@ mod tests {
                 "list_hosts",
                 "open_host_editor",
                 "probe",
+                "sftp_list",
+                "sftp_stat",
                 "temporary_secrets_open",
                 "temporary_secrets_run",
-                "temporary_secrets_status"
+                "temporary_secrets_status",
+                "transfer_cancel",
+                "transfer_status",
+                "tunnel_list",
+                "tunnel_start",
+                "tunnel_stop",
+                "upload_dir",
+                "upload_file"
             ]
         );
         for tool in &tools {
@@ -1095,7 +2082,16 @@ mod tests {
             }
             let executes =
                 name.starts_with("exec") || name == "batch_exec" || name == "temporary_secrets_run";
-            let connects = executes || name == "probe" || name == "batch_probe";
+            let transfers = matches!(
+                name,
+                "upload_file" | "download_file" | "upload_dir" | "download_dir"
+            );
+            let connects = executes
+                || transfers
+                || matches!(
+                    name,
+                    "probe" | "batch_probe" | "tunnel_start" | "sftp_stat" | "sftp_list"
+                );
             let read_only = matches!(
                 name,
                 "agent_identities"
@@ -1104,15 +2100,28 @@ mod tests {
                     | "probe"
                     | "batch_probe"
                     | "temporary_secrets_status"
+                    | "tunnel_list"
+                    | "sftp_stat"
+                    | "sftp_list"
+                    | "transfer_status"
             );
             assert_eq!(annotations.read_only_hint, Some(read_only), "{name}");
             assert_eq!(annotations.open_world_hint, Some(connects), "{name}");
-            if matches!(name, "disconnect" | "probe" | "batch_probe") {
+            if matches!(
+                name,
+                "disconnect" | "probe" | "batch_probe" | "tunnel_stop" | "transfer_cancel"
+            ) {
                 assert_eq!(annotations.idempotent_hint, Some(true), "{name}");
                 assert_eq!(annotations.destructive_hint, Some(false), "{name}");
             }
-            if executes {
+            if executes || transfers {
                 assert_eq!(annotations.destructive_hint, Some(true), "{name}");
+            }
+            if matches!(
+                name,
+                "tunnel_start" | "tunnel_list" | "sftp_stat" | "sftp_list" | "transfer_status"
+            ) {
+                assert_eq!(annotations.destructive_hint, Some(false), "{name}");
             }
         }
     }
@@ -1150,6 +2159,28 @@ mod tests {
         refuses_stdin::<ExecParams>(serde_json::json!({"alias":"a","command":"python3 -"}));
         refuses_stdin::<ExecManyParams>(serde_json::json!({"alias":"a","commands":["uptime"]}));
         refuses_stdin::<BatchExecParams>(serde_json::json!({"aliases":["a"],"command":"uptime"}));
+        refuses_stdin::<UploadFileParams>(
+            serde_json::json!({"alias":"a","local_path":"a.bin","remote_path":"/tmp/a.bin"}),
+        );
+        refuses_stdin::<DownloadFileParams>(
+            serde_json::json!({"alias":"a","local_path":"a.bin","remote_path":"/tmp/a.bin"}),
+        );
+        let paths = serde_json::json!({"alias":"a","local_path":"tree","remote_path":"~/tree"});
+        refuses_stdin::<UploadDirParams>(paths.clone());
+        refuses_stdin::<DownloadDirParams>(paths);
+        refuses_stdin::<StatParams>(serde_json::json!({"alias":"a","remote_path":"~"}));
+        refuses_stdin::<ListParams>(serde_json::json!({"alias":"a","remote_path":"."}));
+        refuses_stdin::<TransferStatusParams>(serde_json::json!({}));
+        refuses_stdin::<TransferCancelParams>(serde_json::json!({}));
+        assert!(!accepts::<DownloadDirParams>(serde_json::json!({
+            "alias":"a","local_path":"tree","remote_path":"~/tree","atomic":true
+        })));
+        refuses_stdin::<TunnelStartParams>(serde_json::json!({"alias":"a","remote_port":1111}));
+        refuses_stdin::<TunnelListParams>(serde_json::json!({}));
+        refuses_stdin::<TunnelStopParams>(serde_json::json!({}));
+        assert!(!accepts::<DownloadFileParams>(serde_json::json!({
+            "alias":"a","local_path":"a.bin","remote_path":"/tmp/a.bin","mode":384
+        })));
         assert!(!accepts::<ExecParams>(
             serde_json::json!({"alias":"a","command":"id","command_timeout":5000})
         ));
@@ -1346,7 +2377,249 @@ mod tests {
         assert!(text.contains("120000"));
         assert!(text.contains("600000"));
         assert!(text.contains("256 hosts"));
-        assert!(text.contains("credential_source onepassword"));
+        assert!(text.contains("credential_source` bitwarden or onepassword"));
         assert!(text.contains("ONEPASSWORD_LOCKED"));
+        assert!(text.contains("disconnect stops matching tunnels"));
+        assert!(
+            text.len() <= 4500,
+            "instructions should stay concise ({} bytes)",
+            text.len()
+        );
+        for phrase in [
+            "upload_file and download_file",
+            "overwrite:false and create_parents:false",
+            "SFTP idle timeout is 60000 ms",
+            "86400000 ms",
+            "SFTP_UNAVAILABLE",
+            "SFTP_INVALID_PATH",
+            "sftp_stat",
+            "sftp_list",
+            "upload_dir",
+            "download_dir",
+            "transfer_status",
+            "transfer_cancel",
+            "SFTP_INVALID_OPTIONS",
+            "SFTP_RESUME_MISMATCH",
+            "SFTP_IS_DIRECTORY",
+            "SFTP_LIMIT",
+            "TRANSFER_LIMIT",
+            "TRANSFER_NOT_FOUND",
+            "LOCAL_FILE_ERROR",
+            "tunnel_start",
+            "tunnel_list",
+            "tunnel_stop",
+            "local_port defaults to 0",
+            "remote_host default to 127.0.0.1",
+            "16 tunnels per manager and 64 streams per tunnel",
+            "TUNNEL_INVALID_SPEC",
+            "TUNNEL_BIND_FAILED",
+            "TUNNEL_LIMIT",
+            "TUNNEL_NOT_FOUND",
+            "TUNNEL_DISCONNECTED",
+            "TUNNEL_FAILED",
+        ] {
+            assert!(text.contains(phrase), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn skill_docs_match_live_mcp_contract() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skill/codex-hosts");
+        let version = std::fs::read_to_string(root.join("VERSION")).unwrap();
+        assert_eq!(version.trim(), env!("CARGO_PKG_VERSION"));
+
+        let skill = std::fs::read_to_string(root.join("SKILL.md")).unwrap();
+        assert!(
+            skill.len() <= 3500,
+            "SKILL.md should stay concise ({} bytes)",
+            skill.len()
+        );
+        // Every references/*.md link in SKILL.md must exist and be non-empty.
+        let mut cursor = skill.as_str();
+        let mut linked = 0;
+        while let Some(pos) = cursor.find("references/") {
+            cursor = &cursor[pos..];
+            let end = cursor.find(')').expect("closing paren on reference link");
+            let target = cursor[..end].split('#').next().unwrap();
+            let path = root.join(target);
+            let meta = std::fs::metadata(&path).unwrap_or_else(|e| panic!("{target}: {e}"));
+            assert!(meta.len() > 0, "{target} must not be empty");
+            linked += 1;
+            cursor = &cursor[end..];
+        }
+        assert!(
+            linked >= 13,
+            "expected all 13 reference links, got {linked}"
+        );
+
+        let protocol = std::fs::read_to_string(root.join("references/tool-protocol.md")).unwrap();
+        for tool in Server::tool_router().list_all() {
+            let needle = format!("`{}`", tool.name);
+            assert!(
+                protocol.contains(&needle),
+                "tool-protocol.md missing tool {needle}"
+            );
+        }
+        assert!(protocol.contains("stops active tunnels"));
+
+        let errors = std::fs::read_to_string(root.join("references/errors.md")).unwrap();
+        for ghost in ["FIELD_NOT_FOUND", "SECRET_VALUE_INVALID"] {
+            assert!(
+                !errors.contains(ghost),
+                "errors.md must not list non-MCP ghost code {ghost}"
+            );
+        }
+        assert!(errors.contains("`exec_su` on Telnet"));
+        assert!(errors.contains("`transfer_status` `wait_ms` requires `transfer_id`"));
+
+        let approvals = std::fs::read_to_string(root.join("references/approvals.md")).unwrap();
+        for tool in [
+            "upload_file",
+            "download_dir",
+            "sftp_stat",
+            "sftp_list",
+            "tunnel_start",
+        ] {
+            assert!(
+                approvals.contains(&format!("`{tool}`")),
+                "approvals.md must document SSH approval for {tool}"
+            );
+        }
+
+        let disconnect = Server::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == "disconnect")
+            .unwrap();
+        assert!(
+            disconnect
+                .description
+                .as_deref()
+                .unwrap()
+                .contains("active tunnels")
+        );
+    }
+
+    #[tokio::test]
+    async fn file_transfer_tools_reject_telnet_and_relative_local_paths_before_approval() {
+        for direction in [Direction::Upload, Direction::Download] {
+            let request = || TransferRequest {
+                direction,
+                local_path: "relative.bin".into(),
+                remote_path: "/file.bin".into(),
+                overwrite: false,
+                create_parents: false,
+                mode: None,
+                atomic: None,
+                resume: false,
+            };
+            let mut host = HostProfile {
+                protocol: crate::model::Protocol::Telnet,
+                ..Default::default()
+            };
+            let failure = request().prepare(&host).await.err().unwrap();
+            assert_eq!(failure.code, "UNSUPPORTED_PROTOCOL");
+            host.protocol = crate::model::Protocol::Ssh;
+            let failure = request().prepare(&host).await.err().unwrap();
+            assert_eq!(failure.code, "LOCAL_FILE_ERROR");
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_status_and_cancel_use_server_local_ids_without_loading_hosts() {
+        let server = Server::new();
+        let ct = CancellationToken::new();
+        let all = server
+            .transfer_status(
+                Parameters(TransferStatusParams {
+                    transfer_id: None,
+                    alias: Some("absent".into()),
+                    wait_ms: None,
+                }),
+                ct.clone(),
+            )
+            .await;
+        assert_eq!(
+            all.structured_content.unwrap(),
+            serde_json::json!({
+                "schema_version": 1, "status": "ok", "transfers": []
+            })
+        );
+        let id = Uuid::new_v4();
+        let unknown = server
+            .transfer_status(
+                Parameters(TransferStatusParams {
+                    transfer_id: Some(id),
+                    alias: None,
+                    wait_ms: Some(1),
+                }),
+                ct,
+            )
+            .await;
+        assert_eq!(unknown.is_error, Some(true));
+        assert_eq!(
+            unknown.structured_content.unwrap()["code"],
+            "TRANSFER_NOT_FOUND"
+        );
+        let unknown = server
+            .transfer_cancel(Parameters(TransferCancelParams {
+                transfer_id: Some(id),
+            }))
+            .await;
+        assert_eq!(
+            unknown.structured_content.unwrap()["code"],
+            "TRANSFER_NOT_FOUND"
+        );
+        let all = server
+            .transfer_cancel(Parameters(TransferCancelParams { transfer_id: None }))
+            .await;
+        assert_eq!(all.structured_content.unwrap()["cancelled"], 0);
+    }
+
+    #[tokio::test]
+    async fn tunnel_tools_validate_loopback_and_handle_unknown_ids_without_loading_hosts() {
+        let server = Server::new();
+        let params = |bind| {
+            serde_json::from_value::<TunnelStartParams>(serde_json::json!({
+                "alias": "unused", "remote_port": 1111, "local_bind": bind
+            }))
+            .unwrap()
+        };
+        let defaults = params(None::<&str>).spec();
+        assert_eq!(defaults.local_bind, "127.0.0.1");
+        assert_eq!(defaults.remote_host, "127.0.0.1");
+        assert_eq!(defaults.local_port, 0);
+        for bind in ["0.0.0.0", "192.168.1.10", "::"] {
+            let result = server
+                .tunnel_start(Parameters(params(Some(bind))), CancellationToken::new())
+                .await;
+            assert_eq!(
+                result.structured_content.unwrap()["code"],
+                "TUNNEL_INVALID_SPEC"
+            );
+        }
+        assert!(params(Some("::1")).spec().validate().is_ok());
+        let result = server
+            .tunnel_list(Parameters(TunnelListParams { alias: None }))
+            .await;
+        assert_eq!(
+            result.structured_content.unwrap(),
+            serde_json::json!({
+                "schema_version": 1, "status": "ok", "tunnels": []
+            })
+        );
+        let result = server
+            .tunnel_stop(Parameters(TunnelStopParams {
+                tunnel_id: Some(Uuid::new_v4()),
+            }))
+            .await;
+        assert_eq!(
+            result.structured_content.unwrap()["code"],
+            "TUNNEL_NOT_FOUND"
+        );
+        let result = server
+            .tunnel_stop(Parameters(TunnelStopParams { tunnel_id: None }))
+            .await;
+        assert_eq!(result.structured_content.unwrap()["stopped"], 0);
     }
 }

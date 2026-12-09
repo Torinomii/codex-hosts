@@ -14,11 +14,14 @@ use serde::Serialize;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod activity;
 mod bitwarden;
 mod dialogs;
+mod file_transfer;
 mod host_form;
 mod host_list;
 mod jobs;
+mod logging;
 mod onepassword;
 #[cfg(test)]
 mod probe_tests;
@@ -27,6 +30,7 @@ mod status;
 pub(crate) mod theme;
 mod toolbar;
 mod transfer;
+mod tunnels;
 mod vault_cache;
 mod vaults;
 mod version;
@@ -145,6 +149,7 @@ fn tags_write(stored: &HostProfile, tags: &[String]) -> HostWrite {
 /// so a vault-backed host can write its item first and the store after.
 struct SavePlan {
     id: Uuid,
+    original: HostProfile,
     profile: HostProfile,
     credential_update: Option<(CredentialKind, Zeroizing<String>)>,
     sudo_updates: Vec<credentials::CredentialUpdate>,
@@ -157,6 +162,7 @@ struct SavePlan {
     /// "Test connection" asked for the save: the test runs once the item
     /// write lands.
     then_test: bool,
+    then_test_all: bool,
 }
 
 #[derive(Default)]
@@ -378,16 +384,6 @@ impl HostEditor {
         }
     }
 
-    /// The write to retry after an unlock: the current form when it still
-    /// edits the same item, else the kept write.
-    pub(super) fn vault_write_or(&self, fallback: HostWrite) -> HostWrite {
-        if self.is_vault_host() && (self.draft == fallback.item_id.is_none()) {
-            self.vault_write()
-        } else {
-            fallback
-        }
-    }
-
     fn login_user_changed(&self) -> bool {
         self.profile.username.trim() != self.original.username.trim()
     }
@@ -524,6 +520,13 @@ impl HostEditor {
 struct TestOperation {
     receiver: Receiver<connection::probes::Outcome>,
     _worker: Arc<connection::probes::Worker>,
+    snapshot: Arc<Vec<HostProfile>>,
+}
+
+struct ProbeUpdate {
+    snapshot: Arc<Vec<HostProfile>>,
+    refreshed: Vec<(crate::vault_hosts::ItemKey, crate::vault_hosts::HostFacts)>,
+    verified: Vec<VerifiedHostKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,6 +559,8 @@ enum EditorAction {
     Test,
     CancelCodex,
     BrowsePrivateKey,
+    FileTransfer,
+    PortForwarding,
     DiscoverFido,
     OpenFidoSetup,
     /// Closes a new host that was never saved.
@@ -591,6 +596,13 @@ enum FidoSetupAction {
     RecoverResident,
 }
 
+type PickerCallback = Box<dyn FnOnce(&mut HostsApp, PathBuf)>;
+
+struct FilePicker {
+    result: Receiver<Option<PathBuf>>,
+    apply: PickerCallback,
+}
+
 pub struct HostsApp {
     temporary: Option<crate::temporary_secrets::SecretsApp>,
     tray: Option<crate::tray::Tray>,
@@ -604,16 +616,24 @@ pub struct HostsApp {
     editor: Option<HostEditor>,
     status: StatusMessage,
     version: version::VersionPopover,
+    activity: activity::ActivityPopover,
+    logging_panel: logging::LoggingPanel,
     test_operations: HashMap<Uuid, TestOperation>,
-    test_hosts_snapshot: Option<Arc<Vec<HostProfile>>>,
+    probe_updates: Vec<ProbeUpdate>,
+    probe_save_retries: u32,
+    probe_retry_at: Option<Instant>,
     test_states: HashMap<Uuid, HostTestState>,
     testing_all: bool,
-    test_store_dirty: bool,
     repaint_context: egui::Context,
     fingerprint_prompt: Option<FingerprintPrompt>,
     delete_prompt: bool,
     persistence_prompt: Option<PersistencePrompt>,
     import_window_open: bool,
+    file_picker: Option<FilePicker>,
+    file_transfer: Option<file_transfer::TransferWindow>,
+    tunnels: Arc<crate::tunnel::TunnelManager>,
+    tunnels_window: tunnels::TunnelsWindow,
+    vault_cache_draft: [Option<u32>; 2],
     import_cleanup_prompt: Option<ImportCleanupPrompt>,
     fido_setup_prompt: Option<FidoSetupPrompt>,
     batch_mode: bool,
@@ -676,9 +696,10 @@ impl HostsApp {
                 (HostStore::blocked(error.clone()), Some(error))
             }
         };
+        theme::apply_theme(&context.egui_ctx, store.theme);
         let catalog = Catalog::for_locale(store.preferred_locale.as_deref());
         configure_fonts(&context.egui_ctx, catalog.locale());
-        let mut selected = store.hosts.first().map(|host| host.id);
+        let mut selected = store.served_hosts().next().map(|host| host.id);
         let mut created_now = None;
 
         if launch.codex_edit && startup_error.is_none() {
@@ -752,29 +773,25 @@ impl HostsApp {
                 StatusKind::Error,
                 catalog.format("storage_error", &[("error", &error)]),
             )
-        } else if let crate::storage::OwnerCheck::Mismatch { owner, .. } =
-            crate::storage::owner_check()
-        {
-            StatusMessage::new(
-                StatusKind::Warning,
-                catalog.format(
-                    "store_owner_warning",
-                    &[
-                        ("owner", &owner),
-                        ("command", &crate::storage::owner_repair_hint()),
-                    ],
-                ),
-            )
-        } else if let crate::storage::OwnerCheck::Unavailable(error) = crate::storage::owner_check()
-        {
-            StatusMessage::new(
-                StatusKind::Warning,
-                catalog.format("store_owner_unavailable", &[("error", &error)]),
-            )
-        } else if launch.codex_edit {
-            StatusMessage::info(catalog.text("draft_waiting"))
         } else {
-            StatusMessage::info(catalog.text("status_ready"))
+            match crate::storage::owner_check() {
+                crate::storage::OwnerCheck::Mismatch { owner, .. } => StatusMessage::new(
+                    StatusKind::Warning,
+                    catalog.format(
+                        "store_owner_warning",
+                        &[
+                            ("owner", &owner),
+                            ("command", &crate::storage::owner_repair_hint()),
+                        ],
+                    ),
+                ),
+                crate::storage::OwnerCheck::Unavailable(error) => StatusMessage::new(
+                    StatusKind::Warning,
+                    catalog.format("store_owner_unavailable", &[("error", &error)]),
+                ),
+                _ if launch.codex_edit => StatusMessage::info(catalog.text("draft_waiting")),
+                _ => StatusMessage::info(catalog.text("status_ready")),
+            }
         };
         let mut temporary = if launch.codex_edit {
             None
@@ -806,16 +823,29 @@ impl HostsApp {
             editor,
             status,
             version: version::VersionPopover::default(),
+            activity: activity::ActivityPopover::default(),
+            logging_panel: logging::LoggingPanel::default(),
             test_operations: HashMap::new(),
-            test_hosts_snapshot: None,
+            probe_updates: Vec::new(),
+            probe_save_retries: 0,
+            probe_retry_at: None,
             test_states: HashMap::new(),
             testing_all: false,
-            test_store_dirty: false,
             repaint_context: context.egui_ctx.clone(),
             fingerprint_prompt,
             delete_prompt: false,
             persistence_prompt: None,
             import_window_open: false,
+            file_picker: None,
+            file_transfer: None,
+            tunnels: {
+                let repaint = context.egui_ctx.clone();
+                Arc::new(crate::tunnel::TunnelManager::with_notifier(Arc::new(
+                    move || repaint.request_repaint(),
+                )))
+            },
+            tunnels_window: tunnels::TunnelsWindow::default(),
+            vault_cache_draft: [None; 2],
             import_cleanup_prompt: None,
             fido_setup_prompt: None,
             batch_mode: false,
@@ -852,16 +882,16 @@ impl HostsApp {
     /// Hosts the list can show: vault hosts are hidden while their password
     /// manager is switched off.
     fn visible_host_count(&self) -> usize {
-        self.store
-            .hosts
-            .iter()
-            .filter(|host| self.store.serves(host))
-            .count()
+        self.store.served_hosts().count()
     }
 
     /// Moves the form where the user asked, asking first when that would
     /// drop unsaved changes to the open host.
     fn switch_editor(&mut self, next: EditorSwitch) {
+        if self.editor.as_ref().is_some_and(|editor| editor.saving) {
+            self.set_status_key("busy");
+            return;
+        }
         let leaves = match next {
             EditorSwitch::Select(id) | EditorSwitch::Test(id) => self.selected != Some(id),
             // Deleting the open host drops its edits anyway.
@@ -918,6 +948,37 @@ impl HostsApp {
         self.set_status_key("status_ready");
     }
 
+    /// Applies a targeted update to the latest store. A failed save leaves the
+    /// window's store and editor as they were.
+    fn mutate_store<T>(
+        &mut self,
+        update: impl FnOnce(&mut HostStore) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.mutate_store_if_changed(|store| update(store).map(|value| (value, true)))
+    }
+
+    fn mutate_store_if_changed<T>(
+        &mut self,
+        update: impl FnOnce(&mut HostStore) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
+        let _writer = crate::storage::write_lock();
+        let mut latest = HostStore::load().map_err(|error| error.to_string())?;
+        let (value, changed) = update(&mut latest)?;
+        if changed {
+            latest.save().map_err(|error| error.to_string())?;
+        }
+        let refreshed = !self.store.same_revision(&latest);
+        if self.store.theme != latest.theme {
+            theme::apply_theme(&self.repaint_context, latest.theme);
+        }
+        self.store = latest;
+        if refreshed {
+            reconcile_host_editor(&mut self.editor, &mut self.selected, &self.store);
+            self.stop_deleted_tunnels();
+        }
+        Ok(value)
+    }
+
     fn refresh_hosts(&mut self) -> Result<(), String> {
         let fresh = HostStore::load().map_err(|error| error.to_string())?;
         if self.store.same_revision(&fresh) {
@@ -928,9 +989,13 @@ impl HostsApp {
             .as_ref()
             .is_some_and(HostEditor::has_unsaved_changes);
         reconcile_host_editor(&mut self.editor, &mut self.selected, &fresh);
+        if self.store.theme != fresh.theme {
+            theme::apply_theme(&self.repaint_context, fresh.theme);
+        }
         self.store = fresh;
+        self.stop_deleted_tunnels();
         self.batch_selected
-            .retain(|id| self.store.hosts.iter().any(|host| host.id == *id));
+            .retain(|id| self.store.served_hosts().any(|host| host.id == *id));
         self.test_states.clear();
         self.fingerprint_prompt = None;
         self.delete_prompt = false;
@@ -988,7 +1053,11 @@ impl HostsApp {
 
     /// Closes an unsaved new host; the store never saw it.
     fn discard_draft(&mut self) {
-        if self.editor.as_ref().is_some_and(|editor| editor.draft) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.draft && !editor.saving)
+        {
             self.editor = None;
             self.selected = None;
             self.set_status_key("status_ready");
@@ -1117,6 +1186,7 @@ impl HostsApp {
             profile.host_key_last_verified_unix = None;
         }
         Ok(SavePlan {
+            original: editor.original.clone(),
             id: editor.profile.id,
             profile,
             credential_update,
@@ -1127,6 +1197,7 @@ impl HostsApp {
             invalidate_test_state,
             is_new: editor.draft,
             then_test: false,
+            then_test_all: false,
         })
     }
 
@@ -1155,7 +1226,8 @@ impl HostsApp {
     fn commit_editor_save(&mut self, plan: SavePlan) -> Result<(), String> {
         let SavePlan {
             id,
-            profile,
+            original,
+            mut profile,
             credential_update,
             mut sudo_updates,
             store_password,
@@ -1164,9 +1236,29 @@ impl HostsApp {
             invalidate_test_state,
             is_new,
             then_test: _,
+            then_test_all: _,
         } = plan;
-        let mut updated_store = self.store.clone();
+        let vault_save = profile.is_vault_host();
+        let _writer = crate::storage::write_lock();
+        let baseline = if vault_save {
+            HostStore::load().map_err(|error| error.to_string())?
+        } else {
+            self.store.clone()
+        };
+        let mut updated_store = baseline.clone();
+        if vault_save
+            && updated_store.hosts.iter().any(|host| {
+                host.id != id
+                    && host.id != profile.id
+                    && host.alias.eq_ignore_ascii_case(&profile.alias)
+            })
+        {
+            return Err(self.catalog.text("validation_alias").to_owned());
+        }
         if is_new {
+            if updated_store.hosts.iter().any(|host| host.id == profile.id) {
+                return Err(self.catalog.text("host_changed").to_owned());
+            }
             updated_store.hosts.push(profile.clone());
         } else {
             let stored = updated_store
@@ -1174,8 +1266,26 @@ impl HostsApp {
                 .iter_mut()
                 .find(|host| host.id == id)
                 .ok_or_else(|| "HOST_NOT_FOUND".to_owned())?;
+            // Port-forward presets are edited from the Port forwarding window,
+            // not the Host Editor, so keep whatever presets are currently saved.
+            profile.advanced.port_forwards = stored.advanced.port_forwards.clone();
+            if vault_save {
+                if original.host_fingerprint != stored.host_fingerprint {
+                    return Err(self.catalog.text("host_changed").to_owned());
+                }
+                let mut latest_original = original;
+                copy_host_verification(stored, &mut latest_original);
+                latest_original.advanced.port_forwards = stored.advanced.port_forwards.clone();
+                if &latest_original != stored {
+                    return Err(self.catalog.text("host_changed").to_owned());
+                }
+                if !invalidate_test_state {
+                    copy_host_verification(stored, &mut profile);
+                }
+            }
             stored.clone_from(&profile);
         }
+        let draft_id = id;
         let id = profile.id;
 
         if !sudo_updates.is_empty() {
@@ -1214,8 +1324,7 @@ impl HostsApp {
                             .format("storage_error", &[("error", &error.to_string())]));
                     }
                     if let Err(error) = credentials::store(id, *kind, secret.as_str()) {
-                        let rollback = self
-                            .store
+                        let rollback = baseline
                             .save_recovery_baseline_after(&updated_store)
                             .err()
                             .map(|error| format!("host metadata: {error}"));
@@ -1233,11 +1342,18 @@ impl HostsApp {
         }
 
         self.store = updated_store;
+        self.stop_deleted_tunnels();
         if invalidate_test_state {
             self.test_states.remove(&id);
             crate::ssh::invalidate_profile(id);
         }
-        let editor = self.editor.as_mut().ok_or_else(|| "NO_EDITOR".to_owned())?;
+        let Some(editor) = self
+            .editor
+            .as_mut()
+            .filter(|editor| editor.profile.id == draft_id && (!vault_save || editor.saving))
+        else {
+            return Ok(());
+        };
         editor.profile = profile.clone();
         editor.original = profile;
         editor.sudo = SudoDraft::load(&editor.profile);
@@ -1283,27 +1399,46 @@ impl HostsApp {
         let Some(mut plan) = self.pending_vault_save.take() else {
             // No form save pending: a tag write. The stored mirror takes
             // what the item says now.
-            if let Some(stored) = self.store.hosts.iter_mut().find(|host| host.id == item_id) {
-                crate::vault_hosts::apply(facts, key, stored);
-
-                let stored = stored.clone();
-                match self.store.save() {
-                    Ok(()) => {
-                        if let Some(editor) = self
-                            .editor
-                            .as_mut()
-                            .filter(|editor| editor.profile.id == item_id)
-                        {
-                            editor.original.tags = stored.tags.clone();
-                            editor.original.vault = stored.vault.clone();
-                            editor.profile.vault = stored.vault.clone();
-                        }
-                        self.set_status_key("status_tags_saved");
-                    }
-                    Err(error) => {
-                        self.set_status_format("storage_error", &[("error", &error.to_string())])
-                    }
+            let revision = self
+                .store
+                .hosts
+                .iter()
+                .find(|host| crate::vault_hosts::ItemKey::of(host).as_ref() == Some(key))
+                .and_then(HostProfile::vault)
+                .map(|vault| vault.revision_date.clone());
+            let conflict = self.catalog.text("host_changed").to_owned();
+            let result = self.mutate_store_if_changed(|store| {
+                let position = store
+                    .hosts
+                    .iter()
+                    .position(|host| crate::vault_hosts::ItemKey::of(host).as_ref() == Some(key))
+                    .ok_or_else(|| conflict.clone())?;
+                let current = store.hosts[position]
+                    .vault()
+                    .ok_or_else(|| conflict.clone())?;
+                if !revision.as_ref().is_some_and(|expected| {
+                    crate::vault_hosts::same_revision(&current.revision_date, expected)
+                }) && !crate::vault_hosts::same_revision(&current.revision_date, &facts.revision)
+                {
+                    return Err(conflict);
                 }
+                let changed = crate::vault_hosts::refresh_mirror(&mut store.hosts, key, facts);
+                Ok((store.hosts[position].clone(), changed))
+            });
+            match result {
+                Ok(stored) => {
+                    if let Some(editor) = self
+                        .editor
+                        .as_mut()
+                        .filter(|editor| editor.profile.id == item_id)
+                    {
+                        editor.original.tags = stored.tags;
+                        editor.original.vault.clone_from(&stored.vault);
+                        editor.profile.vault = stored.vault;
+                    }
+                    self.set_status_key("status_tags_saved");
+                }
+                Err(error) => self.set_status_format("storage_error", &[("error", &error)]),
             }
             return;
         };
@@ -1314,13 +1449,13 @@ impl HostsApp {
         crate::vault_hosts::apply(facts, key, &mut plan.profile);
         let saved_alias = plan.profile.alias.clone();
         let then_test = plan.then_test;
+        let then_test_all = plan.then_test_all;
         let group = services::HostGroup::of_provider(Some(key.provider));
         match self.commit_editor_save(plan) {
+            Ok(()) if then_test_all => self.run_all_tests(),
             Ok(()) if then_test => {
-                if let Some(id) = self.editor.as_ref().map(|editor| editor.profile.id) {
-                    self.start_test_host(id);
-                    self.set_status_key("testing");
-                }
+                self.start_test_host(item_id);
+                self.set_status_key("testing");
             }
             Ok(()) => {
                 self.set_vault_status(group, |texts| texts.saved);
@@ -1350,30 +1485,41 @@ impl HostsApp {
 
     /// The host's item is in the provider's trash or archive: its mirror and
     /// local secrets go too.
-    pub(super) fn finish_vault_delete(&mut self, item_id: Uuid) {
-        let mut group = services::HostGroup::Bitwarden;
-        if let Some(profile) = self
-            .store
-            .hosts
-            .iter()
-            .find(|host| host.id == item_id)
-            .cloned()
-        {
-            group = services::HostGroup::of(&profile);
-            let _ = credentials::delete_host(&profile);
-        }
-        self.store.hosts.retain(|host| host.id != item_id);
-        if let Err(error) = self.store.save() {
-            self.set_status_format("storage_error", &[("error", &error.to_string())]);
+    pub(super) fn finish_vault_delete(&mut self, item_id: Uuid, provider: VaultProvider) {
+        if !self.remove_vault_mirrors(&[item_id]) {
             return;
         }
-        if self.selected == Some(item_id) {
-            self.selected = None;
-            self.editor = None;
+        self.set_vault_status(services::HostGroup::of_provider(Some(provider)), |texts| {
+            texts.deleted
+        });
+    }
+
+    /// Reconcile the completed remote deletions before touching local secrets.
+    fn remove_vault_mirrors(&mut self, ids: &[Uuid]) -> bool {
+        if ids.is_empty() {
+            return true;
         }
-        self.test_states.remove(&item_id);
-        crate::ssh::invalidate_profile(item_id);
-        self.set_vault_status(group, |texts| texts.deleted);
+        let result = self.mutate_store_if_changed(|store| {
+            let removed: Vec<_> = store
+                .hosts
+                .extract_if(.., |host| host.is_vault_host() && ids.contains(&host.id))
+                .collect();
+            let changed = !removed.is_empty();
+            Ok((removed, changed))
+        });
+        match result {
+            Ok(removed) => {
+                for host in removed {
+                    let _ = credentials::delete_host(&host);
+                }
+                self.forget_removed_hosts(ids);
+                true
+            }
+            Err(error) => {
+                self.set_status_format("storage_error", &[("error", &error)]);
+                false
+            }
+        }
     }
 
     /// Writes only the tag list; every other field in the form stays a draft until Save.
@@ -1553,7 +1699,14 @@ impl HostsApp {
     }
 
     fn start_test_host(&mut self, id: Uuid) {
-        if self.testing_all || self.host_test_running(id) {
+        if self.testing_all
+            || self.host_test_running(id)
+            || !self
+                .store
+                .hosts
+                .iter()
+                .any(|host| host.id == id && self.store.serves(host))
+        {
             return;
         }
         self.start_test_worker(id, Arc::new(self.store.hosts.clone()));
@@ -1575,20 +1728,25 @@ impl HostsApp {
         }
         let ids = receivers.iter().map(|(id, _)| *id).collect();
         let repaint = self.repaint_context.clone();
-        let worker =
-            connection::probes::start(hosts, ids, Default::default(), move |id, outcome| {
+        let worker = connection::probes::start(
+            Arc::clone(&hosts),
+            ids,
+            Default::default(),
+            move |id, outcome| {
                 if let Some(sender) = senders.get(&id)
                     && sender.send(outcome).is_ok()
                 {
                     repaint.request_repaint();
                 }
-            });
+            },
+        );
         for (id, receiver) in receivers {
             self.test_operations.insert(
                 id,
                 TestOperation {
                     receiver,
                     _worker: Arc::clone(&worker),
+                    snapshot: Arc::clone(&hosts),
                 },
             );
             self.test_states.insert(id, HostTestState::Testing);
@@ -1596,7 +1754,7 @@ impl HostsApp {
     }
 
     fn tests_idle(&self) -> bool {
-        self.test_operations.is_empty()
+        self.test_operations.is_empty() && self.probe_updates.is_empty()
     }
 
     fn start_all_tests(&mut self) {
@@ -1606,15 +1764,17 @@ impl HostsApp {
         if self.ask_persistence_confirmation(PendingAction::TestAll) {
             return;
         }
-        if self.editor.as_ref().is_some_and(|editor| {
-            editor.profile != editor.original
-                || editor.should_store_password()
-                || editor.should_store_key_passphrase()
-                || editor.password_value_missing()
-        }) {
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(HostEditor::has_unsaved_changes)
+        {
             match self.persist_editor() {
                 Ok(true) => {}
                 Ok(false) => {
+                    if let Some(plan) = &mut self.pending_vault_save {
+                        plan.then_test_all = true;
+                    }
                     self.set_vault_status(self.editor_group(), |texts| texts.saving);
                     return;
                 }
@@ -1624,21 +1784,19 @@ impl HostsApp {
                 }
             }
         }
-        let ids = self
-            .store
-            .hosts
-            .iter()
-            .map(|host| host.id)
-            .collect::<Vec<_>>();
+        self.run_all_tests();
+    }
+
+    fn run_all_tests(&mut self) {
+        let ids: Vec<_> = self.store.served_hosts().map(|host| host.id).collect();
         if ids.is_empty() {
             self.set_status_key("test_all_empty");
             return;
         }
+        let hosts = Arc::new(self.store.hosts.clone());
         self.test_states.clear();
         self.test_states
             .extend(ids.iter().copied().map(|id| (id, HostTestState::Testing)));
-        let hosts = Arc::new(self.store.hosts.clone());
-        self.test_hosts_snapshot = Some(Arc::clone(&hosts));
         self.testing_all = true;
         self.start_test_workers(ids, hosts);
         self.set_status_key("testing_all");
@@ -1663,28 +1821,30 @@ impl HostsApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        for (id, result) in completed {
-            self.test_operations.remove(&id);
-            self.finish_test(id, result);
+        for (id, outcome) in completed {
+            if let Some(operation) = self.test_operations.remove(&id) {
+                let verified = outcome
+                    .result
+                    .as_ref()
+                    .map_or_else(|_| Vec::new(), |result| result.verified_host_keys.clone());
+                if !outcome.refreshed.is_empty() || !verified.is_empty() {
+                    self.probe_updates.push(ProbeUpdate {
+                        snapshot: operation.snapshot,
+                        refreshed: outcome.refreshed,
+                        verified,
+                    });
+                }
+            }
+            self.finish_test(id, outcome.result);
+        }
+        if (!self.testing_all || self.test_operations.is_empty())
+            && !self.probe_updates.is_empty()
+            && !self.save_probe_updates()
+        {
+            return;
         }
         if self.testing_all && self.tests_idle() {
             self.testing_all = false;
-            if self.test_store_dirty {
-                if let Err(error) = self.store.save() {
-                    if let Some(snapshot) = self.test_hosts_snapshot.take() {
-                        self.store.hosts = snapshot.as_ref().clone();
-                    }
-                    self.test_store_dirty = false;
-                    self.set_status_format("storage_error", &[("error", &error.to_string())]);
-                    return;
-                }
-                self.test_store_dirty = false;
-                if let Some(id) = self.editor.as_ref().map(|editor| editor.profile.id) {
-                    self.sync_editor_verification_from_store(id);
-                }
-                reconcile_host_editor(&mut self.editor, &mut self.selected, &self.store);
-            }
-            self.test_hosts_snapshot = None;
             let succeeded = self
                 .test_states
                 .values()
@@ -1710,43 +1870,52 @@ impl HostsApp {
         }
     }
 
-    fn finish_test(&mut self, id: Uuid, outcome: connection::probes::Outcome) {
-        let connection::probes::Outcome { result, refreshed } = outcome;
-        let mut updated_store = self.store.clone();
-        for (key, facts) in refreshed {
-            if updated_store
-                .hosts
-                .iter()
-                .any(|host| crate::vault_hosts::ItemKey::of(host).as_ref() == Some(&key))
-            {
-                crate::vault_hosts::refresh_mirror(&mut updated_store.hosts, &key, &facts);
+    fn save_probe_updates(&mut self) -> bool {
+        if let Some(retry_at) = self.probe_retry_at {
+            let now = Instant::now();
+            if now < retry_at {
+                self.repaint_context
+                    .request_repaint_after(retry_at.saturating_duration_since(now));
+                return false;
             }
         }
-        if let Ok(result) = &result {
-            for verified in &result.verified_host_keys {
-                if let Some(host) = updated_store
-                    .hosts
-                    .iter_mut()
-                    .find(|host| host.id == verified.host_id)
-                {
-                    apply_verified_host_key(host, verified);
+        let updates = std::mem::take(&mut self.probe_updates);
+        match self.mutate_store_if_changed(|store| {
+            let mut changed = false;
+            for update in &updates {
+                changed |= merge_probe_updates(store, update);
+            }
+            Ok(((), changed))
+        }) {
+            Ok(()) => {
+                self.probe_save_retries = 0;
+                self.probe_retry_at = None;
+                if let Some(id) = self.editor.as_ref().map(|editor| editor.profile.id) {
+                    self.sync_editor_verification_from_store(id);
                 }
+                true
+            }
+            Err(_) if self.probe_save_retries < 5 => {
+                self.probe_updates = updates;
+                self.probe_save_retries += 1;
+                let delay = Duration::from_millis(50 * u64::from(self.probe_save_retries));
+                self.probe_retry_at = Some(Instant::now() + delay);
+                self.repaint_context.request_repaint_after(delay);
+                false
+            }
+            Err(error) => {
+                self.probe_save_retries = 0;
+                self.probe_retry_at = None;
+                if self.test_operations.is_empty() {
+                    self.testing_all = false;
+                }
+                self.set_status_format("storage_error", &[("error", &error)]);
+                false
             }
         }
-        let changed = updated_store.hosts != self.store.hosts;
-        if self.testing_all {
-            self.store = updated_store;
-            self.test_store_dirty |= changed;
-        } else if changed {
-            if let Err(error) = updated_store.save() {
-                self.test_states.insert(id, HostTestState::Failed);
-                self.set_status_format("storage_error", &[("error", &error.to_string())]);
-                return;
-            }
-            self.store = updated_store;
-            self.sync_editor_verification_from_store(id);
-            reconcile_host_editor(&mut self.editor, &mut self.selected, &self.store);
-        }
+    }
+
+    fn finish_test(&mut self, id: Uuid, result: Result<crate::ssh::RemoteResult, RemoteFailure>) {
         match result {
             Ok(result) => {
                 self.test_states.insert(id, HostTestState::Succeeded);
@@ -1813,16 +1982,11 @@ impl HostsApp {
         else {
             return;
         };
+        if !stored.connection_details_equal(&editor.original) {
+            return;
+        }
         for profile in [&mut editor.profile, &mut editor.original] {
-            profile.verified = stored.verified;
-            profile
-                .host_fingerprint
-                .clone_from(&stored.host_fingerprint);
-            profile
-                .host_key_algorithm
-                .clone_from(&stored.host_key_algorithm);
-            profile.host_key_first_seen_unix = stored.host_key_first_seen_unix;
-            profile.host_key_last_verified_unix = stored.host_key_last_verified_unix;
+            copy_host_verification(stored, profile);
         }
     }
 
@@ -1844,26 +2008,38 @@ impl HostsApp {
             return;
         }
 
-        let mut updated_store = self.store.clone();
-        let Some(host) = updated_store
+        let previous = self
+            .store
             .hosts
-            .iter_mut()
+            .iter()
             .find(|host| host.id == prompt.host_id)
-        else {
-            self.set_status_format("storage_error", &[("error", "HOST_NOT_FOUND")]);
-            return;
-        };
-        host.host_fingerprint = Some(prompt.observed.clone());
-        host.host_key_algorithm = prompt.observed_algorithm.clone();
-        host.host_key_first_seen_unix = None;
-        host.host_key_last_verified_unix = None;
-        host.verified = false;
-        if let Err(error) = updated_store.save() {
-            self.set_status_format("storage_error", &[("error", &error.to_string())]);
+            .cloned();
+        let conflict = self.catalog.text("host_changed").to_owned();
+        if let Err(error) = self.mutate_store(|store| {
+            let host = store
+                .hosts
+                .iter_mut()
+                .find(|host| host.id == prompt.host_id)
+                .ok_or_else(|| "HOST_NOT_FOUND".to_owned())?;
+            if !previous.as_ref().is_some_and(|previous| {
+                host.connection_details_equal(previous)
+                    && host.vault_provider() == previous.vault_provider()
+                    && host.host_fingerprint == prompt.expected
+                    && host.host_key_algorithm == previous.host_key_algorithm
+            }) {
+                return Err(conflict);
+            }
+            host.host_fingerprint = Some(prompt.observed.clone());
+            host.host_key_algorithm = prompt.observed_algorithm.clone();
+            host.host_key_first_seen_unix = None;
+            host.host_key_last_verified_unix = None;
+            host.verified = false;
+            Ok(())
+        }) {
+            self.set_status_format("storage_error", &[("error", &error)]);
             self.fingerprint_prompt = Some(prompt);
             return;
         }
-        self.store = updated_store;
 
         if let Some(editor) = &mut self.editor
             && editor.profile.id == prompt.host_id
@@ -1898,73 +2074,102 @@ impl HostsApp {
         let Some(id) = self.selected else {
             return;
         };
-        if self
-            .store
-            .hosts
-            .iter()
-            .any(|host| host.jump_host == Some(id))
-        {
-            self.set_status_key("chain_in_use");
-            return;
-        }
-
-        // A vault-backed host is its item: deleting it moves the item to the
-        // provider's trash or archive first; the mirror goes when that lands.
-        if self
-            .store
-            .hosts
-            .iter()
-            .any(|host| host.id == id && host.is_vault_host())
-        {
-            self.start_vault_task(VaultTask::Delete(id));
-            return;
-        }
-        let Some(profile) = self.store.hosts.iter().find(|host| host.id == id).cloned() else {
-            return;
-        };
-        let credential_snapshot = match credentials::snapshot_host(&profile) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                self.set_status_format("credential_error", &[("error", &error.to_string())]);
-                return;
-            }
-        };
-        let credential_snapshots = vec![(id, credential_snapshot)];
-        if let Err(error) = credentials::delete_host(&profile) {
-            let error = with_rollback_error(
-                error.to_string(),
-                restore_credential_snapshots(&credential_snapshots).err(),
-            );
-            self.set_status_format("credential_error", &[("error", &error)]);
-            return;
-        }
-        let original_hosts = self.store.hosts.clone();
-        self.store.hosts.retain(|host| host.id != id);
-        if let Err(error) = self.store.save() {
-            self.store.hosts = original_hosts;
-            let mut rollback_errors = Vec::new();
-            if let Err(rollback_error) = restore_credential_snapshots(&credential_snapshots) {
-                rollback_errors.push(rollback_error);
-            }
-            if let Err(rollback_error) = self.store.save() {
-                rollback_errors.push(format!("host metadata: {rollback_error}"));
-            }
-            let error = with_rollback_error(
-                error.to_string(),
-                (!rollback_errors.is_empty()).then(|| rollback_errors.join("; ")),
-            );
+        if let Err(error) = self.refresh_hosts() {
             self.set_status_format("storage_error", &[("error", &error)]);
             return;
         }
-        crate::ssh::invalidate_profile(id);
-        self.test_operations.remove(&id);
-        self.test_states.remove(&id);
-        self.selected = self.store.hosts.first().map(|host| host.id);
-        self.editor = self
-            .selected
-            .and_then(|selected| self.store.hosts.iter().find(|host| host.id == selected))
+        if batch_has_external_dependents(&self.store.hosts, &HashSet::from([id])) {
+            self.set_status_key("chain_in_use");
+            return;
+        }
+        let Some(profile) = self.store.served_hosts().find(|host| host.id == id) else {
+            return;
+        };
+        if profile.is_vault_host() {
+            self.start_vault_task(VaultTask::Delete(id));
+        } else {
+            self.remove_local_hosts(&[id]);
+        }
+    }
+
+    fn forget_removed_hosts(&mut self, ids: &[Uuid]) {
+        for id in ids {
+            self.stop_host_tunnels(*id);
+            crate::ssh::invalidate_profile(*id);
+            self.test_operations.remove(id);
+            self.test_states.remove(id);
+            self.batch_selected.remove(id);
+        }
+        if self.selected.is_some_and(|id| ids.contains(&id)) {
+            self.selected = None;
+            self.editor = None;
+            reconcile_host_editor(&mut self.editor, &mut self.selected, &self.store);
+        }
+    }
+
+    fn remove_local_hosts(&mut self, ids: &[Uuid]) -> bool {
+        let mut removable: HashSet<_> = ids.iter().copied().collect();
+        loop {
+            let previous = removable.len();
+            let required: Vec<_> = self
+                .store
+                .hosts
+                .iter()
+                .filter(|host| !removable.contains(&host.id))
+                .filter_map(|host| host.jump_host)
+                .collect();
+            removable.retain(|id| !required.contains(id));
+            if removable.len() == previous {
+                break;
+            }
+        }
+        let profiles: Vec<_> = self
+            .store
+            .served_hosts()
+            .filter(|host| removable.contains(&host.id) && !host.is_vault_host())
             .cloned()
-            .map(HostEditor::load);
+            .collect();
+        if !profiles.is_empty() {
+            let snapshots = match profiles
+                .iter()
+                .map(|host| credentials::snapshot_host(host).map(|snapshot| (host.id, snapshot)))
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(snapshots) => snapshots,
+                Err(error) => {
+                    self.set_status_format("credential_error", &[("error", &error.to_string())]);
+                    return false;
+                }
+            };
+            for profile in &profiles {
+                if let Err(error) = credentials::delete_host(profile) {
+                    let error = with_rollback_error(
+                        error.to_string(),
+                        restore_credential_snapshots(&snapshots).err(),
+                    );
+                    self.set_status_format("credential_error", &[("error", &error)]);
+                    return false;
+                }
+            }
+            let removed: Vec<_> = profiles.iter().map(|host| host.id).collect();
+            let mut updated = self.store.clone();
+            updated.hosts.retain(|host| !removed.contains(&host.id));
+            if let Err(error) = updated.save() {
+                let error = with_rollback_error(
+                    error.to_string(),
+                    restore_credential_snapshots(&snapshots).err(),
+                );
+                self.set_status_format("storage_error", &[("error", &error)]);
+                return false;
+            }
+            self.store = updated;
+            self.forget_removed_hosts(&removed);
+        }
+        if removable.len() != ids.len() {
+            self.set_status_key("chain_in_use");
+            return false;
+        }
+        true
     }
 
     fn begin_batch_mode(&mut self) {
@@ -1974,11 +2179,7 @@ impl HostsApp {
     }
 
     fn toggle_batch_selection(&mut self) {
-        toggle_visible_selection(
-            &self.store.hosts,
-            &self.host_filter,
-            &mut self.batch_selected,
-        );
+        toggle_visible_selection(&self.store, &self.host_filter, &mut self.batch_selected);
     }
 
     fn cancel_batch_mode(&mut self) {
@@ -1990,6 +2191,7 @@ impl HostsApp {
     }
 
     fn request_batch_delete(&mut self) {
+        retain_visible_selection(&self.store, &self.host_filter, &mut self.batch_selected);
         if self.batch_selected.is_empty() {
             self.set_status_key("batch_nothing_selected");
             return;
@@ -2001,148 +2203,122 @@ impl HostsApp {
         self.batch_delete_prompt = true;
     }
 
-    /// Deletes the selected hosts. Local ones go at once with their
-    /// Credential Manager records; the items of vault hosts go to their
-    /// trash or archive on a worker, and their mirrors when that lands.
+    /// The local part waits until the vault items have been taken care of.
     fn remove_batch(&mut self) {
-        let (vault_hosts, profiles): (Vec<HostProfile>, Vec<HostProfile>) = self
-            .store
-            .hosts
-            .iter()
-            .filter(|host| self.batch_selected.contains(&host.id))
-            .cloned()
-            .partition(HostProfile::is_vault_host);
-        if !vault_hosts.is_empty() && self.vault_job_running() {
-            self.set_status_key("busy");
-            return;
-        }
-        let ids = profiles.iter().map(|host| host.id).collect::<Vec<_>>();
-        let credential_snapshots = match profiles
-            .iter()
-            .map(|host| credentials::snapshot_host(host).map(|snapshot| (host.id, snapshot)))
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(snapshots) => snapshots,
-            Err(error) => {
-                self.set_status_format("credential_error", &[("error", &error.to_string())]);
-                return;
-            }
-        };
-        for profile in &profiles {
-            if let Err(error) = credentials::delete_host(profile) {
-                let error = with_rollback_error(
-                    error.to_string(),
-                    restore_credential_snapshots(&credential_snapshots).err(),
-                );
-                self.set_status_format("credential_error", &[("error", &error)]);
-                return;
-            }
-        }
-        let original_hosts = self.store.hosts.clone();
-        self.store.hosts.retain(|host| !ids.contains(&host.id));
-        if let Err(error) = self.store.save() {
-            self.store.hosts = original_hosts;
-            let mut rollback_errors = Vec::new();
-            if let Err(rollback_error) = restore_credential_snapshots(&credential_snapshots) {
-                rollback_errors.push(rollback_error);
-            }
-            if let Err(rollback_error) = self.store.save() {
-                rollback_errors.push(format!("host metadata: {rollback_error}"));
-            }
-            let error = with_rollback_error(
-                error.to_string(),
-                (!rollback_errors.is_empty()).then(|| rollback_errors.join("; ")),
-            );
+        if let Err(error) = self.refresh_hosts() {
             self.set_status_format("storage_error", &[("error", &error)]);
             return;
         }
-        for id in &ids {
-            crate::ssh::invalidate_profile(*id);
-            self.test_operations.remove(id);
-            self.test_states.remove(id);
+        retain_visible_selection(&self.store, &self.host_filter, &mut self.batch_selected);
+        if self.batch_selected.is_empty() {
+            self.set_status_key("batch_nothing_selected");
+            return;
         }
-        self.selected = self.store.hosts.first().map(|host| host.id);
-        self.editor = self
-            .selected
-            .and_then(|selected| self.store.hosts.iter().find(|host| host.id == selected))
+        if batch_has_external_dependents(&self.store.hosts, &self.batch_selected) {
+            self.set_status_key("chain_in_use");
+            return;
+        }
+        let (vault_hosts, local_hosts): (Vec<_>, Vec<_>) = self
+            .store
+            .served_hosts()
+            .filter(|host| self.batch_selected.contains(&host.id))
             .cloned()
-            .map(HostEditor::load);
-        self.batch_mode = false;
-        self.batch_selected.clear();
-        if self.testing_all && self.tests_idle() {
-            self.testing_all = false;
-            self.test_hosts_snapshot = None;
-        }
+            .partition(HostProfile::is_vault_host);
+        let local_ids: Vec<_> = local_hosts.iter().map(|host| host.id).collect();
         if vault_hosts.is_empty() {
+            if !self.remove_local_hosts(&local_ids) {
+                return;
+            }
             self.set_status_key("batch_deleted");
         } else {
+            if self.vault_job_running() {
+                self.set_status_key("busy");
+                return;
+            }
             let count = vault_hosts.len().to_string();
-            self.start_vault_task(VaultTask::DeleteMany(vault_hosts));
+            self.start_vault_task(VaultTask::DeleteMany(vault_hosts, local_ids));
             self.set_status_format("batch_deleting_items", &[("count", &count)]);
+        }
+        self.batch_mode = false;
+        self.batch_selected.clear();
+    }
+
+    fn finish_batch_vault_delete(&mut self, report: transfer::RemovalReport, local_ids: &[Uuid]) {
+        if !self.remove_vault_mirrors(&report.removed) {
+            return;
+        }
+        if let Err(error) = self.refresh_hosts() {
+            self.set_status_format("storage_error", &[("error", &error)]);
+            return;
+        }
+        let local_complete = self.remove_local_hosts(local_ids);
+        match report.failed.first() {
+            Some((alias, error))
+                if local_complete || self.status.text == self.catalog.text("chain_in_use") =>
+            {
+                self.set_status_format(
+                    "batch_delete_item_failed",
+                    &[
+                        ("count", &report.failed.len().to_string()),
+                        ("alias", alias.as_str()),
+                        ("error", error.as_str()),
+                    ],
+                )
+            }
+            None if local_complete => self.set_status_key("batch_deleted"),
+            _ => {}
         }
     }
 
-    /// The items of a batch delete are in their trash or archive: their
-    /// mirrors and local records go too.
-    fn finish_batch_vault_delete(&mut self, report: transfer::RemovalReport) {
-        if !report.removed.is_empty() {
-            if let Err(error) = self.refresh_hosts() {
-                self.set_status_format("storage_error", &[("error", &error)]);
-                return;
-            }
-            let removed: Vec<HostProfile> = self
-                .store
-                .hosts
-                .iter()
-                .filter(|host| report.removed.contains(&host.id))
-                .cloned()
-                .collect();
-            self.store
-                .hosts
-                .retain(|host| !report.removed.contains(&host.id));
-            if let Err(error) = self.store.save() {
-                self.set_status_format("storage_error", &[("error", &error.to_string())]);
-                return;
-            }
-            for host in &removed {
-                let _ = credentials::delete_host(host);
-                crate::ssh::invalidate_profile(host.id);
-                self.test_operations.remove(&host.id);
-                self.test_states.remove(&host.id);
-            }
-            if self
-                .selected
-                .is_some_and(|selected| report.removed.contains(&selected))
-            {
-                self.selected = self.store.hosts.first().map(|host| host.id);
-                self.editor = self
-                    .selected
-                    .and_then(|selected| self.store.hosts.iter().find(|host| host.id == selected))
-                    .cloned()
-                    .map(HostEditor::load);
-            }
+    fn start_file_picker(
+        &mut self,
+        pick: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+        apply: impl FnOnce(&mut Self, PathBuf) + 'static,
+    ) {
+        if self.file_picker.is_some() {
+            return;
         }
-        match report.failed.first() {
-            Some((alias, error)) => self.set_status_format(
-                "batch_delete_item_failed",
-                &[
-                    ("count", &report.failed.len().to_string()),
-                    ("alias", alias.as_str()),
-                    ("error", error.as_str()),
-                ],
-            ),
-            None => self.set_status_key("batch_deleted"),
+        let (sender, result) = mpsc::channel();
+        let context = self.repaint_context.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(pick());
+            context.request_repaint();
+        });
+        self.file_picker = Some(FilePicker {
+            result,
+            apply: Box::new(apply),
+        });
+    }
+
+    fn poll_file_picker(&mut self) {
+        let Some(picker) = &self.file_picker else {
+            return;
+        };
+        let path = match picker.result.try_recv() {
+            Ok(path) => path,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        if let Some(picker) = self.file_picker.take()
+            && let Some(path) = path
+        {
+            (picker.apply)(self, path);
         }
     }
 
     fn download_import_template(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("CSV", &["csv"])
-            .set_file_name("codex-hosts-import-template.csv")
-            .save_file()
-        else {
-            return;
-        };
+        self.start_file_picker(
+            || {
+                rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .set_file_name("codex-hosts-import-template.csv")
+                    .save_file()
+            },
+            Self::write_import_template,
+        );
+    }
+
+    fn write_import_template(&mut self, path: PathBuf) {
         match fs::write(&path, import::template_bytes()) {
             Ok(()) => {
                 let path = path.display().to_string();
@@ -2155,12 +2331,25 @@ impl HostsApp {
     }
 
     fn import_hosts_from_template(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("CSV", &["csv"])
-            .pick_file()
-        else {
+        self.start_file_picker(
+            || {
+                rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .pick_file()
+            },
+            |app, path| {
+                if app.import_window_open {
+                    app.import_template_file(path);
+                }
+            },
+        );
+    }
+
+    fn import_template_file(&mut self, path: PathBuf) {
+        if let Err(error) = self.refresh_hosts() {
+            self.set_status_format("storage_error", &[("error", &error)]);
             return;
-        };
+        }
         let batch = fs::read(&path)
             .map(Zeroizing::new)
             .map_err(|error| error.to_string())
@@ -2192,15 +2381,16 @@ impl HostsApp {
         let first_id = batch.hosts.first().map(|item| item.profile.id);
         let count = batch.hosts.len();
         let contains_sensitive_values = batch.contains_sensitive_values;
-        self.store
+        let mut updated = self.store.clone();
+        updated
             .hosts
             .extend(batch.hosts.into_iter().map(|item| item.profile));
-        if let Err(error) = self.store.save() {
-            self.store.hosts.truncate(self.store.hosts.len() - count);
+        if let Err(error) = updated.save() {
             rollback_import_credentials(&imported_ids);
             self.set_status_format("storage_error", &[("error", &error.to_string())]);
             return;
         }
+        self.store = updated;
         if let Some(id) = first_id {
             self.select(id);
             self.scroll_to_selected = true;
@@ -2221,6 +2411,7 @@ impl HostsApp {
     }
 
     fn request_batch_export(&mut self) {
+        retain_visible_selection(&self.store, &self.host_filter, &mut self.batch_selected);
         if self.batch_selected.is_empty() {
             self.set_status_key("batch_nothing_selected");
             return;
@@ -2231,8 +2422,7 @@ impl HostsApp {
     fn selected_export_bytes(&self) -> Result<Vec<u8>, String> {
         let selected = self
             .store
-            .hosts
-            .iter()
+            .served_hosts()
             .filter(|host| self.batch_selected.contains(&host.id))
             .cloned()
             .collect::<Vec<_>>();
@@ -2240,28 +2430,39 @@ impl HostsApp {
     }
 
     fn export_batch_to_directory(&mut self) {
-        let Some(directory) = rfd::FileDialog::new().pick_folder() else {
-            return;
-        };
-        let result = self
-            .selected_export_bytes()
-            .and_then(|bytes| write_unique_export(&directory, &bytes).map_err(|e| e.to_string()));
-        self.finish_batch_export(result);
+        self.start_file_picker(
+            || rfd::FileDialog::new().pick_folder(),
+            |app, directory| {
+                if app.batch_export_window_open {
+                    let result = app.selected_export_bytes().and_then(|bytes| {
+                        write_unique_export(&directory, &bytes).map_err(|error| error.to_string())
+                    });
+                    app.finish_batch_export(result);
+                }
+            },
+        );
     }
 
     fn export_batch_to_file(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("CSV", &["csv"])
-            .set_file_name("codex-hosts-export.csv")
-            .save_file()
-        else {
-            return;
-        };
-        let result = self
-            .selected_export_bytes()
-            .and_then(|bytes| fs::write(&path, bytes).map_err(|error| error.to_string()))
-            .map(|()| path);
-        self.finish_batch_export(result);
+        self.start_file_picker(
+            || {
+                rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .set_file_name("codex-hosts-export.csv")
+                    .save_file()
+            },
+            |app, path| {
+                if app.batch_export_window_open {
+                    let result = app
+                        .selected_export_bytes()
+                        .and_then(|bytes| {
+                            fs::write(&path, bytes).map_err(|error| error.to_string())
+                        })
+                        .map(|()| path);
+                    app.finish_batch_export(result);
+                }
+            },
+        );
     }
 
     fn finish_batch_export(&mut self, result: Result<PathBuf, String>) {
@@ -2425,18 +2626,24 @@ impl eframe::App for HostsApp {
     }
 
     fn on_exit(&mut self) {
+        self.file_transfer = None;
+        self.tunnels_window.cancel_start();
+        self.tunnels.stop_all();
         self.forget_window_scoped_session();
     }
 
     fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_file_picker();
+        self.poll_file_transfer();
+        self.poll_tunnels();
         self.poll_tests();
+        self.poll_vault_work();
         if !self.hidden && !self.exiting {
             self.version.poll(context, !self.launch.codex_edit);
         }
         let mut restore = false;
         let mut open_secrets = false;
         if let Some(tray) = &self.tray {
-            tray.set_catalog(&self.catalog);
             while let Some(event) = tray.poll() {
                 match event {
                     crate::tray::Event::Open => restore = true,
@@ -2506,9 +2713,111 @@ impl eframe::App for HostsApp {
 }
 
 impl HostsApp {
+    fn can_save_with_shortcut(&self) -> bool {
+        !self.shortcuts_blocked()
+            && !self.batch_mode
+            && self.file_transfer.is_none()
+            && !self.tunnels_window.open
+            && !self.testing_all
+            && self.editor.as_ref().is_some_and(|editor| !editor.saving)
+            && !self.selected.is_some_and(|id| self.host_test_running(id))
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        if self.shortcuts_blocked() {
+            return false;
+        }
+        // Status popovers track their own open state. egui tracks menus and combos here.
+        let popup_open = egui::Popup::is_any_open(ctx);
+        if theme::has_unmodified_key(ctx, egui::Key::Escape) {
+            if !popup_open {
+                self.close_with_escape(ctx);
+            }
+            return false;
+        }
+        if self.file_transfer.is_some()
+            || self.tunnels_window.open
+            || popup_open
+            || self.logging_panel.open
+            || self.activity.open
+            || self.version.open
+        {
+            return false;
+        }
+        let command = |key| theme::consume_command_key(ctx, key);
+        if self.can_save_with_shortcut() && command(egui::Key::S) {
+            return true;
+        }
+        if self.launch.codex_edit {
+            return false;
+        }
+        if command(egui::Key::F) {
+            let search = egui::Id::new(host_list::HOST_SEARCH_INPUT);
+            let mut state = egui::TextEdit::load_state(ctx, search).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(self.host_filter.search.chars().count()),
+                )));
+            state.store(ctx, search);
+            ctx.memory_mut(|memory| memory.request_focus(search));
+        } else if !self.batch_mode {
+            if command(egui::Key::N) {
+                self.switch_editor(EditorSwitch::New(services::HostGroup::Local));
+            } else if !ctx.egui_wants_keyboard_input() {
+                for (key, forward) in [(egui::Key::ArrowUp, false), (egui::Key::ArrowDown, true)] {
+                    if theme::consume_unmodified_key(ctx, key) {
+                        self.select_adjacent_host(forward);
+                        break;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn close_with_escape(&mut self, ctx: &egui::Context) {
+        if self.logging_panel.open {
+            self.logging_panel.open = false;
+        } else if self.activity.open {
+            self.activity.open = false;
+        } else if self.version.open {
+            self.version.open = false;
+        } else if self
+            .file_transfer
+            .as_ref()
+            .is_some_and(|window| !window.is_running())
+        {
+            self.file_transfer = None;
+        } else if self.tunnels_window.open {
+            self.tunnels_window.open = false;
+        } else if !self.batch_mode
+            && (!self.host_filter.search.is_empty() || !self.host_filter.tags.is_empty())
+        {
+            let search = egui::Id::new(host_list::HOST_SEARCH_INPUT);
+            let search_focused = ctx
+                .memory(|memory| memory.has_focus(search) || memory.had_focus_last_frame(search));
+            // egui can release the focused widget before the Escape event reaches the app.
+            let previous =
+                ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::new("hosts_previous_focus")));
+            let released =
+                previous.is_some_and(|id| ctx.memory(|memory| memory.had_focus_last_frame(id)));
+            if !search_focused && (ctx.egui_wants_keyboard_input() || released) {
+                return;
+            }
+            self.host_filter = HostFilter::default();
+            ctx.memory_mut(|memory| memory.surrender_focus(search));
+        } else {
+            return;
+        }
+        theme::consume_unmodified_key(ctx, egui::Key::Escape);
+    }
+
     /// Full window layout; separate from `App::ui` so headless tests can drive it.
     fn render(&mut self, ui: &mut egui::Ui) {
         let context = ui.ctx().clone();
+        let save_from_keyboard = self.handle_shortcuts(&context);
         let panel_fill = ui.visuals().panel_fill;
         egui::Panel::top("toolbar")
             .frame(
@@ -2567,16 +2876,33 @@ impl HostsApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(panel_fill))
             .show(ui, |ui| self.editor_panel(ui, &context));
+        // Let the form apply any text edits delivered in the same input frame.
+        if save_from_keyboard && self.can_save_with_shortcut() {
+            self.save(&context);
+        }
+        self.show_file_transfer(&context);
+        self.show_tunnels(&context);
         self.show_dialogs(&context);
         self.toasts(&context);
         if let Some(temporary) = &mut self.temporary {
+            temporary.set_suppress_toasts(
+                self.activity.open || self.version.open || self.logging_panel.open,
+            );
             temporary.show(&context, &self.catalog);
-            if let Some(on) = temporary.take_approval_default_change() {
-                self.store.temporary_call_approval = on;
-                if let Err(error) = self.store.save() {
-                    self.set_status_format("storage_error", &[("error", &error.to_string())]);
-                }
+            if let Some(on) = temporary.take_approval_default_change()
+                && let Err(error) = self.mutate_store(|store| {
+                    store.temporary_call_approval = on;
+                    Ok(())
+                })
+            {
+                self.set_status_format("storage_error", &[("error", &error)]);
             }
+        }
+        let focus = context.memory(|memory| memory.focused());
+        if let Some(focus) = focus {
+            context.data_mut(|data| data.insert_temp(egui::Id::new("hosts_previous_focus"), focus));
+        } else {
+            context.data_mut(|data| data.remove::<egui::Id>(egui::Id::new("hosts_previous_focus")));
         }
     }
 }
@@ -2598,12 +2924,13 @@ fn reconcile_host_editor(
     selected: &mut Option<Uuid>,
     store: &HostStore,
 ) {
-    if editor.as_ref().is_some_and(HostEditor::has_unsaved_changes) {
-        return; // Preserve drafts, but persist_editor must reject an externally changed original.
+    let current = selected.and_then(|id| store.served_hosts().find(|host| host.id == id));
+    if editor.as_ref().is_some_and(|editor| {
+        (editor.saving || editor.has_unsaved_changes()) && (editor.draft || current.is_some())
+    }) {
+        return;
     }
-    let host = selected
-        .and_then(|id| store.hosts.iter().find(|host| host.id == id))
-        .or_else(|| store.hosts.first());
+    let host = current.or_else(|| store.served_hosts().next());
     *selected = host.map(|host| host.id);
     *editor = host.cloned().map(HostEditor::load);
 }
@@ -2670,6 +2997,57 @@ fn imported_credential(item: &import::ImportedHost) -> Option<(CredentialKind, &
             .then_some((CredentialKind::KeyPassphrase, item.key_passphrase.as_str())),
         (Protocol::Ssh, SshAuth::SshAgent) => None,
     }
+}
+
+fn copy_host_verification(source: &HostProfile, target: &mut HostProfile) {
+    target.verified = source.verified;
+    target.host_fingerprint.clone_from(&source.host_fingerprint);
+    target
+        .host_key_algorithm
+        .clone_from(&source.host_key_algorithm);
+    target.host_key_first_seen_unix = source.host_key_first_seen_unix;
+    target.host_key_last_verified_unix = source.host_key_last_verified_unix;
+}
+
+fn merge_probe_updates(store: &mut HostStore, update: &ProbeUpdate) -> bool {
+    let ProbeUpdate {
+        snapshot,
+        refreshed,
+        verified,
+    } = update;
+    let mut changed = false;
+    for (key, facts) in refreshed {
+        let Some(old) = snapshot.iter().find(|host| host.id == key.id) else {
+            continue;
+        };
+        if store.served_hosts().any(|current| {
+            crate::vault_hosts::ItemKey::of(current).as_ref() == Some(key)
+                && current.vault == old.vault
+                && current.connection_details_equal(old)
+        }) {
+            changed |= crate::vault_hosts::refresh_mirror(&mut store.hosts, key, facts);
+        }
+    }
+    for verified in verified {
+        let Some(mut tested) = snapshot
+            .iter()
+            .find(|host| host.id == verified.host_id)
+            .cloned()
+        else {
+            continue;
+        };
+        if let Some((key, facts)) = refreshed.iter().find(|(key, _)| key.id == tested.id) {
+            crate::vault_hosts::apply(facts, key, &mut tested);
+        }
+        if store.served_hosts().any(|host| host.id == tested.id)
+            && let Some(current) = store.hosts.iter_mut().find(|host| host.id == tested.id)
+            && current.connection_details_equal(&tested)
+            && crate::vault_hosts::ItemKey::of(current) == crate::vault_hosts::ItemKey::of(&tested)
+        {
+            changed |= apply_verified_host_key(current, verified);
+        }
+    }
+    changed
 }
 
 fn apply_verified_host_key(host: &mut HostProfile, verified: &VerifiedHostKey) -> bool {
@@ -2743,26 +3121,18 @@ fn batch_all_selected(hosts: &[HostProfile], selected: &HashSet<Uuid>) -> bool {
     !hosts.is_empty() && hosts.iter().all(|host| selected.contains(&host.id))
 }
 
-fn retain_visible_selection(
-    hosts: &[HostProfile],
-    filter: &HostFilter,
-    selected: &mut HashSet<Uuid>,
-) {
-    let visible = hosts
-        .iter()
+fn retain_visible_selection(store: &HostStore, filter: &HostFilter, selected: &mut HashSet<Uuid>) {
+    let visible = store
+        .served_hosts()
         .filter(|host| filter.matches(host))
         .map(|host| host.id)
         .collect::<HashSet<_>>();
     selected.retain(|id| visible.contains(id));
 }
 
-fn toggle_visible_selection(
-    hosts: &[HostProfile],
-    filter: &HostFilter,
-    selected: &mut HashSet<Uuid>,
-) {
-    let visible = hosts
-        .iter()
+fn toggle_visible_selection(store: &HostStore, filter: &HostFilter, selected: &mut HashSet<Uuid>) {
+    let visible = store
+        .served_hosts()
         .filter(|host| filter.matches(host))
         .map(|host| host.id)
         .collect::<HashSet<_>>();
@@ -2810,6 +3180,376 @@ mod tests {
                 modifiers: Default::default(),
             },
         ]
+    }
+
+    pub(super) fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn input_frame(
+        app: &mut HostsApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    WINDOW_SIZES[0].into(),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.render(ui),
+        )
+    }
+
+    #[test]
+    fn keyboard_shortcuts_save_focus_search_navigate_and_respect_unsaved_changes() {
+        if !in_isolated_store(
+            "ui::tests::keyboard_shortcuts_save_focus_search_navigate_and_respect_unsaved_changes",
+        ) {
+            return;
+        }
+        let _guard = crate::credentials::test_lock();
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx, "en");
+        apply_style(&ctx);
+        let host = HostProfile {
+            alias: "match-one".into(),
+            address: "example.test".into(),
+            username: "test-user".into(),
+            ssh_auth: SshAuth::SshAgent,
+            ..Default::default()
+        };
+        let mut app = metadata_test_app(&ctx, "en", host.clone());
+        let skipped = HostProfile::new("skip".into());
+        let next = HostProfile::new("match-two".into());
+        app.store.hosts.extend([skipped, next.clone()]);
+        app.store.save().unwrap();
+        app.host_filter.search = "match".into();
+        let command = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let event = |key| vec![key_event(key, egui::Modifiers::NONE)];
+        input_frame(&mut app, &ctx, vec![]);
+        input_frame(&mut app, &ctx, event(egui::Key::ArrowDown));
+        assert_eq!(app.selected, Some(next.id));
+        input_frame(&mut app, &ctx, event(egui::Key::ArrowUp));
+        assert_eq!(app.selected, Some(host.id));
+        assert_eq!(app.host_filter.search, "match");
+        input_frame(&mut app, &ctx, vec![key_event(egui::Key::F, command)]);
+        let search = egui::Id::new(host_list::HOST_SEARCH_INPUT);
+        assert!(ctx.memory(|memory| memory.has_focus(search)));
+        let state = egui::TextEdit::load_state(&ctx, search).unwrap();
+        let selection = state.cursor.char_range().unwrap().as_sorted_char_range();
+        assert_eq!(selection.start, egui::text::CCursor::new(0).index);
+        assert_eq!(selection.end, egui::text::CCursor::new(5).index);
+        let copied = input_frame(&mut app, &ctx, vec![egui::Event::Copy]);
+        assert!(
+            copied
+                .platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText("match".into())),
+            "clipboard: {:?}, focus: {:?}, selection: {:?}, search: {:?}",
+            copied.platform_output.commands,
+            ctx.memory(|memory| memory.focused()),
+            egui::TextEdit::load_state(&ctx, search)
+                .unwrap()
+                .cursor
+                .char_range(),
+            app.host_filter.search,
+        );
+        input_frame(&mut app, &ctx, event(egui::Key::ArrowDown));
+        assert_eq!(
+            app.selected,
+            Some(host.id),
+            "arrows stay in the focused field"
+        );
+        input_frame(&mut app, &ctx, event(egui::Key::Escape));
+        assert!(app.host_filter.search.is_empty());
+        assert!(!ctx.memory(|memory| memory.has_focus(search)));
+        app.editor.as_mut().unwrap().profile.description = "from keyboard".into();
+        input_frame(&mut app, &ctx, vec![key_event(egui::Key::N, command)]);
+        assert!(matches!(
+            app.pending_switch,
+            Some(EditorSwitch::New(services::HostGroup::Local))
+        ));
+        app.pending_switch = None;
+        let shown = input_frame(&mut app, &ctx, vec![]);
+        let description = find_text_rect(&shown.shapes, "from keyboard").unwrap();
+        input_frame(&mut app, &ctx, click_events(description.center()));
+        assert!(ctx.text_edit_focused());
+        input_frame(&mut app, &ctx, vec![key_event(egui::Key::A, command)]);
+        input_frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("saved from the focused field".into()),
+                key_event(egui::Key::S, command),
+            ],
+        );
+        assert_eq!(
+            HostStore::load()
+                .unwrap()
+                .find_alias(&host.alias)
+                .unwrap()
+                .description,
+            "saved from the focused field"
+        );
+        input_frame(&mut app, &ctx, vec![key_event(egui::Key::N, command)]);
+        assert!(app.editor.as_ref().unwrap().draft);
+        assert!(app.selected.is_none());
+    }
+
+    #[test]
+    fn escape_closes_the_top_layer_and_respects_modal_and_popup_ownership() {
+        let ctx = egui::Context::default();
+        let original = HostProfile::new("first".into());
+        let mut app = metadata_test_app(&ctx, "en", original.clone());
+        app.store.hosts.push(HostProfile::new("second".into()));
+        app.host_filter.tags.push("filtered".into());
+        app.tunnels_window.open = true;
+        app.logging_panel.open = true;
+        let escape = || vec![key_event(egui::Key::Escape, egui::Modifiers::NONE)];
+        // Modified Escape (e.g. Ctrl+Escape) and shortcuts behind open popovers must not fire.
+        let ctrl_escape = vec![key_event(egui::Key::Escape, egui::Modifiers::COMMAND)];
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: ctrl_escape.clone(),
+                ..Default::default()
+            },
+            |_| assert!(!app.handle_shortcuts(&ctx)),
+        );
+        assert!(app.logging_panel.open && app.tunnels_window.open);
+        let alt_gr = egui::Modifiers {
+            alt: true,
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let ctrl_shift = egui::Modifiers {
+            shift: true,
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        for (key, modifiers) in [
+            (egui::Key::F, egui::Modifiers::COMMAND),
+            (egui::Key::N, egui::Modifiers::COMMAND),
+            (egui::Key::S, egui::Modifiers::COMMAND),
+        ] {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![key_event(key, modifiers)],
+                    ..Default::default()
+                },
+                |_| assert!(!app.handle_shortcuts(&ctx)),
+            );
+        }
+        assert!(app.pending_switch.is_none());
+        assert!(
+            !ctx.memory(|memory| memory.has_focus(egui::Id::new(host_list::HOST_SEARCH_INPUT)))
+        );
+        // Closing a top-layer popover in batch mode must not also cancel batch mode on the same frame.
+        app.batch_mode = true;
+        input_frame(&mut app, &ctx, escape());
+        assert!(!app.logging_panel.open && app.tunnels_window.open && app.batch_mode);
+        // Ctrl+Escape in full render must not close tunnels or cancel batch mode.
+        input_frame(&mut app, &ctx, ctrl_escape);
+        assert!(app.tunnels_window.open && app.batch_mode);
+        app.batch_mode = false;
+        assert_eq!(app.host_filter.tags, ["filtered"]);
+        let menu = egui::Id::new("test_combo");
+        egui::Popup::open_id(&ctx, menu);
+        input_frame(&mut app, &ctx, escape());
+        assert!(app.tunnels_window.open);
+        egui::Popup::close_id(&ctx, menu);
+        input_frame(&mut app, &ctx, escape());
+        assert!(!app.tunnels_window.open);
+        // AltGr+S (Ctrl+Alt+S) and Ctrl+Shift+N must never trigger Save or New Host.
+        for (key, modifiers) in [(egui::Key::S, alt_gr), (egui::Key::N, ctrl_shift)] {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![key_event(key, modifiers)],
+                    ..Default::default()
+                },
+                |_| assert!(!app.handle_shortcuts(&ctx)),
+            );
+        }
+        assert!(app.pending_switch.is_none());
+        assert!(!app.editor.as_ref().unwrap().draft);
+        // codex_edit never opens file transfer even via direct helper.
+        app.launch.codex_edit = true;
+        app.open_file_transfer_for(original.id);
+        assert!(app.file_transfer.is_none());
+        app.launch.codex_edit = false;
+        input_frame(&mut app, &ctx, escape());
+        assert!(app.host_filter.tags.is_empty());
+
+        let assert_blocked = |app: &mut HostsApp| {
+            app.host_filter.search = "first".into();
+            for (key, modifiers) in [
+                (egui::Key::S, egui::Modifiers::COMMAND),
+                (egui::Key::F, egui::Modifiers::COMMAND),
+                (egui::Key::N, egui::Modifiers::COMMAND),
+                (egui::Key::ArrowUp, egui::Modifiers::NONE),
+                (egui::Key::ArrowDown, egui::Modifiers::NONE),
+                (egui::Key::Escape, egui::Modifiers::NONE),
+            ] {
+                // Keep the modal state fixed while checking every shortcut.
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![key_event(key, modifiers)],
+                        ..Default::default()
+                    },
+                    |_| assert!(!app.handle_shortcuts(&ctx)),
+                );
+            }
+            assert_eq!(app.selected, Some(original.id));
+            assert_eq!(app.host_filter.search, "first");
+            assert!(app.pending_switch.is_none());
+            assert!(app.status.text.is_empty());
+            assert!(
+                !ctx.memory(|memory| memory.has_focus(egui::Id::new(host_list::HOST_SEARCH_INPUT)))
+            );
+        };
+        app.delete_prompt = true;
+        assert_blocked(&mut app);
+        app.delete_prompt = false;
+        #[cfg(windows)]
+        {
+            let mut secrets = crate::temporary_secrets::isolated_test_app();
+            secrets.visible = true;
+            app.temporary = Some(secrets);
+            assert_blocked(&mut app);
+            crate::temporary_secrets::add_test_pending_approval(app.temporary.as_mut().unwrap());
+            assert!(!app.temporary.as_ref().unwrap().visible);
+            assert_blocked(&mut app);
+        }
+    }
+
+    #[test]
+    fn theme_picker_fits_all_toolbars_and_persists_light_dark_and_system() {
+        use crate::storage::ThemePreference;
+        if !in_isolated_store(
+            "ui::tests::theme_picker_fits_all_toolbars_and_persists_light_dark_and_system",
+        ) {
+            return;
+        }
+        let _guard = crate::credentials::test_lock();
+        for locale in ["en", "ja", "zh-CN", "zh-TW"] {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx, locale);
+            apply_style(&ctx);
+            let mut app = layout_test_app(&ctx, locale);
+            let hosts = std::mem::take(&mut app.store.hosts);
+            app.store = HostStore::load().unwrap();
+            app.store.hosts = hosts;
+            app.store.theme = ThemePreference::System;
+            app.store.bitwarden.enabled = true;
+            app.store.bitwarden.cli_path = Some("bw.exe".into());
+            app.store.bitwarden.profile = Some(Default::default());
+            app.store.onepassword.enabled = true;
+            app.store.onepassword.cli_path = Some("op.exe".into());
+            app.store.onepassword.account = Some(Default::default());
+            #[cfg(windows)]
+            {
+                app.temporary = Some(crate::temporary_secrets::isolated_test_app());
+            }
+            app.store.save().unwrap();
+            let id = egui::Id::new("toolbar_theme_button");
+            let toolbar = run_full_window(&mut app, &ctx, WINDOW_SIZES[0]);
+            let panel = egui::containers::panel::PanelState::load(&ctx, egui::Id::new("toolbar"))
+                .unwrap()
+                .outer_rect;
+            let button = ctx.read_response(id).unwrap().rect;
+            assert!(
+                panel.contains_rect(button) && (button.width() - button.height()).abs() < 1.0,
+                "{locale}: {button:?}"
+            );
+            let texts = painted_texts(&toolbar.shapes);
+            for key in [
+                "credential_services",
+                "language",
+                "tray_exit",
+                "tunnel_title",
+            ] {
+                assert!(
+                    texts
+                        .iter()
+                        .any(|(text, rect, _)| text == app.catalog.text(key)
+                            && panel.contains_rect(*rect)),
+                    "{locale}: {key}"
+                );
+            }
+            for provider in services::HostGroup::VAULTS {
+                let (label, _) = app
+                    .service_chip(provider, &ctx.global_style().visuals)
+                    .unwrap();
+                assert!(
+                    texts
+                        .iter()
+                        .any(|(text, rect, _)| text == &format!("●  {label}")
+                            && panel.contains_rect(*rect)),
+                    "{locale}: {label}"
+                );
+            }
+            for (text, rect, clip) in texts
+                .iter()
+                .filter(|(_, rect, _)| rect.center().y < panel.bottom())
+            {
+                assert!(
+                    panel.contains_rect(*rect)
+                        && clip.expand(1.0).contains_rect(*rect)
+                        && !button.intersects(*rect),
+                    "{locale}: {text} {rect:?}, theme {button:?}, panel {panel:?}"
+                );
+            }
+            for (key, theme, egui_theme) in [
+                (
+                    "theme_light",
+                    ThemePreference::Light,
+                    egui::ThemePreference::Light,
+                ),
+                (
+                    "theme_dark",
+                    ThemePreference::Dark,
+                    egui::ThemePreference::Dark,
+                ),
+                (
+                    "theme_system",
+                    ThemePreference::System,
+                    egui::ThemePreference::System,
+                ),
+            ] {
+                let button = ctx.read_response(id).unwrap().rect;
+                input_frame(&mut app, &ctx, click_events(button.center()));
+                let output = input_frame(&mut app, &ctx, vec![]);
+                let choice = find_text_rect(&output.shapes, app.catalog.text(key)).unwrap();
+                input_frame(&mut app, &ctx, click_events(choice.center()));
+                assert_eq!(app.store.theme, theme, "{locale}");
+                assert_eq!(HostStore::load().unwrap().theme, theme, "{locale}");
+                assert_eq!(
+                    ctx.options(|options| options.theme_preference),
+                    egui_theme,
+                    "{locale}"
+                );
+            }
+            let mut fresh = HostStore::load().unwrap();
+            fresh.theme = ThemePreference::Dark;
+            fresh.save().unwrap();
+            app.refresh_hosts().unwrap();
+            assert_eq!(ctx.theme(), egui::Theme::Dark);
+        }
     }
 
     /// Re-runs the named test in a child process with its own data directory, so the real
@@ -2876,16 +3616,29 @@ mod tests {
             editor: Some(editor),
             status: StatusMessage::info(""),
             version: version::VersionPopover::default(),
+            activity: activity::ActivityPopover::default(),
+            logging_panel: logging::LoggingPanel::default(),
             test_operations: HashMap::new(),
-            test_hosts_snapshot: None,
+            probe_updates: Vec::new(),
+            probe_save_retries: 0,
+            probe_retry_at: None,
             test_states: HashMap::new(),
             testing_all: false,
-            test_store_dirty: false,
             repaint_context: context.clone(),
             fingerprint_prompt: None,
             delete_prompt: false,
             persistence_prompt: None,
             import_window_open: false,
+            file_picker: None,
+            file_transfer: None,
+            tunnels: {
+                let repaint = context.clone();
+                Arc::new(crate::tunnel::TunnelManager::with_notifier(Arc::new(
+                    move || repaint.request_repaint(),
+                )))
+            },
+            tunnels_window: tunnels::TunnelsWindow::default(),
+            vault_cache_draft: [None; 2],
             import_cleanup_prompt: None,
             fido_setup_prompt: None,
             batch_mode: false,
@@ -3337,6 +4090,137 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn activity_footer_shows_both_categories_filters_and_clears_at_minimum_size() {
+        fn has_sentinel(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains("sentinel"),
+                egui::Shape::Vec(items) => items.iter().any(has_sentinel),
+                _ => false,
+            }
+        }
+        let size = WINDOW_SIZES[0];
+        for locale in ["en", "ja", "zh-CN", "zh-TW"] {
+            let context = egui::Context::default();
+            configure_fonts(&context, locale);
+            apply_style(&context);
+            let mut app = layout_test_app(&context, locale);
+            app.batch_mode = true;
+            let mut secrets = crate::temporary_secrets::isolated_test_app();
+            crate::temporary_secrets::add_test_activity(&mut secrets);
+            app.temporary = Some(secrets);
+            let catalog = app.catalog.clone();
+            let count = |key, value| catalog.format(key, &[("count", value)]);
+            let frame = |app: &mut HostsApp, events| {
+                let output = context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.render(ui),
+                );
+                assert!(!output.shapes.iter().any(|shape| has_sentinel(&shape.shape)));
+                output
+            };
+            let text =
+                |output: &egui::FullOutput, label: &str| find_text_rect(&output.shapes, label);
+            let panel_rect = || {
+                context
+                    .memory(|memory| memory.area_rect(egui::Id::new("activity_popover")))
+                    .unwrap()
+            };
+            let panel_text = |output: &egui::FullOutput, label: &str| {
+                let panel = panel_rect();
+                output.shapes.iter().find_map(|shape| {
+                    find_text_rect(std::slice::from_ref(shape), label).filter(|rect| {
+                        panel.contains_rect(*rect) && shape.clip_rect.contains_rect(*rect)
+                    })
+                })
+            };
+            let initial = frame(&mut app, vec![]);
+            let button_text = format!("●  {} ▴", count("activity_button_count", "3"));
+            let button = text(&initial, &button_text).unwrap();
+            let version = text(&initial, concat!("v", env!("CARGO_PKG_VERSION"))).unwrap();
+            let footer =
+                egui::containers::panel::PanelState::load(&context, egui::Id::new("status_bar"))
+                    .unwrap()
+                    .outer_rect;
+            assert!(
+                footer.contains_rect(button) && footer.contains_rect(version),
+                "{locale}"
+            );
+            assert!(button.right() < version.left(), "{locale}");
+            frame(&mut app, click_events(button.center()));
+            let shown = frame(&mut app, vec![]);
+            assert!(app.activity.open && !app.version.open, "{locale}");
+            let panel = panel_rect();
+            assert!(
+                panel.bottom() < button.top()
+                    && panel_text(&shown, catalog.text("activity_title")).is_some()
+            );
+            for label in [
+                catalog.text("activity_host_badge").to_owned(),
+                catalog.text("activity_secret_badge").to_owned(),
+                catalog.format("activity_seconds_ago", &[("seconds", "0")]),
+                "04:05:09".into(),
+            ] {
+                assert!(
+                    panel_text(&shown, &label).is_some(),
+                    "{locale}: {label}, panel {panel:?}"
+                );
+            }
+            let hosts = text(&shown, &count("activity_hosts", "1")).unwrap();
+            frame(&mut app, click_events(hosts.center()));
+            let shown = frame(&mut app, vec![]);
+            assert!(panel_text(&shown, catalog.text("activity_host_badge")).is_some());
+            assert!(panel_text(&shown, catalog.text("activity_secret_badge")).is_none());
+            let secrets = text(&shown, &count("activity_secrets", "2")).unwrap();
+            frame(&mut app, click_events(secrets.center()));
+            let shown = frame(&mut app, vec![]);
+            assert!(panel_text(&shown, catalog.text("activity_host_badge")).is_none());
+            assert!(panel_text(&shown, catalog.text("activity_secret_badge")).is_some());
+            let all = text(&shown, &count("activity_all", "3")).unwrap();
+            frame(&mut app, click_events(all.center()));
+            let shown = frame(&mut app, vec![]);
+            assert!(panel_text(&shown, catalog.text("activity_host_badge")).is_some());
+            let clear = text(&shown, catalog.text("activity_clear")).unwrap();
+            frame(&mut app, click_events(clear.center()));
+            let shown = frame(&mut app, vec![]);
+            assert!(app.activity.open);
+            assert!(text(&shown, catalog.text("activity_clear")).is_none());
+            assert!(panel_text(&shown, catalog.text("activity_host_badge")).is_none());
+            assert!(text(&shown, catalog.text("temp_stop")).is_some());
+            assert!(text(&shown, &count("activity_all", "1")).is_some());
+            let hosts = text(&shown, &count("activity_hosts", "0")).unwrap();
+            frame(&mut app, click_events(hosts.center()));
+            let shown = frame(&mut app, vec![]);
+            assert!(text(&shown, catalog.text("activity_empty")).is_some());
+            frame(
+                &mut app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(!app.activity.open && app.batch_mode, "{locale}");
+
+            frame(&mut app, click_events(version.center()));
+            assert!(app.version.open);
+            let shown = frame(&mut app, vec![]);
+            let button_text = format!("●  {} ▴", count("activity_button_count", "1"));
+            let button = text(&shown, &button_text).unwrap();
+            frame(&mut app, click_events(button.center()));
+            assert!(app.activity.open && !app.version.open, "{locale}");
+            frame(&mut app, click_events(version.center()));
+            assert!(!app.activity.open && app.version.open, "{locale}");
+        }
+    }
+
+    #[test]
     fn batch_cancel_button_works_on_the_first_click_with_version_open() {
         for locale in ["en", "zh-CN", "zh-TW", "ja"] {
             let context = egui::Context::default();
@@ -3548,15 +4432,108 @@ mod tests {
             search: String::new(),
             tags: vec!["PROD".into()],
         };
-        let hosts = vec![visible.clone(), hidden.clone()];
+        let mut store = HostStore::default();
+        let mut disabled = HostProfile::new("hidden vault".into());
+        disabled.tags = visible.tags.clone();
+        disabled.vault = Some(VaultHostRef {
+            item_id: disabled.id,
+            provider: VaultProvider::Bitwarden,
+            ..Default::default()
+        });
+        store.bitwarden.enabled = false;
+        store.hosts = vec![disabled.clone(), visible.clone(), hidden.clone()];
         let mut selected = HashSet::from([hidden.id]);
-        toggle_visible_selection(&hosts, &filter, &mut selected);
+        toggle_visible_selection(&store, &filter, &mut selected);
         assert_eq!(selected, HashSet::from([visible.id]));
-        toggle_visible_selection(&hosts, &filter, &mut selected);
+        toggle_visible_selection(&store, &filter, &mut selected);
         assert!(selected.is_empty());
-        selected.extend([visible.id, hidden.id]);
-        retain_visible_selection(&hosts, &filter, &mut selected);
+        selected.extend([visible.id, hidden.id, disabled.id]);
+        retain_visible_selection(&store, &filter, &mut selected);
         assert_eq!(selected, HashSet::from([visible.id]));
+    }
+
+    #[test]
+    fn probe_updates_and_settings_merge_with_an_external_writer() {
+        if !in_isolated_store("ui::tests::probe_updates_and_settings_merge_with_an_external_writer")
+        {
+            return;
+        }
+        let context = egui::Context::default();
+        let host = HostProfile {
+            alias: "tested".into(),
+            host_fingerprint: Some("SHA256:old".into()),
+            ..Default::default()
+        };
+        let mut app = metadata_test_app(&context, "en", host.clone());
+        app.store.save().unwrap();
+        let mut external = HostStore::load().unwrap();
+        external.preferred_locale = Some("ja".into());
+        external.hosts[0].description = "external edit".into();
+        external.hosts[0].host_key_last_verified_unix = Some(100);
+        external
+            .hosts
+            .push(HostProfile::new("external host".into()));
+        external.save().unwrap();
+
+        app.mutate_store(|store| {
+            store.temporary_call_approval = false;
+            Ok(())
+        })
+        .unwrap();
+        let mut external = HostStore::load().unwrap();
+        assert_eq!(external.preferred_locale.as_deref(), Some("ja"));
+        assert!(!external.temporary_call_approval);
+        external.onepassword.login_cache_minutes = 21;
+        external.save().unwrap();
+
+        app.probe_updates.push(ProbeUpdate {
+            snapshot: Arc::new(vec![host.clone()]),
+            refreshed: Vec::new(),
+            verified: vec![VerifiedHostKey {
+                host_id: host.id,
+                alias: host.alias,
+                fingerprint: "SHA256:old".into(),
+                algorithm: "ssh-ed25519".into(),
+                verified_at_unix: 80,
+            }],
+        });
+        app.poll_tests();
+        let stored = HostStore::load().unwrap();
+        assert!(stored.hosts[0].verified);
+        assert_eq!(stored.hosts[0].host_key_last_verified_unix, Some(100));
+        assert_eq!(stored.hosts[0].description, "external edit");
+        assert_eq!(stored.hosts[1].alias, "external host");
+        assert_eq!(stored.onepassword.login_cache_minutes, 21);
+    }
+
+    #[test]
+    fn picker_keeps_one_worker_and_applies_its_result_on_poll() {
+        let context = egui::Context::default();
+        let mut app = metadata_test_app(&context, "en", HostProfile::new("local".into()));
+        let (release, wait) = mpsc::channel();
+        app.start_file_picker(
+            move || wait.recv().unwrap(),
+            |app, path| {
+                app.editor.as_mut().unwrap().profile.private_key_path = path.display().to_string()
+            },
+        );
+        app.start_file_picker(
+            || panic!("second picker started"),
+            |_, _| panic!("second picker applied"),
+        );
+        app.poll_file_picker();
+        assert!(app.file_picker.is_some());
+        release.send(Some(PathBuf::from("test-key"))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.file_picker.is_some() && Instant::now() < deadline {
+            std::thread::yield_now();
+            app.poll_file_picker();
+        }
+        assert!(app.file_picker.is_none());
+        assert_eq!(
+            app.editor.as_ref().unwrap().profile.private_key_path,
+            "test-key"
+        );
     }
 
     #[test]
@@ -3863,15 +4840,23 @@ mod tests {
             item_name: "vault".to_owned(),
             revision_date: "1".to_owned(),
         });
+        vault.jump_host = Some(local.id);
         let mut app = metadata_test_app(&context, "en", local.clone());
-        app.store.hosts.push(vault.clone());
+        let other = HostProfile::new("other".into());
+        app.store.hosts.extend([vault.clone(), other.clone()]);
+        app.select(other.id);
+        app.editor.as_mut().unwrap().tag_input = "unsaved".into();
         app.store.save().unwrap();
         app.batch_mode = true;
         app.batch_selected.extend([local.id, vault.id]);
 
         app.remove_batch();
         let ids: Vec<Uuid> = app.store.hosts.iter().map(|host| host.id).collect();
-        assert_eq!(ids, [vault.id], "the local host goes at once");
+        assert_eq!(
+            ids,
+            [local.id, vault.id, other.id],
+            "local deletion waits for the item"
+        );
         assert!(app.vault_job_running(), "the item goes on a worker");
         assert_eq!(
             app.status.text,
@@ -3880,22 +4865,30 @@ mod tests {
         );
         app.vault_job = None;
 
-        app.finish_batch_vault_delete(transfer::RemovalReport {
-            removed: Vec::new(),
-            failed: vec![("vault".to_owned(), "refused".to_owned())],
-        });
-        assert_eq!(app.store.hosts.len(), 1, "a host whose item stayed stays");
+        app.finish_batch_vault_delete(
+            transfer::RemovalReport {
+                removed: Vec::new(),
+                failed: vec![("vault".to_owned(), "refused".to_owned())],
+            },
+            &[local.id],
+        );
+        assert_eq!(
+            app.store.hosts.len(),
+            3,
+            "the surviving vault host keeps its local jump"
+        );
         assert_eq!(app.status.kind, StatusKind::Error);
 
-        app.finish_batch_vault_delete(transfer::RemovalReport {
-            removed: vec![vault.id],
-            failed: Vec::new(),
-        });
-        assert!(app.store.hosts.is_empty());
-        assert!(
-            HostStore::load().unwrap().hosts.is_empty(),
-            "and the store is saved"
+        app.finish_batch_vault_delete(
+            transfer::RemovalReport {
+                removed: vec![vault.id],
+                failed: Vec::new(),
+            },
+            &[local.id],
         );
+        assert_eq!(app.store.hosts.as_slice(), std::slice::from_ref(&other));
+        assert_eq!(HostStore::load().unwrap().hosts, [other]);
+        assert_eq!(app.editor.as_ref().unwrap().tag_input, "unsaved");
         assert_eq!(app.status.text, app.catalog.text("batch_deleted"));
     }
 

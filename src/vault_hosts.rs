@@ -486,11 +486,19 @@ fn not_a_vault_host() -> RemoteFailure {
     )
 }
 
+pub(crate) fn audit_metrics(provider: VaultProvider, cache_hit: bool) -> serde_json::Value {
+    serde_json::json!({"provider": provider, "cache_hit": cache_hit})
+}
+
 /// Admits a login operation for a vault-backed host through its password
 /// manager. Every call goes through here, including one that reuses a
 /// retained session.
 pub(crate) async fn admit(host: &HostProfile) -> Result<AdmittedLogin, RemoteFailure> {
-    if let Some(prepared) = probe::admitted(host) {
+    if let Some(provider) = host.vault_provider()
+        && let Some(prepared) = probe::admitted(host)
+    {
+        crate::logging::Span::new("vault", "vault_read", Some(&host.alias))
+            .finish(&prepared, || audit_metrics(provider, true));
         return prepared;
     }
     match host.vault_provider() {
@@ -539,7 +547,11 @@ pub(crate) async fn resolve_login_password(
     host: &HostProfile,
     login: Option<VaultLogin>,
 ) -> Result<Zeroizing<String>, RemoteFailure> {
-    if let Some(prepared) = probe::password(host) {
+    if let Some(provider) = host.vault_provider()
+        && let Some(prepared) = probe::password(host)
+    {
+        crate::logging::Span::new("vault", "vault_read", Some(&host.alias))
+            .finish(&prepared, || audit_metrics(provider, true));
         return prepared;
     }
     match host.vault_provider() {

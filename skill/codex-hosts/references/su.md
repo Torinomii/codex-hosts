@@ -1,29 +1,28 @@
-# Su
+# Su (`exec_su`)
 
-Use `exec_su` on an SSH host. It requires an explicit `user` on each call. **Allow saved passwords for su** in Advanced uses the same standard form checkbox as other options and authorizes supply independently of sudo. Manage optional target-user passwords in the collapsed **Other account passwords (optional)** area, one account per row. Password logins need no duplicate password entry; optional system passwords for key/Agent login are also collapsed. A password belongs to an account, with separate permissions to use it for sudo and su. With this switch off, passwordless execution such as root-to-user still works; a real password request returns `SU_AUTO_AUTH_DISABLED` before reading any password for that request.
-
-Su authenticates the **target user**. Ordinary sudo authenticates the **current SSH user** instead. Never send another user's SSH password to su. A matching saved user password is used when su requests authentication; the same target's password-authenticated SSH login password can be reused only when the usernames match exactly. Key passphrases and Agent credentials are never substituted. A read failure or rejected password stops without trying another source.
-
-Passwords are optional. Root can normally switch to an ordinary user without a password; the remote su/PAM policy decides. If the fixed launcher becomes ready without a password prompt, the app never loads or sends any password, even if one was saved. Neither a missing record nor `has_password:false` blocks that path. Do not infer permission from numeric UID ordering or attempt to bypass remote authentication.
+SSH-only user switching using an absolute `program`, separate `args`, and an **explicit required `user`** on every call:
 
 ```json
 {"alias":"example","program":"/usr/bin/id","args":["-un"],"user":"bob"}
 ```
 
-Give an absolute program path and separate exact argv strings. Empty strings, quotes, Unicode and newlines are preserved without expansion; NUL is rejected. Scripts require an explicit interpreter, for example `/bin/sh` with args `["-c", "visible script"]`. There is no raw `command`, password, business `stdin`, interactive shell or batch parameter. Target programs receive stdin EOF.
+## Invocation & remote requirements
 
-The remote requires util-linux `/usr/bin/su`, `/usr/bin/env`, `/bin/sh` and support for a standard Linux-PAM C-locale `Password: ` prompt when a password is needed. The launcher selects `/bin/sh -c` without a login shell, leaves the current directory unchanged, and uses `LC_ALL=C`. It does not allocate a PTY. Restricted shells, TTY policies, other su implementations and extra PAM challenges may fail; report that result without changing policy or retrying automatically. See the upstream [su manual](https://man7.org/linux/man-pages/man1/su.1.html).
+- Pass exact argv strings (empty strings, quotes, Unicode, newlines preserved; NUL rejected). For scripts, use an explicit interpreter, e.g. `program:"/bin/sh", args:["-c", "visible script"]`.
+- No `command`, `stdin`, PTY, or batch support; the target receives stdin EOF.
+- Requires util-linux `/usr/bin/su`, `/usr/bin/env`, `/bin/sh`, and a standard Linux-PAM `LC_ALL=C` `Password: ` prompt when authentication is needed. Runs `/bin/sh -c` without a login shell or PTY and keeps the current directory. Restricted shells, TTY policies, non-util-linux `su`, or extra PAM prompts may fail—report without retrying.
 
-The fixed launcher emits a fresh BEGIN marker before su. Only a complete password prompt at a line boundary during that authentication phase can read the target's password, once. The fixed target shim emits READY and waits for its nonce's non-secret ACK before starting caller code. After READY, password-looking caller output cannot request credentials; the client sends ACK and EOF. A bare EOF after cancellation cannot authorize launch. Password echoes are redacted across SSH packets on both output streams.
+## Password supply & permissions
 
-`list_hosts.su_enabled` reports password-supply permission, not remote su availability. The existing `sudo_credentials` field is the shared account list (username and `has_password` only), retained for compatibility; an empty list does not mean su is unavailable. `exec_su` returns the usual result plus `su_user`. A nonzero caller status after READY is `remote_error`. Missing READY is `SU_START_FAILED`; timeout/cancellation cannot establish whether execution occurred. Never replay a call automatically.
+- `su` authenticates the **target `user`** (unlike ordinary `sudo`, which authenticates the current SSH user). Never substitute another user's SSH password, key passphrase, or Agent credential.
+- `list_hosts.su_enabled` controls saved-password supply independently of `sudo_enabled`. Passwords are optional: root-to-user or passwordless PAM policies run without loading or sending any password even when `su_enabled:false` or `sudo_credentials` is empty.
+- When `su` actually prompts for a password:
+  - With `su_enabled:false`, returns `SU_AUTO_AUTH_DISABLED` before reading any secret.
+  - With `su_enabled:true`, uses the target user's saved password from the shared account-password list (or the SSH login password only if the login username matches `user` exactly). Sent at most once (`SU_AUTH_REPEATED` stops); read failures or rejections stop without fallback.
+- Only the outer `exec_su` authentication is handled; inner `su`/`sudo` calls inside scripts receive no automatic password supply. Do not fall back automatically between `exec_sudo` and `exec_su`.
 
-For `SU_AUTO_AUTH_DISABLED` or `SU_CREDENTIAL_MISSING`, open the host editor for that alias. Non-secret prefill fields are `su_enabled` and the shared `sudo_users` list. Passwords belong in the app window. A new account may be saved with a blank password. Blank on an existing account keeps its saved password; use the actions menu to remove its separate password. Renaming allocates a new record ID and deletes the old password unless a replacement was entered. There is no dedicated GUI su test or test-target dialog; saving settings neither executes su nor stores an execution target or authentication cache.
+## Approvals, results & errors
 
-Su errors: `SU_AUTO_AUTH_DISABLED`, `SU_INVALID_INPUT`, `SU_INVALID_PASSWORD`, `SU_CREDENTIAL_MISSING`, `SU_CREDENTIAL_READ_FAILED`, `SU_AUTH_REPEATED`, `SU_INPUT_FAILED`, `SU_START_FAILED`, `SU_CHANNEL_CLOSED`. Existing SSH, timeout and cancellation codes still apply.
-
-Advanced stores no default execution target; a call omitting `user` fails validation without execution. `sudo -u` and `su` have different authentication and policy rules: select the mechanism for the authorized operation, without automatic fallback between them.
-
-An SSH target or jump host with `require_call_approval:true` requires the user's whole-call approval before connection, including a passwordless root-to-user call. This is separate from `su_enabled`, password availability and remote PAM policy. Follow [approvals.md](approvals.md); no automatic resubmission or switch to sudo after rejection.
-
-This is controlled outer su, not transparent authentication for an arbitrary script. Ordinary `exec`/`exec_stdin`, or a later `su bob` followed by `sudo` inside caller code, receives no automatic password supply. Never substitute the original SSH user's password for a changed inner identity, scan business output to decide where to send secrets, or replay a partially executed script.
+- If `require_call_approval:true` on the target or any SSH jump hop, whole-call approval runs before connecting (even for passwordless root-to-user); see [approvals.md](approvals.md).
+- Result adds `su_user`. Non-zero target exit after launch is `remote_error`; `SU_START_FAILED`, timeout, or cancellation leaves execution uncertain—inspect remote state before retrying.
+- On `SU_AUTO_AUTH_DISABLED` or `SU_CREDENTIAL_MISSING`, open [host-editor.md](host-editor.md) (`su_enabled`, shared `sudo_users`); saving alone does not authorize replaying the call. See [errors.md#privileged-execution](errors.md#privileged-execution).

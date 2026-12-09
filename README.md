@@ -3,7 +3,7 @@
 <p align="center">Your saved hosts. Your credentials. Codex at work.</p>
 
 <p align="center">
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.4-2563eb" alt="v0.4.4" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.5-2563eb" alt="v0.4.5" /></a>
   <a href="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml"><img src="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml/badge.svg" alt="Build release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-D22128.svg" alt="Apache 2.0 License" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white" alt="Windows 10 or newer" />
@@ -18,7 +18,7 @@
   <a href="https://github.com/Torinomii/codex-hosts/releases">Download</a> · <a href="#installation">Installation</a> · <a href="#quick-start">Quick start</a> · <a href="#release-history">Release history</a> · <a href="#technical-reference">Technical reference</a>
 </p>
 
-A Windows SSH / Telnet host manager and MCP server for Codex. Save a host once, locally or in Bitwarden or 1Password, then ask Codex to connect, run commands or work across several machines. Passwords, key passphrases and FIDO PINs are entered locally and never reach the conversation or tool parameters.
+A Windows SSH / Telnet host manager and MCP server for Codex. Save hosts once—locally, or in Bitwarden or 1Password—then let Codex run commands, transfer files over SFTP, forward remote ports to localhost, or run local commands with memory-only secrets. Passwords, key passphrases, and FIDO PINs stay local and never enter chat or tool parameters.
 
 <p align="center">
   <img src="Main.png" alt="Codex Hosts main window with local, Bitwarden and 1Password hosts" width="960" />
@@ -28,19 +28,20 @@ A Windows SSH / Telnet host manager and MCP server for Codex. Save a host once, 
 
 | Capability | What you can do |
 | --- | --- |
-| Host management | Save SSH / Telnet hosts with descriptions and tags; search, filter, import and export them. |
-| Credential stores | Keep logins in Windows Credential Manager, a Bitwarden folder or a 1Password vault. |
-| Authentication | Passwords, OpenSSH private keys, FIDO / YubiKey handles, Windows OpenSSH Agent or Pageant. |
-| Remote commands | Run commands, send stdin, or run a program as an explicitly chosen user with sudo / su. |
-| Parallel work | Run several commands over one SSH connection, or across an explicit list of hosts. |
-| Connections | Verified host keys and jump chains; re-authenticate per call, keep the session, or drop it when idle. |
-| Call approval | Optionally review every SSH call before it connects. |
-| Temporary secrets | Keep API keys and tokens in memory only and inject them into a local program's environment. |
+| Host management | Save SSH / Telnet hosts with notes and tags; search, filter, import, export, and batch-manage them. |
+| Credential stores | Keep logins in Windows Credential Manager, a Bitwarden folder, or a 1Password vault. |
+| Authentication | Passwords, OpenSSH private keys, FIDO / YubiKey handles, Windows OpenSSH Agent, or Pageant. |
+| Remote commands | Run commands, pipe exact `stdin`, switch users explicitly with `sudo` / `su`, or run commands in parallel across hosts. |
+| File transfer (SFTP) | Stream files and directory trees of any size over native SFTP with atomic uploads, resume, background jobs, and SHA-256 checksums. |
+| Port forwarding | Open loopback-only SSH local tunnels (through saved jump chains) to reach remote services locally. |
+| Connections & approval | Verified host keys, jump chains, configurable session retention, optional per-call GUI approval, and default-off audit logging. |
+| Temporary secrets | Hold API keys and tokens in process memory only and inject them into a local program's environment. |
 
-## What's new in 0.4.4
+## What's new in 0.4.5
 
-- Move or copy multiple hosts at once between Windows Credential Manager, Bitwarden and 1Password.
-- Codex can reuse saved API keys and tokens across runs. Only you can clear those values in the temporary secrets window.
+- **Native SFTP transfers:** stream files and recursive directory trees of any size over SSH, with atomic staging, verified resume, background transfer management, and full-file SHA-256 verification.
+- **SSH port forwarding:** loopback-only local TCP forwarding through saved SSH hosts and jump chains, available both as MCP tools and in the desktop **Port forwarding** window.
+- **Activity history & optional audit logs:** unified History Events panel for host calls and temporary-secret runs, plus default-off JSONL audit/debug logging that never records credentials or command output.
 
 ## Installation
 
@@ -52,27 +53,25 @@ Ask me which directory to install it in, and tell me it must stay in place becau
 Confirm that the installed Skill directory links to skill/codex-hosts in the extracted package. In config.toml, register the absolute path to bin/codex-hosts.exe inside the installed Skill under [mcp_servers.codex-hosts], with args = ["--mcp"], startup_timeout_sec = 20 and tool_timeout_sec = 86400.
 ```
 
-Codex downloads and verifies the latest Release, installs it where you choose and registers the MCP server. Nothing is compiled.
+Codex downloads and verifies the latest Release, installs it where you choose, and registers the MCP server without compiling.
 
 | Route | Requirements | Entry point |
 | --- | --- | --- |
-| Ask Codex (recommended) | Codex + the GitHub Release requirements | The prompt above |
+| Ask Codex (recommended) | Codex + GitHub Release requirements | The prompt above |
 | GitHub Release | 64-bit Windows 10+ · PowerShell 7.2+ | `install.cmd` or the command below |
-| Source checkout | The above + Rust 1.92+, MSVC and Windows SDK | `scripts/install.cmd` or `scripts/install-local-skill.ps1` |
+| Source checkout | The above + Rust 1.92+, MSVC, and Windows SDK | `scripts/install.cmd` or `scripts/install-local-skill.ps1` |
 
 For a **manual installation**, install the package first, then register the MCP server.
 
 ### 1. Install the package
 
-Download `codex-hosts-windows-x86_64.zip` from the [Releases page](https://github.com/Torinomii/codex-hosts/releases), check it against the `.sha256` file published next to it (`(Get-FileHash .\codex-hosts-windows-x86_64.zip).Hash`), extract it to a stable directory and run:
+Download `codex-hosts-windows-x86_64.zip` from the [Releases page](https://github.com/Torinomii/codex-hosts/releases), verify it against `.sha256` (`(Get-FileHash .\codex-hosts-windows-x86_64.zip).Hash`), extract it to a permanent folder, and run:
 
 ```powershell
 pwsh -NoProfile -File .\install-local-skill.ps1 -ReleasePackage
 ```
 
-Double-clicking `install.cmd` runs the same guided installer. It checks the environment and asks before replacing an earlier installation.
-
-**Keep the extracted directory in place.** The installed Skill is a symbolic link to it, so Windows must allow the current user to create symbolic links.
+Double-clicking `install.cmd` runs the same guided installer. **Keep the extracted directory in place**—the installed Skill is a symbolic link to it.
 
 ### 2. Register the MCP server
 
@@ -86,8 +85,6 @@ startup_timeout_sec = 20
 tool_timeout_sec = 86400
 ```
 
-The MCP server accepts `hosts.json` when its owner is the Windows account running `codex-hosts` or the built-in `BUILTIN\Administrators` group. If Windows reports a different owner, MCP refuses to start and logs the `icacls /setowner` repair command. If Windows cannot report the owner, MCP logs a warning and continues. The app window shows a warning in either case.
-
 <details>
 <summary><strong>Build from source</strong></summary>
 
@@ -97,11 +94,7 @@ cd codex-hosts
 pwsh -NoProfile -File .\scripts\install-local-skill.ps1
 ```
 
-The script checks PowerShell, Rust, the MSVC toolchain and the Windows SDK, explains anything missing, then asks before compiling and before installing links. It links the installed Skill to `skill\codex-hosts` and the Skill's `bin\codex-hosts.exe` to the build, so a rebuild updates the installed program. Replaced paths are kept as `.codex-hosts.backup-*`.
-
-To build manually, run `cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target`, then install with `-SkipBuild`.
-
-If symbolic links cannot be created, enable Developer Mode or use an elevated PowerShell; the script never changes system settings itself.
+The script checks PowerShell, Rust, MSVC, and the Windows SDK, and prompts before building or creating links. Replaced paths are kept as `.codex-hosts.backup-*`. To build manually, run `cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target`, then install with `-SkipBuild`. If symlink creation is denied, enable Windows Developer Mode or run an elevated PowerShell.
 
 | Option | Effect |
 | --- | --- |
@@ -113,106 +106,88 @@ If symbolic links cannot be created, enable Developer Mode or use an elevated Po
 
 ## Quick start
 
-### 1. Choose where to store hosts (local, Bitwarden or 1Password)
+### 1. Choose where to store hosts
 
-Open `codex-hosts.exe`. Local storage is ready to use. To store hosts in Bitwarden or 1Password, open **Credential services** and choose **Start setup…** for that provider.
+Open `codex-hosts.exe`. Local storage works out of the box. To use Bitwarden or 1Password, open **Credential services** and select **Start setup…**.
 
-| Storage option | Requirements | Where host data is stored |
+| Storage | Requirements | Where data lives |
 | --- | --- | --- |
-| Local (default) | Included with Windows | Host profiles in `hosts.json`, saved login passwords in Windows Credential Manager |
-| Bitwarden | The official Bitwarden CLI (`bw.exe`); an account on bitwarden.com, bitwarden.eu or a self-hosted server | Login items in one folder |
-| 1Password | The 1Password desktop app with **Settings › Developer › Integrate with 1Password CLI** on, and the official 1Password CLI (`op.exe`) | Login items in one vault; a dedicated vault is recommended |
+| Local (default) | Built into Windows | Host profiles in `hosts.json`; saved login passwords in Windows Credential Manager |
+| Bitwarden | Official Bitwarden CLI (`bw.exe`); bitwarden.com, bitwarden.eu, or self-hosted account | Login items in one folder |
+| 1Password | 1Password desktop app (**Settings › Developer › Integrate with 1Password CLI** enabled) + `op.exe` | Login items in one vault (dedicated vault recommended) |
 
 <details>
 <summary><strong>Moving or copying hosts between stores</strong></summary>
 
-Right-click a host, choose **Move to** or **Copy to**, then select the destination. For several hosts, select them under **Batch manage** and choose **Move / copy…**.
+Right-click a host (**Move to** / **Copy to**) or use **Batch manage › Move / copy…** to transfer hosts across local storage, Bitwarden, and 1Password. Passwords, key passphrases, sudo/su passwords, host-key trust, and Advanced settings travel with the host; name or endpoint clashes offer **Skip** (default), **Overwrite**, or **Keep both**.
 
-The login password goes straight from one store to the other; key passphrases, sudo and su passwords, host-key trust and the Advanced settings come along. A copy gets the name `<alias>-copy`, because names are unique across all stores. A move removes the original only after the copy is saved, and a Bitwarden or 1Password original goes to the trash or archive.
-
-When the target already has a host with the same name, or one reaching the same server as the same user, the dialog lists it and you choose: **Skip** (the default) leaves both alone, **Overwrite** writes the host over the existing one (a moved host also gives it its name; an existing password stays if the host has none), and **Keep both** adds it with a number after its name. **Batch manage › Delete** sends the items of Bitwarden and 1Password hosts to the trash or archive too.
-
-A Bitwarden or 1Password host is its Login item: alias, endpoint, username, password, description and tags live in the item, the remaining settings in `codex-hosts`. Saving the host in the window writes the item; deleting it moves the Bitwarden item to the trash or archives the 1Password item, so both can be restored. An edit never overwrites an item that was changed in the vault in the meantime.
-
-If a vault write is cancelled or times out, some changes may already have been saved. Refresh the vault and check before retrying.
+Deleting or moving a vault host sends the original Bitwarden item to trash or archives the 1Password item so it can be restored, and concurrent vault edits are detected rather than silently overwritten.
 
 </details>
 
 ### 2. Add a host
 
-Choose **New host**. If a vault is configured, select where to save the host. Enter the alias, address, port, username, protocol and authentication method, then save.
+Choose **New host**, pick the target store if a vault is configured, fill in alias, address, port, username, protocol, and authentication method, then save.
 
 | Authentication | Uses |
 | --- | --- |
-| Password | A password kept in Windows Credential Manager, or in the Bitwarden / 1Password item |
-| OpenSSH Key | An OpenSSH private-key file |
-| FIDO / Security Key | An OpenSSH FIDO handle on a hardware key |
-| SSH Agent | An identity loaded in Windows OpenSSH Agent or Pageant |
+| Password | Password stored in Windows Credential Manager or the Bitwarden / 1Password item |
+| Key file / hardware key | OpenSSH private-key file or `*_sk` FIDO handle |
+| SSH Agent / Pageant | Identity loaded in a running Windows OpenSSH Agent or Pageant |
 
-### 3. Use the host from Codex
+### 3. Use hosts from Codex
 
-Name the saved alias and the task:
+Name the saved alias and what you want done:
 
 ```text
 Connect to example and run hostname.
 Check disk usage on web-1 and web-2.
+Upload ./dist to /var/www/app on staging.
+Forward remote port 3000 on dev-box to localhost so I can open it in my browser.
 ```
 
-The Skill looks up the host, verifies its key, authenticates and returns structured results; you do not call MCP tools yourself.
+The Skill discovers the host, verifies keys, authenticates, and returns structured results automatically.
 
 ## Security boundaries
 
 | Control | Behaviour |
 | --- | --- |
-| Login credentials | Kept in Windows Credential Manager or the host's Bitwarden / 1Password item; never in host profiles, tool parameters, command lines or results. FIDO PINs are never saved. |
-| Password managers | The Bitwarden master password is typed only in `codex-hosts`; 1Password is unlocked only in the 1Password app. |
-| Host identity | Unknown or changed SSH host keys need your confirmation, on every jump hop too. |
-| Kept sessions | A kept session skips later authentication and key touches; call approval is separate. |
-| Sudo / su | The execution user is chosen per call; saved-password supply needs its own permission. |
-| Temporary secrets | Memory only and approved per field by default; cleared when the tray application exits. |
+| Login credentials | Stored in Windows Credential Manager or the vault item; never in profiles, tool parameters, command lines, or results. FIDO PINs are never saved. |
+| Password managers | Bitwarden master passwords are entered only in `codex-hosts`; 1Password unlocks only in the 1Password app. |
+| Host identity | Unknown or changed SSH host keys require your confirmation on every hop. |
+| Call approval | Optional per-host **Approve each Codex call** reviews every SSH command, SFTP operation, and tunnel before connecting (single-use; never reused across calls). |
+| Sudo / su | Execution user is explicit per call; saved-password supply requires separate permission. |
+| Temporary secrets | Memory-only, approved per field by default, cleared when the tray app exits. |
+| Local store & logs | MCP verifies `hosts.json` is owned by the current Windows user or `BUILTIN\Administrators` (printing an `icacls /setowner` hint if mismatched). Audit logging is off by default and excludes all secrets, arguments, and command I/O. |
 
-> **Telnet has no encryption.** Credentials, commands and output may cross the network in plaintext. Use it only on networks you trust; prefer SSH.
-
-<details>
-<summary><strong>Login credential storage and caching</strong></summary>
-
-Passwords and key passphrases of local hosts are stored in Windows Credential Manager under the signed-in Windows account. A FIDO PIN is used for the current operation only.
-
-Bitwarden lets you choose when to unlock again. If you keep the session, its key is stored in Windows Credential Manager. The 1Password desktop app handles unlocking and decides how long access lasts.
-
-Vault host details and login passwords are cached in memory for 60 idle minutes by default. Each cache hit restarts the timer. In **Credential services › Login information cache**, you can change the timeout per provider, set it to 0 to disable caching, or clear the cache immediately. Bitwarden does not cache logins when set to ask on every call. If you lock 1Password or change an item outside the app, cached reads can still return the previous login until the cache expires or you clear it.
-
-</details>
+> **Telnet is unencrypted.** Credentials, commands, and output travel in plaintext. Use it only on trusted networks; prefer SSH.
 
 <details>
-<summary><strong>Host keys and authentication persistence</strong></summary>
+<summary><strong>Credential storage, vault caching, and session retention</strong></summary>
 
-On the first connection `codex-hosts` shows the server's host-key fingerprint and saves it only after you confirm it. A changed key is never replaced automatically.
-
-Each host chooses in its **Authentication** card how long Codex keeps the authenticated session:
-
-| Option | Behaviour |
-| --- | --- |
-| Re-authenticate on every operation | The connection closes when the call ends. Hosts from earlier versions and imported hosts use this. |
-| Keep for the Codex session | Proposed for new hosts. The session stays open until Codex exits, the link drops or `disconnect` is called. |
-| Disconnect after idle time | The session closes after the chosen number of idle minutes. |
-
-While a session is kept, later commands on that host run without authenticating or touching the security key again. The editor asks you to confirm this choice when you first save it and whenever you change it, and such hosts are marked in the list. Telnet hosts always re-authenticate.
+- **Vault cache:** Bitwarden and 1Password host details and login passwords cache in process memory for 60 idle minutes by default (configurable `0–1440` min or manually cleared under **Credential services › Login information cache**; `0` disables caching). Bitwarden skips login caching under its every-call unlock policy.
+- **Session retention (SSH):** Each host chooses between **Re-authenticate on every operation** (default for imported/existing hosts), **Keep for the Codex session** (proposed for new hosts; closes on exit, drop, or `disconnect`), or **Disconnect after idle time**. Telnet always re-authenticates.
 
 </details>
 
 <details>
 <summary><strong>Temporary secrets</strong></summary>
 
-`codex-hosts` can hold API keys, tokens and other values unrelated to host login. They live only in the `codex-hosts` process memory, are never returned to Codex, and are injected into the environment of a local program that Codex runs.
-
-Every field requires approval by default: before a program that uses it starts, a dialog asks you. Turn approval off per field, or for every field at once with the window-wide switch (which also applies to fields added later and is kept after a restart; switching it off asks first), to let runs start directly. Values expire when the tray application exits, you sign out or Windows restarts; Codex restarting does not clear them.
+`codex-hosts` can hold memory-only API keys and tokens unrelated to host login and inject them into a local program's environment without returning them to Codex. Every field requires approval by default (toggleable per field or window-wide in the app). Values survive Codex restarts and clear only when the tray app exits, you sign out, or Windows restarts.
 
 See [`temporary-secrets.md`](skill/codex-hosts/references/temporary-secrets.md).
 
 </details>
 
 ## Release history
+
+<details>
+<summary><strong>0.4.4 · Multi-host store transfer and reusable temporary secrets</strong></summary>
+
+- Move or copy multiple hosts at once between Windows Credential Manager, Bitwarden and 1Password.
+- Codex can reuse saved API keys and tokens across runs. Only you can clear those values in the temporary secrets window.
+
+</details>
 
 <details>
 <summary><strong>0.4.0 · Bitwarden and 1Password hosts</strong></summary>
@@ -275,75 +250,37 @@ See [`temporary-secrets.md`](skill/codex-hosts/references/temporary-secrets.md).
 ## Technical reference
 
 <details>
-<summary><strong>MCP tools</strong></summary>
+<summary><strong>MCP tools (27 tools)</strong></summary>
 
-Every tool returns the same JSON as `structuredContent` and as text, and carries MCP annotations that tell read-only tools from ones that execute code.
+Every tool returns identical JSON in `structuredContent` and text, with MCP risk annotations distinguishing read-only, idempotent, and code-executing tools.
 
-| Tool | Purpose |
+| Tools | Purpose |
 | --- | --- |
-| `list_hosts` | Saved hosts with non-secret details, `credential_source`, trust state, `auth_persistence`, `require_call_approval`, sudo/su permissions, `max_channels`, `remote_env` |
-| `agent_identities`, `fido_identities` | Public details of loaded Agent keys and FIDO handles |
-| `probe`, `batch_probe` | Authenticate and run `hostname`; report unknown or changed host keys |
-| `exec`, `exec_stdin`, `exec_many`, `batch_exec` | Run commands. Use `exec_stdin` to supply standard input. Automated command rules cannot interpret arbitrary stdin. When SSH call approval is enabled, the user can review the full input in the approval dialog. |
-| `exec_sudo`, `exec_su` | Run an absolute program with exact arguments as the `user` given on each call |
-| `disconnect` | Drop kept sessions |
-| `open_host_editor` | Open the editor prefilled with non-secret details, or to confirm a reported host key |
-| `temporary_secrets_open`, `_status`, `_run` | Reuse secrets held in tray app memory. Only the user can clear saved values in the temporary secrets window. |
+| `list_hosts` | List saved hosts with non-secret metadata, trust state, `credential_source`, `auth_persistence`, `require_call_approval`, and sudo/su flags |
+| `agent_identities`, `fido_identities` | Inspect loaded SSH Agent keys and local FIDO `*_sk` handles |
+| `probe`, `batch_probe` | Authenticate and run `hostname`; surface unknown or changed host keys |
+| `exec`, `exec_stdin`, `exec_many`, `batch_exec` | Run single, stdin-piped, multi-command, or explicit multi-host commands |
+| `exec_sudo`, `exec_su` | Run an absolute program with exact argv as an explicitly specified `user` |
+| `sftp_stat`, `sftp_list` | Read-only remote SFTP metadata and directory listing |
+| `upload_file`, `download_file`, `upload_dir`, `download_dir` | Native SFTP streaming transfers with atomic staging, resume, exclusions, and optional `background:true` |
+| `transfer_status`, `transfer_cancel` | Inspect, long-poll (`wait_ms`), or cancel background SFTP transfers |
+| `tunnel_start`, `tunnel_list`, `tunnel_stop` | Manage loopback-only SSH local TCP port forwards (`127.0.0.1` / `::1`) |
+| `disconnect` | Drop retained SSH sessions and stop matching active tunnels (keeps background SFTP transfers) |
+| `open_host_editor` | Open the desktop editor prefilled with non-secret details or a reported host key |
+| `temporary_secrets_open`, `_status`, `_run` | Declare, check, and run local programs using memory-only secret fields |
 
-Parameters never contain a password, passphrase or PIN. Timeouts (`connect_timeout_ms`, `command_timeout_ms`, `batch_timeout_ms`) are per call and default to 120 s to connect and 10 minutes per command, or to the host's Advanced defaults. `open_host_editor` accepts `password`, `private-key` (also for FIDO handles) and `ssh-agent` as authentication.
-
-**Approve each Codex call** (Advanced, off by default) shows the call's hosts and commands before connecting. One approval covers one call, all its batch hosts included; the next call asks again, even on a kept connection. Unanswered reviews expire after five minutes. See [approvals.md](skill/codex-hosts/references/approvals.md).
-
-**Sudo / su:** Codex must name the execution user on every call (`"user":"root"` for root). **Allow saved passwords for sudo** and **Allow saved passwords for su** in Advanced separately allow supplying a saved password: sudo reuses the SSH login password or a separate one, su uses the target account's password. With a switch off, passwordless paths still work and a password prompt fails with `SUDO_AUTO_AUTH_DISABLED` or `SU_AUTO_AUTH_DISABLED`. Only the outer authentication is handled; sudo inside a script never receives a password. See [sudo.md](skill/codex-hosts/references/sudo.md) and [su.md](skill/codex-hosts/references/su.md) for the remote requirements.
-
-See [`SKILL.md`](skill/codex-hosts/SKILL.md) for the full Codex behaviour and safety rules.
+For full schemas, approvals, sudo/su requirements, SFTP, port forwarding, and error recovery, see [`SKILL.md`](skill/codex-hosts/SKILL.md) and its references ([approvals.md](skill/codex-hosts/references/approvals.md), [sudo.md](skill/codex-hosts/references/sudo.md), [su.md](skill/codex-hosts/references/su.md), [file-transfer.md](skill/codex-hosts/references/file-transfer.md), [port-forwarding.md](skill/codex-hosts/references/port-forwarding.md)).
 
 </details>
 
 <details>
-<summary><strong>Multiple commands and hosts</strong></summary>
+<summary><strong>Limits, timeouts, and client prompts</strong></summary>
 
-`exec_many` runs several short commands concurrently over one SSH connection, so a security key is touched once:
-
-```json
-{"alias":"example","commands":["hostname","uptime","df -h"],"max_concurrency":8}
-```
-
-`batch_exec` and `batch_probe` take an explicit host list; an empty list never means all hosts:
-
-```json
-{"aliases":["web-1","web-2","web-3"],"command":"uptime","max_concurrency":8,"batch_timeout_ms":30000}
-```
-
-`exec_stdin` sends exact UTF-8 text (up to 1 MiB) to one SSH host's command, then EOF:
-
-```json
-{"alias":"example","command":"python3 -","stdin":"print('hello')\n","command_timeout_ms":10000}
-```
-
-</details>
-
-<details>
-<summary><strong>Descriptions, tags and CSV</strong></summary>
-
-Hosts store a multiline `description` and any number of `tags`. Search matches alias, address, username, notes and tags; several tag filters must all match. `list_hosts` returns both fields and accepts a `tags` filter, and `open_host_editor` can prefill them.
-
-CSV import and export include optional `description` and `tags` columns; the tags cell is a JSON array such as `["prod","web"]`.
-
-</details>
-
-<details>
-<summary><strong>Limits, timeouts and long-running work</strong></summary>
-
-- A single SSH `exec` captures up to **1 MiB** across stdout and stderr. Check `output_truncated` for discarded output.
-- All commands in `exec_many` share **8 MiB**. In `batch_exec` and `batch_probe`, the **8 MiB** budget is divided equally among hosts, up to **2 MiB** per host. The final JSON for each of these three tools is limited to **8 MiB**. Check `output_truncated` on each entry.
-- Telnet returns `OUTPUT_LIMIT` if the captured transcript reaches **1 MiB** before the command completion marker can be read.
-- `tool_timeout_sec` is only a ceiling; each call carries its own, shorter timeout.
-- Commands are never retried automatically, because a remote command may not be safe to run twice.
-- On cancellation, the client may receive `CANCELLED` or, if it has stopped waiting, no result. A remote command that already started may keep running. Check its state before retrying.
-- Work longer than a few minutes belongs in the remote host's `tmux` / `screen`; see [`long-running.md`](skill/codex-hosts/references/long-running.md).
-
-`probe` and `batch_probe` are marked read-only but still authenticate, so a security key may need a touch. To have Codex confirm them too:
+- **Command output:** up to **1 MiB** per `exec`/`exec_stdin`; **8 MiB** shared across `exec_many` or a batch (up to **2 MiB** per host, **8 MiB** total JSON); check `output_truncated`. Telnet fails with `OUTPUT_LIMIT` at **1 MiB**.
+- **Timeouts:** defaults are **120 s** to connect and **10 min** per command (or the host's Advanced settings), capped at 24 hours; SFTP idle timeout is **60 s**. Commands are never retried automatically.
+- **Concurrency & capacities:** up to 4 foreground calls, 16 active tunnels (64 streams each), and 16 background SFTP transfers per MCP server. Jump chains support up to 8 verified SSH hops with Agent forwarding always disabled.
+- **Long-running work:** run multi-minute jobs under `tmux` / `screen` on the remote host; see [`long-running.md`](skill/codex-hosts/references/long-running.md).
+- **Optional client prompts on read-only open-world tools:** `probe`, `batch_probe`, `sftp_stat`, and `sftp_list` still authenticate and may require a hardware touch. To prompt in Codex as well:
 
 ```toml
 [mcp_servers.codex-hosts.tools.probe]
@@ -351,16 +288,22 @@ approval_mode = "prompt"
 
 [mcp_servers.codex-hosts.tools.batch_probe]
 approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.sftp_stat]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.sftp_list]
+approval_mode = "prompt"
 ```
 
 </details>
 
 <details>
-<summary><strong>FIDO / security keys, SSH Agent and jump hosts</strong></summary>
+<summary><strong>FIDO / security keys, SSH Agent, and CSV</strong></summary>
 
-- **FIDO:** existing OpenSSH ECDSA-SK and Ed25519-SK handles (`id_ecdsa_sk`, `id_ed25519_sk`) work without an agent; the private key stays on the device, and a PIN or touch may be required. Credentials created in the app use ECDSA-SK.
-- **SSH Agent:** authentication is delegated to an already running Windows OpenSSH Agent or Pageant; `codex-hosts` never starts or configures an agent.
-- **Jump hosts:** an SSH host can go through other saved, verified SSH hosts, up to 8 in a chain. Every hop verifies its host key, loops are rejected, and agent forwarding is always off.
+- **FIDO:** OpenSSH `id_ecdsa_sk` and `id_ed25519_sk` handles work directly without an Agent; credentials created in the app use ECDSA-SK. Private keys never leave the hardware device.
+- **SSH Agent:** delegates to a running Windows OpenSSH Agent or Pageant without starting or configuring services.
+- **CSV:** host import/export supports optional `description` and JSON-array `tags` columns (e.g. `["prod","web"]`).
 
 </details>
 

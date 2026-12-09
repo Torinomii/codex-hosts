@@ -249,7 +249,11 @@ impl VersionPopover {
             .width(width + frame.total_margin().sum().x)
             .frame(frame)
             .open_bool(&mut open)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .close_behavior(if was_open {
+                egui::PopupCloseBehavior::CloseOnClickOutside
+            } else {
+                egui::PopupCloseBehavior::IgnoreClicks
+            })
             .show(|ui| {
                 ui.set_width(width);
                 self.contents(ui, catalog, newer);

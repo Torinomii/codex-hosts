@@ -3,7 +3,7 @@
 <p align="center">保存したホストへ。資格情報は手元に。作業は Codex に。</p>
 
 <p align="center">
-  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.4-2563eb" alt="v0.4.4" /></a>
+  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.5-2563eb" alt="v0.4.5" /></a>
   <a href="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml"><img src="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml/badge.svg" alt="Build release" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-D22128.svg" alt="Apache 2.0 ライセンス" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white" alt="Windows 10 以降" />
@@ -18,7 +18,7 @@
   <a href="https://github.com/Torinomii/codex-hosts/releases">ダウンロード</a> · <a href="#インストール">インストール</a> · <a href="#クイックスタート">クイックスタート</a> · <a href="#リリース履歴">リリース履歴</a> · <a href="#技術リファレンス">技術リファレンス</a>
 </p>
 
-Codex 向けの Windows SSH / Telnet ホスト管理ツール兼 MCP サーバーです。ホストをローカル、Bitwarden、1Password のいずれかに保存すれば、接続、コマンド実行、複数マシンでの作業を Codex に依頼できます。パスワード、鍵のパスフレーズ、FIDO PIN はローカルで入力し、会話やツール引数には含めません。
+Codex 向けの Windows SSH / Telnet ホスト管理ツール兼 MCP サーバーです。ホストをローカル、Bitwarden、1Password のいずれかに一度保存すれば、コマンド実行、SFTP ファイル転送、リモートポートのローカル転送、メモリ限定シークレットを使ったローカル実行を Codex に依頼できます。パスワード、鍵のパスフレーズ、FIDO PIN はローカルにとどまり、会話やツール引数には一切含まれません。
 
 <p align="center">
   <img src="../../Main.png" alt="ローカル、Bitwarden、1Password のホストを表示した Codex Hosts メインウィンドウ" width="960" />
@@ -28,19 +28,20 @@ Codex 向けの Windows SSH / Telnet ホスト管理ツール兼 MCP サーバ�
 
 | 機能 | できること |
 | --- | --- |
-| ホスト管理 | 説明やタグ付きの SSH / Telnet ホストを保存し、検索、絞り込み、インポート、エクスポート。 |
+| ホスト管理 | 説明・タグ付きの SSH / Telnet ホストを保存し、検索、絞り込み、インポート／エクスポート、一括管理。 |
 | 資格情報の保存先 | ログイン情報を Windows 資格情報マネージャー、Bitwarden のフォルダー、1Password の保管庫に保存。 |
 | 認証方式 | パスワード、OpenSSH 秘密鍵、FIDO / YubiKey、Windows OpenSSH Agent、Pageant。 |
-| リモートコマンド | コマンド実行、stdin の送信、sudo / su で明示したユーザーとしてプログラムを実行。 |
-| 並行・バッチ実行 | 1 本の SSH 接続で複数コマンドを実行、または明示したホスト一覧に対して実行。 |
-| 接続の管理 | ホスト鍵と踏み台チェーンを検証。毎回の再認証、セッション保持、アイドル切断を選択。 |
-| 呼び出し承認 | SSH の呼び出しを接続前に毎回確認可能。 |
-| 一時シークレット | API Key や Token をメモリだけに保持し、ローカルプログラムの環境変数に注入。 |
+| リモートコマンド | コマンド実行、`stdin` の正確な送信、ユーザーを明示した `sudo` / `su`、並行・複数ホスト実行。 |
+| ファイル転送（SFTP） | ネイティブ SFTP で任意サイズのファイル／ディレクトリツリーを転送。アトミック更新、再開、バックグラウンド実行、SHA-256 検証に対応。 |
+| ポート転送 | 保存済みホストや踏み台チェーン経由でループバック専用の SSH ローカル転送を開始し、リモートサービスへローカルから接続。 |
+| 接続と承認 | ホスト鍵検証、踏み台チェーン、セッション保持設定、呼び出し前の任意 GUI 承認、既定オフの監査ログ。 |
+| 一時シークレット | API Key や Token をプロセスメモリのみに保持し、ローカルプログラムの環境変数へ注入。 |
 
-## 0.4.4 の主な変更点
+## 0.4.5 の主な変更点
 
-- 複数のホストを Windows 資格情報マネージャー、Bitwarden、1Password の間でまとめて移動またはコピーできます。
-- Codex は保存した API キーやトークンを繰り返し利用できます。保存した値を手動で消去できるのは、一時シークレット画面を操作するユーザーだけです。
+- **ネイティブ SFTP ファイル・ディレクトリ転送**：任意サイズのファイルおよび再帰ディレクトリ転送に対応。アトミックアップロード、再開（レジューム）、バックグラウンド転送管理、SHA-256 検証を備えます。
+- **SSH ローカルポート転送**：保存済み SSH ホストと踏み台チェーン経由でループバック専用の TCP ポート転送を開始でき、MCP ツールとデスクトップの「ポート転送」ウィンドウの両方から操作できます。
+- **統合履歴と任意監査ログ**：ホスト呼び出しと一時シークレット実行をまとめて確認できる「履歴イベント」パネル、および資格情報や入出力を一切記録しない既定オフの JSONL 監査／デバッグログを追加しました。
 
 ## インストール
 
@@ -52,11 +53,11 @@ https://github.com/Torinomii/codex-hosts/releases/latest から codex-hosts の�
 インストールされたスキルのディレクトリが、展開したパッケージの skill/codex-hosts へのシンボリックリンクであることを確認してください。config.toml の [mcp_servers.codex-hosts] に、そのスキル内の bin/codex-hosts.exe の絶対パスを command として登録し、args = ["--mcp"]、startup_timeout_sec = 20、tool_timeout_sec = 86400 を設定してください。
 ```
 
-Codex が最新の Release をダウンロードして検証し、指定した場所にインストールして MCP サーバーを登録します。コンパイルは行いません。
+Codex が最新 Release をダウンロード・検証して配置し、コンパイルなしで MCP サーバーを登録します。
 
 | 方法 | 必要な環境 | 開始方法 |
 | --- | --- | --- |
-| Codex に依頼（推奨） | Codex + 「GitHub Release」の環境 | 上のプロンプト |
+| Codex に依頼（推奨） | Codex + GitHub Release の環境 | 上のプロンプト |
 | GitHub Release | 64 ビット Windows 10+、PowerShell 7.2+ | `install.cmd` または以下のコマンド |
 | ソースからビルド | 上記 + Rust 1.92+、MSVC、Windows SDK | `scripts/install.cmd` または `scripts/install-local-skill.ps1` |
 
@@ -64,15 +65,13 @@ Codex が最新の Release をダウンロードして検証し、指定した�
 
 ### 1. パッケージをインストール
 
-[Releases ページ](https://github.com/Torinomii/codex-hosts/releases)から `codex-hosts-windows-x86_64.zip` をダウンロードし、同じ場所の `.sha256` と照合してから（`(Get-FileHash .\codex-hosts-windows-x86_64.zip).Hash`）、固定のディレクトリに展開して実行します。
+[Releases ページ](https://github.com/Torinomii/codex-hosts/releases)から `codex-hosts-windows-x86_64.zip` をダウンロードし、`.sha256` と照合してから（`(Get-FileHash .\codex-hosts-windows-x86_64.zip).Hash`）、固定のディレクトリに展開して実行します。
 
 ```powershell
 pwsh -NoProfile -File .\install-local-skill.ps1 -ReleasePackage
 ```
 
-`install.cmd` をダブルクリックしても同じ対話式インストーラーが起動します。環境を確認し、以前のインストールを置き換える前に確認を求めます。
-
-**展開したディレクトリは移動しないでください。** インストールされた Skill はそこへのシンボリックリンクのため、現在のユーザーにシンボリックリンクの作成が許可されている必要があります。
+`install.cmd` のダブルクリックでも同じ対話式インストーラーが起動します。インストール済み Skill は展開先へのシンボリックリンクのため、**展開したディレクトリは移動しないでください**。
 
 ### 2. MCP サーバーを登録
 
@@ -86,8 +85,6 @@ startup_timeout_sec = 20
 tool_timeout_sec = 86400
 ```
 
-MCP サーバーは、`hosts.json` の所有者が `codex-hosts` を実行する Windows アカウントまたは Windows の組み込みグループ `BUILTIN\Administrators` であれば起動します。別の所有者が確認された場合は起動を停止し、修復用の `icacls /setowner` コマンドをログに出力します。所有者を確認できない場合は警告を記録して起動を続けます。どちらの場合も、アプリの画面には警告が表示されます。
-
 <details>
 <summary><strong>ソースからビルド</strong></summary>
 
@@ -97,11 +94,7 @@ cd codex-hosts
 pwsh -NoProfile -File .\scripts\install-local-skill.ps1
 ```
 
-スクリプトは PowerShell、Rust、MSVC ツールチェーン、Windows SDK を確認し、不足があれば説明したうえで、コンパイル前とリンク作成前に確認を求めます。インストールされた Skill は `skill\codex-hosts` に、Skill の `bin\codex-hosts.exe` はビルド結果にリンクされるため、再ビルドするとインストール済みのプログラムも更新されます。置き換えたパスは `.codex-hosts.backup-*` として残ります。
-
-手動でビルドする場合は `cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target` の後、`-SkipBuild` を付けてインストールします。
-
-シンボリックリンクを作成できない場合は、開発者モードを有効にするか管理者権限の PowerShell を使ってください。スクリプトがシステム設定を変更することはありません。
+スクリプトは PowerShell、Rust、MSVC、Windows SDK を確認し、ビルドやリンク作成の前に確認を求めます。置き換えられたパスは `.codex-hosts.backup-*` として残ります。手動ビルド時は `cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target` の後、`-SkipBuild` を付けてインストールしてください。シンボリックリンクを作成できない場合は開発者モードを有効にするか管理者権限の PowerShell を使います。
 
 | オプション | 効果 |
 | --- | --- |
@@ -113,41 +106,34 @@ pwsh -NoProfile -File .\scripts\install-local-skill.ps1
 
 ## クイックスタート
 
-### 1. ホストの保存先を選ぶ（ローカル、Bitwarden、1Password）
+### 1. ホストの保存先を選ぶ
 
-`codex-hosts.exe` を開きます。ローカルにはそのまま保存できます。Bitwarden または 1Password に保存する場合は、「資格情報サービス」で使いたいサービスの「設定を開始…」を選びます。
+`codex-hosts.exe` を開きます。ローカル保存はすぐに使えます。Bitwarden または 1Password を使う場合は、**資格情報サービス**から対象サービスの**設定を開始…**を選びます。
 
-| 保存先 | 必要なもの | ホスト情報の保存場所 |
+| 保存先 | 必要なもの | データの保存場所 |
 | --- | --- | --- |
 | ローカル（既定） | Windows 標準機能 | ホスト設定は `hosts.json`、保存したログインパスワードは Windows 資格情報マネージャー |
-| Bitwarden | 公式 Bitwarden CLI（`bw.exe`）、bitwarden.com、bitwarden.eu または独自サーバーのアカウント | 1 つのフォルダーのログインアイテム |
-| 1Password | 「設定 › 開発者 › 1Password CLI と連携」をオンにした 1Password デスクトップアプリと公式 1Password CLI（`op.exe`） | 1 つの保管庫のログインアイテム。専用の保管庫を推奨 |
+| Bitwarden | 公式 Bitwarden CLI（`bw.exe`）、bitwarden.com / bitwarden.eu / 独自サーバーのアカウント | 指定フォルダー内のログインアイテム |
+| 1Password | 「設定 › 開発者 › 1Password CLI と連携」をオンにした 1Password デスクトップアプリ + `op.exe` | 指定保管庫内のログインアイテム（専用保管庫を推奨） |
 
 <details>
 <summary><strong>保存先の間でホストを移動・コピーする</strong></summary>
 
-ホストを右クリックし、**移動先** または **コピー先** から保存先を選びます。複数のホストを扱う場合は、**一括管理** で対象を選び、**移動/コピー…** を選択します。
+ホストを右クリックして**移動先**／**コピー先**を選ぶか、**一括管理 › 移動/コピー…**でローカル・Bitwarden・1Password 間に移行できます。パスワード、鍵パスフレーズ、sudo/su パスワード、ホスト鍵信頼、詳細設定も引き継がれ、名前や接続先の衝突時は**スキップ**（既定）・**上書き**・**両方残す**から選べます。
 
-ログインパスワードは保存先から保存先へ直接渡され、鍵のパスフレーズ、sudo と su のパスワード、ホスト鍵の信頼、詳細設定も引き継がれます。ホスト名はすべての保存先で一意のため、コピーの名前は `<エイリアス>-copy` になります。移動では、コピーの保存後に元のホストを削除し、Bitwarden / 1Password の元アイテムはゴミ箱またはアーカイブへ移ります。
-
-移動・コピー先に同じ名前のホスト、または同じ接続先とユーザーのホストがある場合はダイアログに表示され、**スキップ**（既定。どちらも変更しない）、**上書き**（既存のホストに書き込む。移動では名前も引き継ぎ、このホストにパスワードがなければ既存のパスワードを残す）、**両方残す**（名前の末尾に番号を付けて追加）から選べます。**一括管理 › 削除** でも、Bitwarden / 1Password のホストのアイテムはゴミ箱またはアーカイブへ移ります。
-
-Bitwarden / 1Password のホストはそのログインアイテムそのものです。エイリアス、接続先、ユーザー名、パスワード、説明、タグはアイテムに、その他の設定は `codex-hosts` に保存されます。ウィンドウでホストを保存するとアイテムに書き込み、削除すると Bitwarden のアイテムはゴミ箱へ、1Password のアイテムはアーカイブへ移るため、どちらも復元できます。保管庫側でその間に変更されたアイテムを上書きすることはありません。
-
-保管庫への書き込みをキャンセルした場合やタイムアウトした場合は、一部の変更が保存されていることがあります。再試行する前に保管庫を更新して結果を確認してください。
+保管庫ホストの削除・移動時は Bitwarden のゴミ箱または 1Password のアーカイブへ移るため復元でき、保管庫側の同時変更は静かに上書きせず通知されます。
 
 </details>
 
 ### 2. ホストを追加
 
-「ホストを追加」を選びます。保管庫を設定済みの場合は、ここで保存先を選びます。エイリアス、アドレス、ポート、ユーザー名、プロトコル、認証方式を入力して保存します。
+**ホストを追加**を選び（保管庫設定済みなら保存先を選択）、エイリアス、アドレス、ポート、ユーザー名、プロトコル、認証方式を入力して保存します。
 
-| 認証方式 | 使うもの |
+| 認証方式 | 内容 |
 | --- | --- |
-| Password | Windows 資格情報マネージャー、または Bitwarden / 1Password のアイテムに保存したパスワード |
-| OpenSSH Key | OpenSSH 秘密鍵ファイル |
-| FIDO / セキュリティキー | ハードウェアキー上の OpenSSH FIDO Handle |
-| SSH Agent | Windows OpenSSH Agent または Pageant に読み込まれた ID |
+| パスワード | Windows 資格情報マネージャー、または Bitwarden / 1Password アイテムのパスワード |
+| 鍵ファイル / ハードウェアキー | OpenSSH 秘密鍵ファイル、またはハードウェアキーの `*_sk` FIDO Handle |
+| SSH Agent / Pageant | 起動中の Windows OpenSSH Agent または Pageant に読み込まれた ID |
 
 ### 3. Codex からホストを使う
 
@@ -156,63 +142,52 @@ Bitwarden / 1Password のホストはそのログインアイテムそのもの�
 ```text
 example に接続して hostname を実行して。
 web-1 と web-2 のディスク使用量を確認して。
+ローカルの ./dist を staging の /var/www/app にアップロードして。
+dev-box の 3000 番ポートをローカルに転送して、ブラウザで開けるようにして。
 ```
 
-Skill がホストを調べ、ホスト鍵を検証して認証し、構造化された結果を返します。MCP ツールを自分で呼び出す必要はありません。
+Skill がホストを検索・検証・認証し、構造化された結果を返します。
 
 ## セキュリティ境界
 
 | 制御 | 動作 |
 | --- | --- |
-| ログイン資格情報 | Windows 資格情報マネージャー、またはホストの Bitwarden / 1Password アイテムに保存。ホスト設定、ツール引数、コマンドライン、結果には含めません。FIDO PIN は保存しません。 |
-| パスワードマネージャー | Bitwarden のマスターパスワードは `codex-hosts` 内でのみ入力し、1Password のロック解除は 1Password アプリだけで行います。 |
-| ホストの身元 | 未知または変更された SSH ホスト鍵には確認が必要で、踏み台の各 Hop も同様です。 |
-| セッション保持 | 保持中のセッションでは後続の認証とキーのタッチを省略します。呼び出し承認は別の設定です。 |
-| sudo / su | 実行ユーザーは呼び出しごとに指定。保存パスワードの供給には個別の許可が必要です。 |
-| 一時シークレット | メモリ内だけに保持し、初期状態でフィールドごとに承認が必要。トレイアプリの終了で消去します。 |
+| ログイン資格情報 | Windows 資格情報マネージャーまたは保管庫アイテムに保存し、設定・引数・コマンドライン・結果には含めません。FIDO PIN は保存しません。 |
+| パスワードマネージャー | Bitwarden のマスターパスワードは `codex-hosts` でのみ入力し、1Password は 1Password アプリのみでロック解除します。 |
+| ホストの身元 | 未知または変更された SSH ホスト鍵は、踏み台の各 Hop を含め毎回確認が必要です。 |
+| 呼び出し承認 | ホストごとに任意の**Codex 呼び出しを毎回承認**を有効にすると、SSH コマンド・SFTP 転送・ポート転送を接続前に確認します（1 回限り、再利用不可）。 |
+| sudo / su | 実行ユーザーは呼び出しごとに明示。保存パスワードの供給には個別の許可が必要です。 |
+| 一時シークレット | プロセスメモリ限定・既定でフィールドごとの承認が必要。トレイアプリ終了時に消去されます。 |
+| ローカル保存とログ | MCP は `hosts.json` の所有者が実行ユーザーまたは `BUILTIN\Administrators` であることを検証します（不一致時は `icacls /setowner` の修復手順を提示して拒否）。監査ログは既定オフで、秘密情報やコマンド入出力を一切記録しません。 |
 
-> **Telnet は暗号化されません。** 資格情報、コマンド、出力が平文で送信される可能性があります。信頼できるネットワークでのみ使用し、SSH を優先してください。
-
-<details>
-<summary><strong>ログイン情報の保存とキャッシュ</strong></summary>
-
-ローカルホストのパスワードと鍵のパスフレーズは、サインイン中の Windows アカウントの資格情報マネージャーに保存します。FIDO PIN はその操作の間だけ使います。
-
-Bitwarden では再びロック解除を求めるタイミングを設定できます。セッションを保持すると、その鍵は Windows 資格情報マネージャーに保存されます。1Password のロック解除と許可の有効期間は、1Password デスクトップアプリが管理します。
-
-保管庫のホスト情報とログインパスワードはメモリにキャッシュされます。既定の有効期間は最後にキャッシュを利用してから 60 分です。**資格情報サービス › ログイン情報のキャッシュ** ではサービスごとに有効期間を変更でき、0 にすると無効になります。その場で消去することもできます。Bitwarden の設定が「毎回」の場合はログイン情報をキャッシュしません。1Password をロックしたり、アプリの外でアイテムを変更したりしても、キャッシュが失効するか手動で消去するまでは以前のログイン情報が返ることがあります。
-
-</details>
+> **Telnet は暗号化されません。** 資格情報・コマンド・出力が平文で送信されます。信頼できるネットワークのみで使用し、SSH を優先してください。
 
 <details>
-<summary><strong>ホスト鍵と認証の保持</strong></summary>
+<summary><strong>資格情報キャッシュとセッション保持</strong></summary>
 
-初回接続時、`codex-hosts` はサーバーのホスト鍵フィンガープリントを表示し、確認後にのみ保存します。変更された鍵が自動で置き換えられることはありません。
-
-各ホストの「認証」カードで、Codex が認証済みセッションを保持する期間を選びます。
-
-| オプション | 動作 |
-| --- | --- |
-| 操作ごとに再認証する | 呼び出し終了時に接続を閉じます。旧バージョンのホストとインポートしたホストはこの設定です。 |
-| Codex セッション中は保持する | 新規ホストで提案される設定。Codex の終了、リンク切断、または `disconnect` の呼び出しまで保持します。 |
-| アイドル後に切断する | 指定した分数アイドルが続くとセッションを閉じます。 |
-
-セッションを保持している間、そのホストの後続コマンドは再認証もセキュリティキーのタッチもなしに実行されます。エディターは初回保存時と変更時にこの選択の確認を求め、該当するホストは一覧に印が付きます。Telnet ホストは常に再認証します。
+- **保管庫キャッシュ**：Bitwarden と 1Password のホスト情報およびログインパスワードは既定で 60 分間アイドルキャッシュされます（**資格情報サービス › ログイン情報のキャッシュ**で `0–1440` 分に設定または即時消去可能、`0` で無効）。Bitwarden が「毎回」設定の場合はログインパスワードをキャッシュしません。
+- **SSH セッション保持**：ホストごとに**操作ごとに再認証する**（既存・インポート時の既定）、**Codex セッション中は保持する**（新規作成時の提案、終了・切断・`disconnect` で閉じる）、**アイドル後に切断する**から選べます。Telnet は常に再認証します。
 
 </details>
 
 <details>
 <summary><strong>一時シークレット</strong></summary>
 
-`codex-hosts` はホストのログインとは無関係な API Key や Token などの値も保持できます。値は `codex-hosts` のプロセスメモリだけに置かれ、Codex には返されず、Codex が実行するローカルプログラムの環境変数に注入されます。
-
-各フィールドは初期状態で承認が必要で、それを使うプログラムの起動前にダイアログで確認します。フィールドごと、またはウィンドウ全体のスイッチですべてのフィールドの承認をまとめてオフにすると直接実行できます（全体スイッチは後から追加するフィールドにも適用され、再起動後も保持されます。オフにする前に確認があります）。値はトレイアプリの終了、サインアウト、Windows の再起動で失効し、Codex の再起動では消えません。
+ホストのログインとは無関係な API Key や Token をプロセスメモリだけに保持し、Codex に値を返さずローカルプログラムの環境変数へ注入します。既定で全フィールドに承認が必要（アプリでフィールド単位／全体で切替可）で、Codex を再起動しても保持され、トレイアプリの終了・サインアウト・Windows 再起動でのみ消去されます。
 
 詳細は [`temporary-secrets.md`](../../skill/codex-hosts/references/temporary-secrets.md) を参照してください。
 
 </details>
 
 ## リリース履歴
+
+<details>
+<summary><strong>0.4.4 · 複数ホストの保存先移行と再利用可能な一時シークレット</strong></summary>
+
+- Windows 資格情報マネージャー、Bitwarden、1Password の間で複数ホストをまとめて移動・コピーできるようになりました。
+- 保存した API Key や Token を Codex が複数回の実行で再利用でき、消去は一時シークレット画面からユーザー自身のみが行えます。
+
+</details>
 
 <details>
 <summary><strong>0.4.0 · Bitwarden と 1Password のホスト</strong></summary>
@@ -275,75 +250,37 @@ Bitwarden では再びロック解除を求めるタイミングを設定でき�
 ## 技術リファレンス
 
 <details>
-<summary><strong>MCP ツール</strong></summary>
+<summary><strong>MCP ツール（全 27 ツール）</strong></summary>
 
-すべてのツールは同じ JSON を `structuredContent` とテキストの両方で返し、読み取り専用かコードを実行するかを示す MCP 注釈を持ちます。
+すべてのツールは `structuredContent` とテキストの両方で同一の JSON を返し、読み取り専用・冪等・コード実行／書き込みを区別する MCP リスク注釈を備えます。
 
 | ツール | 用途 |
 | --- | --- |
-| `list_hosts` | 保存済みホストの非機密情報、`credential_source`、信頼状態、`auth_persistence`、`require_call_approval`、sudo/su の権限、`max_channels`、`remote_env` |
-| `agent_identities`、`fido_identities` | 読み込まれた Agent 鍵と FIDO Handle の公開情報 |
-| `probe`、`batch_probe` | 認証して `hostname` を実行し、未知または変更されたホスト鍵を報告 |
-| `exec`、`exec_stdin`、`exec_many`、`batch_exec` | コマンドを実行します。標準入力を渡すには `exec_stdin` を使います。コマンドの自動審査ルールでは、任意の標準入力の意味を判断できません。SSH 呼び出しの承認が有効な場合は、承認ダイアログで入力の全文を確認できます。 |
-| `exec_sudo`、`exec_su` | 呼び出しごとに指定した `user` として、絶対パスのプログラムを正確な引数で実行 |
-| `disconnect` | 保持中のセッションを切断 |
+| `list_hosts` | 保存済みホストの非機密メタデータ、信頼状態、`credential_source`、`auth_persistence`、`require_call_approval`、sudo/su 権限の一覧 |
+| `agent_identities`、`fido_identities` | 読み込み済み SSH Agent 鍵とローカル FIDO `*_sk` Handle の公開情報 |
+| `probe`、`batch_probe` | 認証して `hostname` を実行し、疎通確認および未知／変更ホスト鍵を報告 |
+| `exec`、`exec_stdin`、`exec_many`、`batch_exec` | 単一コマンド、標準入力付き実行、同一接続の複数コマンド、明示ホスト一覧への一括実行 |
+| `exec_sudo`、`exec_su` | 呼び出しごとに明示した `user` として絶対パスプログラムを正確な引数で実行 |
+| `sftp_stat`、`sftp_list` | 読み取り専用のリモート SFTP メタデータ取得とディレクトリ一覧 |
+| `upload_file`、`download_file`、`upload_dir`、`download_dir` | ネイティブ SFTP ストリーミング転送（アトミック更新、再開、除外パターン、`background:true` 対応） |
+| `transfer_status`、`transfer_cancel` | バックグラウンド SFTP 転送の状態確認、完了待機（`wait_ms`）、キャンセル |
+| `tunnel_start`、`tunnel_list`、`tunnel_stop` | ループバック専用（`127.0.0.1` / `::1`）の SSH ローカル TCP ポート転送を管理 |
+| `disconnect` | 保持中の SSH セッションを切断し、関連するアクティブなトンネルを停止（バックグラウンド SFTP 転送は維持） |
 | `open_host_editor` | 非機密情報を入力済みのエディターを開く、または報告されたホスト鍵を確認 |
-| `temporary_secrets_open`、`_status`、`_run` | トレイアプリのメモリに保持した値を再利用します。保存した値を消去できるのは、一時シークレット画面を操作するユーザーだけです。 |
+| `temporary_secrets_open`、`_status`、`_run` | メモリ限定シークレットの宣言、準備状態の確認、信頼済みローカルプログラムの実行 |
 
-引数にパスワード、パスフレーズ、PIN が含まれることはありません。タイムアウト（`connect_timeout_ms`、`command_timeout_ms`、`batch_timeout_ms`）は呼び出しごとに指定し、既定は接続 120 秒、コマンド 10 分、またはホストの詳細設定の値です。`open_host_editor` の認証方式は `password`、`private-key`（FIDO Handle も含む）、`ssh-agent` です。
-
-**Codex 呼び出しを毎回承認**（詳細設定、初期状態はオフ）は、接続前に呼び出しのホストとコマンドを表示します。1 回の承認は 1 回の呼び出し（そのバッチの全ホストを含む）だけに有効で、保持中の接続でも次の呼び出しでは再度確認します。応答のない確認は 5 分で期限切れになります。[approvals.md](../../skill/codex-hosts/references/approvals.md) を参照してください。
-
-**sudo / su：** Codex は呼び出しごとに実行ユーザーを指定する必要があります（root は `"user":"root"`）。詳細設定の「sudo で保存パスワードを使用」「su で保存パスワードを使用」で、保存パスワードの供給をそれぞれ許可します。sudo は SSH のログインパスワードまたは別に保存したパスワードを、su は対象アカウントのパスワードを使います。オフでもパスワード不要なら実行でき、パスワードを求められると `SUDO_AUTO_AUTH_DISABLED` / `SU_AUTO_AUTH_DISABLED` で失敗します。扱うのは外側の認証だけで、スクリプト内の sudo にパスワードが渡されることはありません。リモート側の要件は [sudo.md](../../skill/codex-hosts/references/sudo.md) と [su.md](../../skill/codex-hosts/references/su.md) を参照してください。
-
-Codex の動作と安全規則の全体は [`SKILL.md`](../../skill/codex-hosts/SKILL.md) を参照してください。
+詳細な仕様、承認、sudo/su 要件、SFTP、ポート転送、エラー復旧は [`SKILL.md`](../../skill/codex-hosts/SKILL.md) と各リファレンス（[approvals.md](../../skill/codex-hosts/references/approvals.md)、[sudo.md](../../skill/codex-hosts/references/sudo.md)、[su.md](../../skill/codex-hosts/references/su.md)、[file-transfer.md](../../skill/codex-hosts/references/file-transfer.md)、[port-forwarding.md](../../skill/codex-hosts/references/port-forwarding.md)）を参照してください。
 
 </details>
 
 <details>
-<summary><strong>複数コマンドと複数ホスト</strong></summary>
+<summary><strong>制限、タイムアウト、クライアント確認</strong></summary>
 
-`exec_many` は 1 本の SSH 接続で複数の短いコマンドを並行実行するため、セキュリティキーのタッチは 1 回で済みます。
-
-```json
-{"alias":"example","commands":["hostname","uptime","df -h"],"max_concurrency":8}
-```
-
-`batch_exec` と `batch_probe` は明示したホスト一覧を受け取ります。空の一覧がすべてのホストを意味することはありません。
-
-```json
-{"aliases":["web-1","web-2","web-3"],"command":"uptime","max_concurrency":8,"batch_timeout_ms":30000}
-```
-
-`exec_stdin` は正確な UTF-8 テキスト（最大 1 MiB）を 1 台の SSH ホストのコマンドに送り、EOF で終えます。
-
-```json
-{"alias":"example","command":"python3 -","stdin":"print('hello')\n","command_timeout_ms":10000}
-```
-
-</details>
-
-<details>
-<summary><strong>説明、タグ、CSV</strong></summary>
-
-ホストには複数行の `description` と任意の数の `tags` を保存できます。検索はエイリアス、アドレス、ユーザー名、メモ、タグを対象とし、複数のタグで絞り込むとすべてに一致するホストだけが残ります。`list_hosts` は両方を返して `tags` で絞り込め、`open_host_editor` で入力済みにもできます。
-
-CSV のインポートとエクスポートには任意の `description` 列と `tags` 列があり、タグのセルは `["prod","web"]` のような JSON 配列です。
-
-</details>
-
-<details>
-<summary><strong>制限、タイムアウト、長時間の作業</strong></summary>
-
-- SSH の `exec` 1 回で取得できる標準出力と標準エラー出力は合計 **1 MiB** です。出力の切り捨ては `output_truncated` で確認できます。
-- `exec_many` では全コマンドで **8 MiB** を共有します。`batch_exec` と `batch_probe` では **8 MiB** をホスト数で等分し、1 台あたりの上限は **2 MiB** です。これら 3 ツールはいずれも、最終的な JSON 全体を **8 MiB** 以内に収めます。各結果の `output_truncated` を確認してください。
-- Telnet では、コマンドの完了マーカーを読み取る前に受信記録が **1 MiB** に達すると、`OUTPUT_LIMIT` が返ります。
-- `tool_timeout_sec` は上限にすぎず、各呼び出しはそれより短い独自のタイムアウトを持ちます。
-- リモートコマンドは 2 回実行して安全とは限らないため、自動で再試行しません。
-- 呼び出しをキャンセルすると、クライアントが `CANCELLED` を受け取る場合があります。すでに応答の待機を終了していれば、結果が届かないこともあります。リモートで開始済みのコマンドは動き続ける場合があるため、再実行する前に状態を確認してください。
-- 数分を超える作業はリモートホストの `tmux` / `screen` で行ってください。[`long-running.md`](../../skill/codex-hosts/references/long-running.md) を参照。
-
-`probe` と `batch_probe` は読み取り専用ですが認証は行うため、セキュリティキーのタッチが必要な場合があります。Codex 側でも確認させるには次のようにします。
+- **コマンド出力**：`exec`／`exec_stdin` 1 回あたり合計 **1 MiB**、`exec_many` およびバッチ全体で **8 MiB**（バッチは 1 台最大 **2 MiB**、JSON 全体 **8 MiB**）。切り捨ては `output_truncated` で確認でき、Telnet は **1 MiB** で `OUTPUT_LIMIT` を返します。
+- **タイムアウト**：既定は接続 **120 秒**・コマンド **10 分**（またはホスト詳細設定の値）、上限 24 時間。SFTP アイドルタイムアウトは **60 秒**。リモートコマンドは自動再試行しません。
+- **並行数と上限**：MCP サーバー 1 インスタンスあたりフォアグラウンド同時実行 4 件、アクティブトンネル 16 本（各最大 64 ストリーム）、バックグラウンド SFTP 転送 16 件。踏み台は検証済み SSH 最大 8 Hop、Agent 転送は常に無効です。
+- **長時間の作業**：数分を超えるジョブはリモート側の `tmux` / `screen` を使用してください（[`long-running.md`](../../skill/codex-hosts/references/long-running.md)）。
+- **読み取り専用・外部接続ツールの確認設定**：`probe`、`batch_probe`、`sftp_stat`、`sftp_list` も認証を行うためハードウェアキーのタッチが発生し得ます。Codex 側でも確認したい場合：
 
 ```toml
 [mcp_servers.codex-hosts.tools.probe]
@@ -351,16 +288,22 @@ approval_mode = "prompt"
 
 [mcp_servers.codex-hosts.tools.batch_probe]
 approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.sftp_stat]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.sftp_list]
+approval_mode = "prompt"
 ```
 
 </details>
 
 <details>
-<summary><strong>FIDO / セキュリティキー、SSH Agent、踏み台</strong></summary>
+<summary><strong>FIDO / セキュリティキー、SSH Agent、CSV</strong></summary>
 
-- **FIDO：** 既存の OpenSSH ECDSA-SK / Ed25519-SK Handle（`id_ecdsa_sk`、`id_ed25519_sk`）を Agent なしで使えます。秘密鍵はデバイスから出ず、PIN やタッチが必要な場合があります。アプリで作成する資格情報は ECDSA-SK です。
-- **SSH Agent：** 起動済みの Windows OpenSSH Agent または Pageant に認証を委ねます。`codex-hosts` が Agent を起動・設定することはありません。
-- **踏み台：** SSH ホストは保存済みで検証済みの他の SSH ホストを経由でき、チェーンは最大 8 台です。各 Hop でホスト鍵を検証し、ループは拒否され、Agent 転送は常に無効です。
+- **FIDO**：既存の OpenSSH `id_ecdsa_sk` / `id_ed25519_sk` Handle を Agent なしで直接利用でき、アプリで作成する資格情報は ECDSA-SK です。秘密鍵はハードウェアから出ません。
+- **SSH Agent**：起動済みの Windows OpenSSH Agent または Pageant に委任し、サービスを起動・変更することはありません。
+- **CSV**：インポート／エクスポートで任意の `description` 列と JSON 配列形式の `tags` 列（例：`["prod","web"]`）に対応します。
 
 </details>
 

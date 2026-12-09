@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::activity::NormalCallEvent;
 use crate::i18n::Catalog;
 use crate::model::{HostProfile, Protocol, resolve_ssh_chain};
 use crate::ssh::RemoteFailure;
@@ -35,6 +36,8 @@ pub struct Review {
     commands: Vec<String>,
     stdin: Option<String>,
     sudo_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    su_user: Option<String>,
     /// The same dialog asks for the Bitwarden master password: a vault host
     /// is in the call and reading it would otherwise prompt right after.
     #[serde(default)]
@@ -91,13 +94,40 @@ impl Review {
             commands,
             stdin: stdin.map(str::to_owned),
             sudo_user,
+            su_user: None,
             unlock_vault: false,
             uses_bitwarden,
         })
     }
 
+    pub(crate) fn with_su_user(mut self, user: String) -> Self {
+        self.su_user = Some(user);
+        self
+    }
+
+    fn privilege_warning(&self, catalog: &Catalog) -> Option<String> {
+        if let Some(user) = &self.su_user {
+            return Some(catalog.format("approval_runs_as_su", &[("user", user)]));
+        }
+        self.sudo_user
+            .as_ref()
+            .map(|user| catalog.format("approval_runs_as", &[("user", user)]))
+    }
+
     fn required(&self) -> bool {
         self.hosts.iter().any(|host| host.requires_approval)
+    }
+
+    pub(crate) fn activity(&self, id: Uuid) -> NormalCallEvent {
+        NormalCallEvent::new(
+            id,
+            "ssh",
+            self.hosts
+                .iter()
+                .filter(|host| host.is_target)
+                .map(|host| host.alias.as_str()),
+            self.commands.first().map_or("", String::as_str),
+        )
     }
 
     fn summary(&self, catalog: &Catalog) -> String {
@@ -217,8 +247,8 @@ fn call_card(
                     .wrap(),
                 );
             }
-            if let Some(user) = &review.sudo_user {
-                warning(ui, &catalog.format("approval_runs_as", &[("user", user)]));
+            if let Some(text) = review.privilege_warning(catalog) {
+                warning(ui, &text);
             }
             section(ui, catalog.text("ssh_approval_commands"));
             let numbered = review.commands.len() > 1;
@@ -292,7 +322,7 @@ fn call_card(
 ///
 /// `Ok(true)` means the user approved the hosts as the dialog showed them; the
 /// caller sets `OperationLimits::approved` so a vault refresh cannot move them.
-pub(crate) async fn authorize(mut review: Review) -> Result<bool, RemoteFailure> {
+pub(crate) async fn authorize(id: Uuid, mut review: Review) -> Result<bool, RemoteFailure> {
     if !review.required() {
         return Ok(false);
     }
@@ -304,12 +334,15 @@ pub(crate) async fn authorize(mut review: Review) -> Result<bool, RemoteFailure>
     .map_err(|_| failure("APPROVAL_UNAVAILABLE"))?
     .map_err(|_| failure("APPROVAL_UNAVAILABLE"))?;
     let session = response.session;
-    authorize_session(session, review).await?;
+    authorize_session(session, id, review).await?;
     Ok(true)
 }
 
-pub(crate) async fn authorize_session(session: Uuid, review: Review) -> Result<(), RemoteFailure> {
-    let id = Uuid::new_v4();
+pub(crate) async fn authorize_session(
+    session: Uuid,
+    id: Uuid,
+    review: Review,
+) -> Result<(), RemoteFailure> {
     let mut guard = CancelOnDrop {
         session,
         id,
@@ -385,9 +418,34 @@ struct Pending {
     expires: Instant,
 }
 
+impl Pending {
+    fn audit(&self, event: &'static str, status: &'static str) {
+        let Some(review) = &self.review else { return };
+        if crate::logging::is_enabled() {
+            let hosts = review
+                .hosts
+                .iter()
+                .take(64)
+                .map(|host| host.alias.clone())
+                .collect::<Vec<_>>();
+            crate::logging::record("approval", event, || crate::logging::Fields {
+                call_id: Some(self.id),
+                hosts: Some(&hosts),
+                status: Some(status),
+                duration_ms: self
+                    .expires
+                    .checked_sub(LIFETIME)
+                    .map(|submitted| crate::logging::ms(submitted.elapsed())),
+                ..Default::default()
+            });
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Queue {
     calls: VecDeque<Pending>,
+    activity_decisions: Vec<(Uuid, &'static str)>,
     batch: Option<Batch>,
     serial: u64,
     detail: Option<Detail>,
@@ -465,6 +523,10 @@ struct Detail {
     focus: bool,
 }
 impl Queue {
+    pub(crate) fn take_activity_decisions(&mut self) -> Vec<(Uuid, &'static str)> {
+        std::mem::take(&mut self.activity_decisions)
+    }
+
     #[cfg(test)]
     pub(crate) fn active_id(&self) -> Option<Uuid> {
         self.calls
@@ -481,6 +543,8 @@ impl Queue {
         for call in &mut self.calls {
             if call.status == "pending" && now >= call.expires {
                 call.status = "expired";
+                call.audit("ssh_approval_decision", "expired");
+                self.activity_decisions.push((call.id, call.status));
                 self.expired_notices += 1;
             }
         }
@@ -504,12 +568,14 @@ impl Queue {
         if self.calls.iter().any(|call| call.id == id) || !self.room() {
             return "unavailable";
         }
-        self.calls.push_back(Pending {
+        let call = Pending {
             id,
             review: Some(review),
             status: "pending",
             expires: Instant::now() + LIFETIME,
-        });
+        };
+        call.audit("ssh_approval_requested", "pending");
+        self.calls.push_back(call);
         "pending"
     }
     pub(crate) fn take(&mut self, id: Uuid) -> &'static str {
@@ -525,7 +591,13 @@ impl Queue {
     }
     pub(crate) fn cancel(&mut self, id: Uuid) {
         if let Some(call) = self.calls.iter_mut().find(|call| call.id == id) {
-            call.status = "cancelled";
+            if matches!(call.status, "pending" | "approved") {
+                if call.status == "pending" {
+                    call.audit("ssh_approval_decision", "cancelled");
+                }
+                call.status = "cancelled";
+                self.activity_decisions.push((id, call.status));
+            }
         } else if self.room() {
             self.calls.push_back(Pending {
                 id,
@@ -633,8 +705,20 @@ impl Queue {
             self.detail = None;
         }
         match result {
-            Ok(()) if ids.iter().any(|id| self.active(*id)) => self.decide(&ids, true, catalog),
-            Ok(()) => {}
+            Ok(()) => {
+                if crate::bitwarden::retains_unlock() && !crate::bitwarden::unlock_due() {
+                    for call in &mut self.calls {
+                        if call.status == "pending"
+                            && let Some(review) = &mut call.review
+                        {
+                            review.unlock_vault = false;
+                        }
+                    }
+                }
+                if ids.iter().any(|id| self.active(*id)) {
+                    self.decide(&ids, true, catalog);
+                }
+            }
             Err(error) => self.unlock_error = Some(error),
         }
     }
@@ -645,6 +729,11 @@ impl Queue {
         for call in &mut self.calls {
             if ids.contains(&call.id) && call.status == "pending" {
                 call.status = if allow { "approved" } else { "cancelled" };
+                call.audit(
+                    "ssh_approval_decision",
+                    if allow { "approved" } else { "rejected" },
+                );
+                self.activity_decisions.push((call.id, call.status));
                 decided += 1;
             }
         }
@@ -671,7 +760,20 @@ impl Queue {
         self.feedback.set(message);
     }
 
+    pub(crate) fn has_toast(&self) -> bool {
+        self.feedback.tone().is_some()
+    }
+
     pub(crate) fn show(&mut self, context: &egui::Context, catalog: &Catalog) {
+        self.show_with_toast(context, catalog, true);
+    }
+
+    pub(crate) fn show_with_toast(
+        &mut self,
+        context: &egui::Context,
+        catalog: &Catalog,
+        show_toast: bool,
+    ) {
         let now = context.input(|input| input.time);
         self.expire();
         let expired = std::mem::take(&mut self.expired_notices);
@@ -692,7 +794,9 @@ impl Queue {
             self.detail = None;
             self.master_password = Zeroizing::default();
             self.unlock_error = None;
-            self.feedback.show(context, "ssh_approval_feedback");
+            if show_toast {
+                self.feedback.show(context, "ssh_approval_feedback");
+            }
             return;
         }
         // Once every call shown is decided, the calls that waited behind
@@ -947,11 +1051,8 @@ impl Queue {
                     catalog.text("approval_detail_scope"),
                 );
                 ui.add(egui::Label::new(review.summary(catalog)).wrap());
-                if let Some(user) = &review.sudo_user {
-                    crate::approval_ui::warning(
-                        ui,
-                        &catalog.format("approval_runs_as", &[("user", user)]),
-                    );
+                if let Some(text) = review.privilege_warning(catalog) {
+                    crate::approval_ui::warning(ui, &text);
                 }
                 let mut submit = false;
                 if unlock {
@@ -1112,6 +1213,18 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_activity_excludes_stdin_text_while_approval_keeps_it() {
+        let mut call = review();
+        let stdin = "stdin-sentinel";
+        call.stdin = Some(stdin.into());
+        let event = call.activity(Uuid::new_v4());
+        let wire = serde_json::to_value(&event).unwrap();
+        assert!(!wire.to_string().contains(stdin));
+        let review_wire = serde_json::to_value(&call).unwrap();
+        assert_eq!(review_wire["stdin"], stdin);
+    }
     fn review() -> Review {
         Review {
             hosts: vec![ReviewHost {
@@ -1127,6 +1240,7 @@ mod tests {
             commands: vec!["printf test".into()],
             stdin: None,
             sudo_user: None,
+            su_user: None,
             unlock_vault: false,
             uses_bitwarden: false,
         }
@@ -1570,6 +1684,64 @@ mod tests {
                 .unwrap()
                 .contains("without granting authorization")
         );
+    }
+
+    #[test]
+    fn su_warning_is_highlighted_in_the_overview_and_detail_in_every_locale() {
+        fn contains(shapes: &[egui::Shape], matches: &impl Fn(&egui::Shape) -> bool) -> bool {
+            shapes.iter().any(|shape| {
+                matches(shape)
+                    || matches!(shape, egui::Shape::Vec(children) if contains(children, matches))
+            })
+        }
+        let older = serde_json::to_value(review()).unwrap();
+        assert!(older.get("su_user").is_none());
+        let call = serde_json::from_value::<Review>(older)
+            .unwrap()
+            .with_su_user("root".into());
+        let wire = serde_json::to_value(&call).unwrap();
+        assert_eq!(wire["su_user"], "root");
+        for locale in ["en", "ja", "zh-CN", "zh-TW"] {
+            let catalog = Catalog::for_locale(Some(locale));
+            let warning = catalog.format("approval_runs_as_su", &[("user", "root")]);
+            let sudo = catalog.format("approval_runs_as", &[("user", "root")]);
+            assert_ne!(warning, sudo);
+            let context = egui::Context::default();
+            crate::ui::configure_fonts(&context, locale);
+            let mut queue = Queue::default();
+            let id = Uuid::new_v4();
+            queue.submit(id, call.clone());
+            for detail in [false, true] {
+                warm(&mut queue, &context, &catalog);
+                if detail {
+                    queue.detail = Some(Detail {
+                        id,
+                        command: None,
+                        focus: true,
+                    });
+                }
+                let size = egui::vec2(820.0, 620.0);
+                frame(&mut queue, &context, &catalog, size, vec![]);
+                let (output, _) = frame(&mut queue, &context, &catalog, size, vec![]);
+                let shapes: Vec<_> = output
+                    .shapes
+                    .into_iter()
+                    .map(|clipped| clipped.shape)
+                    .collect();
+                let has_text = |expected: &str| {
+                    contains(
+                        &shapes,
+                        &|shape| matches!(shape, egui::Shape::Text(text) if text.galley.job.text == expected),
+                    )
+                };
+                let warning_fill = crate::approval_ui::WARN;
+                assert!(contains(&shapes, &|shape| {
+                    matches!(shape, egui::Shape::Rect(rect) if rect.fill == warning_fill)
+                }));
+                assert!(has_text(&warning), "{locale}, detail={detail}");
+                assert!(!has_text(&sudo));
+            }
+        }
     }
 
     #[test]

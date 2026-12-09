@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -163,6 +164,83 @@ fn no_sudo_settings(value: &Option<SudoSettings>) -> bool {
         .is_none_or(|settings| *settings == SudoSettings::default())
 }
 
+pub(crate) const MAX_PORT_FORWARDS: usize = 32;
+pub(crate) const DEFAULT_LOOPBACK: &str = "127.0.0.1";
+
+fn default_loopback() -> String {
+    DEFAULT_LOOPBACK.to_owned()
+}
+
+pub(crate) fn validate_forward_endpoints<'a>(
+    local_bind: &str,
+    remote_host: &'a str,
+    remote_port: u16,
+) -> Result<(IpAddr, &'a str), &'static str> {
+    let ip = local_bind
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|ip| ip.is_loopback() && (ip.is_ipv6() || *ip == IpAddr::V4(Ipv4Addr::LOCALHOST)))
+        .ok_or("The local bind address must be a loopback IP address.")?;
+    if remote_port == 0 {
+        return Err("The remote port must be between 1 and 65535.");
+    }
+    let host = remote_host.trim();
+    if host.is_empty()
+        || host.len() > 255
+        || remote_host.chars().any(char::is_control)
+        || host.chars().any(char::is_whitespace)
+    {
+        return Err(
+            "The remote host must contain 1 to 255 bytes with no whitespace or control characters.",
+        );
+    }
+    let host = if host.starts_with('[') || host.ends_with(']') {
+        host.strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .filter(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
+            .ok_or("Bracketed remote hosts must contain a valid IPv6 address.")?
+    } else if host.contains('@')
+        || host.contains('/')
+        || host.contains('\\')
+        || (host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err())
+    {
+        return Err(
+            "The remote host must be a hostname or IP address without credentials or paths.",
+        );
+    } else {
+        host
+    };
+    Ok((ip, host))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PortForwardRule {
+    pub(crate) id: Uuid,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) label: String,
+    #[serde(default = "default_loopback")]
+    pub(crate) local_bind: String,
+    pub(crate) local_port: u16,
+    #[serde(default = "default_loopback")]
+    pub(crate) remote_host: String,
+    pub(crate) remote_port: u16,
+}
+
+impl PortForwardRule {
+    fn is_valid(&self) -> bool {
+        validate_forward_endpoints(&self.local_bind, &self.remote_host, self.remote_port).is_ok()
+    }
+
+    pub(crate) fn valid_presets(rules: &[Self]) -> bool {
+        let mut ids = HashSet::new();
+        rules.len() <= MAX_PORT_FORWARDS
+            && rules
+                .iter()
+                .all(|rule| rule.is_valid() && ids.insert(rule.id))
+    }
+}
+
 /// Optional per-host tuning; every field left at its default means "use the
 /// global value", and profiles saved before these existed read back unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -188,6 +266,8 @@ pub struct AdvancedSettings {
     pub sudo: Option<SudoSettings>,
     #[serde(skip_serializing_if = "no_su_settings")]
     pub su: Option<SuSettings>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) port_forwards: Vec<PortForwardRule>,
 }
 
 fn is_auto(value: &RemoteEnv) -> bool {
@@ -236,7 +316,11 @@ impl AdvancedSettings {
             .is_none_or(|value| (MIN_KEEPALIVE_SECONDS..=MAX_KEEPALIVE_SECONDS).contains(&value));
         let timeouts_ok = self.connect_timeout_s.is_none_or(|value| value >= 1)
             && self.command_timeout_s.is_none_or(|value| value >= 1);
-        (!(channels_ok && keepalive_ok && timeouts_ok)).then_some(ValidationIssue::Advanced)
+        (!(channels_ok
+            && keepalive_ok
+            && timeouts_ok
+            && PortForwardRule::valid_presets(&self.port_forwards)))
+        .then_some(ValidationIssue::Advanced)
     }
 }
 
@@ -888,6 +972,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn port_forward_presets_round_trip_and_empty_presets_stay_absent() {
+        let mut host = HostProfile::default();
+        let empty = serde_json::to_value(&host).unwrap();
+        assert!(host.advanced.is_default());
+        assert!(empty["advanced"].get("port_forwards").is_none());
+        let rule: PortForwardRule = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "local_port": 0, "remote_port": 1111
+        }))
+        .unwrap();
+        assert_eq!(rule.local_bind, DEFAULT_LOOPBACK);
+        assert_eq!(rule.remote_host, DEFAULT_LOOPBACK);
+        assert!(rule.label.is_empty());
+        host.advanced.port_forwards.push(rule.clone());
+        assert!(!host.advanced.is_default());
+        let stored = serde_json::to_value(&host).unwrap();
+        assert!(
+            stored["advanced"]["port_forwards"][0]
+                .get("label")
+                .is_none()
+        );
+        let loaded: HostProfile = serde_json::from_value(stored).unwrap();
+        assert_eq!(loaded.advanced.port_forwards, std::slice::from_ref(&rule));
+        let mut rules: Vec<_> = (0..MAX_PORT_FORWARDS)
+            .map(|_| PortForwardRule {
+                id: Uuid::new_v4(),
+                ..rule.clone()
+            })
+            .collect();
+        assert!(PortForwardRule::valid_presets(&rules));
+        rules.push(rule);
+        assert!(!PortForwardRule::valid_presets(&rules));
+    }
+
+    #[test]
     fn sudo_metadata_is_optional_secret_free_and_validates_unique_accounts() {
         let mut host: HostProfile =
             serde_json::from_str(r#"{"alias":"old","address":"host","username":"alice"}"#).unwrap();
@@ -1150,5 +1268,16 @@ mod tests {
         assert!(profile.host_key_algorithm.is_none());
         assert!(profile.host_key_first_seen_unix.is_none());
         assert!(profile.host_key_last_verified_unix.is_none());
+    }
+
+    #[test]
+    fn forward_endpoint_validation_normalizes_ipv6_brackets_and_trims_bind() {
+        let (ip, host) = validate_forward_endpoints(" 127.0.0.1 ", "[::1]", 1111).unwrap();
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(host, "::1");
+        assert!(validate_forward_endpoints("127.0.0.1", "[not-ipv6]", 1111).is_err());
+        assert!(validate_forward_endpoints("127.0.0.1", "[::1", 1111).is_err());
+        assert!(validate_forward_endpoints("127.0.0.1", "user:pass@db.internal", 5432).is_err());
+        assert!(validate_forward_endpoints("127.0.0.1", "host/path", 8080).is_err());
     }
 }

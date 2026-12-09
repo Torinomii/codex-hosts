@@ -68,7 +68,7 @@ pub(super) struct OpenHostEditorParams {
 pub(super) struct EditorResult {
     schema_version: u32,
     /// `saved`, `trusted`, or `cancelled`.
-    status: String,
+    pub(super) status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     alias: Option<String>,
 }

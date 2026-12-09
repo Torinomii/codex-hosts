@@ -1,43 +1,39 @@
 # Host editor and host-key confirmation
 
-Read this when a host must be created, completed or corrected, or its host key confirmed. `open_host_editor` opens a window on the user's desktop and normally waits for it to close. After an hour the tool can time out while the window remains open.
+Use `open_host_editor` to create/edit a host profile or confirm an unknown/changed SSH host key. The tool opens a desktop window and waits up to 1 hour (`EDITOR_TIMEOUT` leaves the window open).
 
-## Call
+## Create or edit a host
 
 ```json
 {"alias":"example","host":"server.example.com","port":22,"user":"operator","protocol":"ssh","auth":"password","description":"staging web","tags":["staging","web"]}
 ```
 
-- Omit unknown fields. There is no parameter for a password, passphrase, or PIN; the user types those in the window.
-- Use the exact alias the user gave. An existing alias opens its saved profile, and the given fields overwrite those draft fields; a new alias creates a profile, saved immediately with the given fields.
-- If a requested host is absent from `list_hosts`, the requested host operation can still discover its exact alias in a configured vault. Opening the editor for an unknown alias in creation mode writes a local profile. Opening a known Bitwarden or 1Password alias edits its vault item and may require unlocking or approval in the user's app.
-- `auth` is `password`, `private-key` (alias `fido-handle`), or `ssh-agent`. In the GUI, `private-key` is **Key file / hardware key** and `ssh-agent` is **SSH Agent / Pageant**; do not present `ssh-agent` as the general hardware-key option.
-- `jump_host` must be an existing verified SSH alias, the only kind the editor offers. An unknown or empty value clears the draft's jump host, so omit it to keep the saved chain.
-- Omitting `description` or `tags` keeps the saved values; `description: ""` clears the notes and `tags: [""]` clears the tags. Tags are trimmed and de-duplicated ignoring case, keeping the first spelling.
-- Required fields are marked `*` and highlighted if left empty on save. A new host also requires the user to choose the authentication-persistence option; do not choose or suggest one.
-- **Approve each Codex call** is an SSH-only Advanced setting, default off. The user changes it in the app; `open_host_editor` has no parameter for it. One approval covers one call's hosts and commands from launch to completion, independent of authentication retention and sudo/su password-supply permissions. Saving this setting does not approve a call; the execution tool displays its own review. See [approvals.md](approvals.md).
-- **Advanced** uses the same form rows and checkboxes as other options for independent sudo/su saved-password supply (`sudo_enabled` and `su_enabled`). Passwordless execution works with permission off. Password login reuses the SSH login password without duplicate login inputs. When supply is enabled, key/Agent logins or existing overrides can expand **Separate system password (optional)** for that same account. **Other account passwords (optional)** is collapsed by default and lists additional accounts with masked passwords and remove/delete menus. Do not ask the user to select a sudo authentication account.
-- `sudo_users` is the compatibility name for the account-password records (`[]` removes those records; ordinary sudo can still reuse the SSH login password). It is not an authentication selector or target allowlist. Matching names keep their IDs and saved passwords. Blank keeps a saved password; renaming rotates its ID and deletes the old secret, with an optional replacement. Changing the SSH login username requires that new user's login password, or clears the old login password when saving a key/Agent login. Other named system-password records stay with their original accounts. There are no `sudo_user` / `su_user` editor fields or saved default execution targets. The editor's `user` means the SSH/Telnet login user.
-- There are no dedicated **Save and test sudo/su** buttons or test-target dialog. Ordinary connection testing is unchanged. Saving authentication settings never selects an execution user or runs a privileged test. For actual operations Codex must supply `user` to `exec_sudo` / `exec_su` each time. Removing a separate system password does not disable eligible login-password reuse; use the corresponding supply switch to deny saved-password supply. See [sudo.md](sudo.md) and [su.md](su.md).
-- Omit `sudo_users` unless the requested edit intentionally replaces account-password records. These fields describe host settings. Execution approval is handled by the execution tool.
+- **No secrets in parameters**: passwords, passphrases, and PINs are typed by the user in the window.
+- **Exact alias**: existing alias opens that profile with given fields prefilled into the draft; unknown local alias creates and saves a prefilled profile immediately when the window opens. For an alias absent from `list_hosts`, try the requested host operation first so Bitwarden/1Password discovery can run before offering local creation.
+- **`auth`**: `password`, `private-key` (covers both key files and FIDO `*_sk` handles; alias `fido-handle`), or `ssh-agent` (SSH Agent / Pageant only—not the general hardware-key route).
+- **`jump_host`**: must be an existing verified SSH alias. An empty or unknown value clears the draft's jump host—omit it to keep the saved chain.
+- **`description` / `tags`**: omit to keep saved values; `description:""` clears notes; `tags:[""]` clears tags (trimmed, case-insensitively deduplicated).
+- **Policy switches**: `require_call_approval` and `auth_persistence` have no tool parameters—the user sets them in the app (do not suggest an auth-persistence option).
+- **Sudo/su settings**: `sudo_enabled` and `su_enabled` independently control saved-password supply (`user` in the editor is always the SSH/Telnet login user—there are no saved execution targets). `sudo_users` replaces the shared account-password record list (`[]` clears records; matching names keep saved passwords)—omit `sudo_users` unless intentionally editing that list. See [sudo.md](sudo.md) and [su.md](su.md).
 
-To confirm a host key, call the same alias with the values from the `HOSTKEY_UNKNOWN` or `HOSTKEY_MISMATCH` failure:
+## Confirm a host key
+
+Pass the failing hop's `host_alias` and both observed fields from `HOSTKEY_UNKNOWN` or `HOSTKEY_MISMATCH`:
 
 ```json
 {"alias":"example","observed_fingerprint":"SHA256:…","observed_algorithm":"ssh-ed25519"}
 ```
 
-The alias must exist; otherwise the window shows `HOST_NOT_FOUND` without a prompt and closing it yields `cancelled`. The window labels the fingerprint as reported by Codex so the user compares it with an out-of-band source. Accepting pins the fingerprint and algorithm; the host stays unverified until a later successful probe or test.
+The alias must already exist (an unknown alias shows `HOST_NOT_FOUND` and closing yields `cancelled`). Accepting pins the key; `verified` turns true on the next successful probe/operation.
 
-## While the window is open
+## While open
 
-- A still-running call is normal. Tell the user the editor is open and which fields need attention; the window may open behind Codex and only flash on the taskbar.
-- If the user cannot find it, point them to the taskbar first; it opens on the desktop of the Windows user who started Codex.
-- Do not open a second editor for the same alias, and do not terminate app windows or temporary-secret sessions.
+- A pending call is normal; tell the user which fields need attention (the window may flash on the taskbar behind Codex).
+- Do not open a second editor for the same alias or close existing app windows.
 
 ## Result
 
-- `saved`: profile and entered credentials are stored; continue the host work.
-- `trusted` confirms the pin. Retry only the affected operation that stopped at the host-key check. Inspect per-host results before retrying work from a batch.
-- `cancelled` means the user declined or closed the editor. Stop the host operation. A new local profile written when the window opened can remain.
-- On `EDITOR_NO_RESULT`, `EDITOR_TIMEOUT` or another failure, report the exact outcome and stop. A missing callback leaves the final save state unconfirmed. After `EDITOR_TIMEOUT` the original window can still accept a save. Check stored state before opening another editor.
+- `saved`: profile and entered credentials saved; proceed.
+- `trusted`: host key pinned; retry only the affected unstarted operation once.
+- `cancelled`: user declined/closed; stop the host operation (a newly created local profile saved on open may remain).
+- `EDITOR_NO_RESULT` / `EDITOR_TIMEOUT` / other errors: report and stop; check stored state with `list_hosts` before reopening.

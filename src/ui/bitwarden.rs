@@ -271,15 +271,22 @@ pub(super) enum VaultTask {
     /// Copy or move hosts into another store.
     Transfer(TransferRequest),
     /// Move the items of several hosts to their trash or archive.
-    DeleteMany(Vec<HostProfile>),
+    DeleteMany(Vec<HostProfile>, Vec<Uuid>),
 }
 
 pub(super) enum VaultOutcome {
     Refreshed(Reconciled),
-    Saved { key: ItemKey, facts: HostFacts },
+    Saved {
+        key: ItemKey,
+        facts: HostFacts,
+    },
     Deleted(Uuid),
-    Transferred(TransferReport),
-    DeletedMany(transfer::RemovalReport),
+    Transferred(TransferReport, Option<Result<(), &'static str>>),
+    DeletedMany(
+        transfer::RemovalReport,
+        Vec<Uuid>,
+        Option<Result<(), &'static str>>,
+    ),
 }
 
 impl From<vault_hosts::WriteFailure> for JobError {
@@ -432,7 +439,10 @@ impl HostsApp {
             VaultTask::Save(write) => {
                 let provider = write.provider;
                 (
-                    VaultTaskKind::Save(write.clone_without_password()),
+                    VaultTaskKind::Save(
+                        write.clone_without_password(),
+                        self.pending_vault_save.as_ref().map(|plan| plan.id),
+                    ),
                     vaults_job(
                         repaint,
                         catalog,
@@ -480,14 +490,18 @@ impl HostsApp {
                         access,
                         providers,
                         move |vaults, catalog| {
-                            transfer::run(&request, vaults, |error| word(catalog, error))
-                                .map(VaultOutcome::Transferred)
+                            let report =
+                                transfer::run(&request, vaults, |error| word(catalog, error))?;
+                            Ok(VaultOutcome::Transferred(
+                                report,
+                                vaults.onepassword_result(),
+                            ))
                         },
                     ),
                     provider,
                 )
             }
-            VaultTask::DeleteMany(hosts) => {
+            VaultTask::DeleteMany(hosts, local_ids) => {
                 let mut providers = hosts
                     .iter()
                     .filter_map(HostProfile::vault_provider)
@@ -496,15 +510,21 @@ impl HostsApp {
                 providers.dedup();
                 let provider = providers.first().copied().unwrap_or_default();
                 (
-                    VaultTaskKind::DeleteMany(hosts.clone()),
+                    VaultTaskKind::DeleteMany(hosts.clone(), local_ids.clone()),
                     vaults_job(
                         repaint,
                         catalog,
                         access,
                         providers,
                         move |vaults, catalog| {
-                            transfer::remove_items(&hosts, vaults, |error| word(catalog, error))
-                                .map(VaultOutcome::DeletedMany)
+                            let report = transfer::remove_items(&hosts, vaults, |error| {
+                                word(catalog, error)
+                            })?;
+                            Ok(VaultOutcome::DeletedMany(
+                                report,
+                                local_ids,
+                                vaults.onepassword_result(),
+                            ))
                         },
                     ),
                     provider,
@@ -531,7 +551,12 @@ impl HostsApp {
         let Some(VaultJob { kind, provider, .. }) = self.vault_job.take() else {
             return;
         };
-        if provider == VaultProvider::OnePassword {
+        if provider == VaultProvider::OnePassword
+            && !matches!(
+                kind,
+                VaultTaskKind::Transfer(_) | VaultTaskKind::DeleteMany(..)
+            )
+        {
             self.onepassword.note_result(match &result {
                 Ok(Err(JobError::Remote(error))) => Some(error.code),
                 Ok(_) => None,
@@ -569,23 +594,45 @@ impl HostsApp {
                 self.finish_vault_save(&key, &facts);
             }
             Ok(Ok(VaultOutcome::Deleted(item_id))) => {
-                self.finish_vault_delete(item_id);
+                self.finish_vault_delete(item_id, provider);
             }
-            Ok(Ok(VaultOutcome::Transferred(report))) => {
+            Ok(Ok(VaultOutcome::Transferred(report, op_result))) => {
+                if let Some(result) = op_result {
+                    self.onepassword.note_result(result.err());
+                }
                 self.finish_transfer(report);
             }
-            Ok(Ok(VaultOutcome::DeletedMany(report))) => {
-                self.finish_batch_vault_delete(report);
+            Ok(Ok(VaultOutcome::DeletedMany(report, local_ids, op_result))) => {
+                if let Some(result) = op_result {
+                    self.onepassword.note_result(result.err());
+                }
+                self.finish_batch_vault_delete(report, &local_ids);
             }
             Ok(Err(error)) if error.is_locked() => {
                 self.vault_session = None;
                 self.vault_state = Some(VaultState::Locked);
                 self.vault_note = Some(self.catalog.text("vault_section_locked").to_owned());
                 if !matches!(kind, VaultTaskKind::Refresh { quiet: true }) {
-                    self.open_unlock_prompt(None, Some(kind.into_task(&self.editor)));
+                    if let Some(task) = kind.into_task(self.editor.as_ref()) {
+                        self.open_unlock_prompt(None, Some(task));
+                    } else {
+                        self.editor_save_failed(self.catalog.text("host_changed").to_owned());
+                    }
                 }
             }
             Ok(Err(error)) => {
+                let involves_onepassword = match &kind {
+                    VaultTaskKind::Transfer(request) => {
+                        request.involves(VaultProvider::OnePassword)
+                    }
+                    VaultTaskKind::DeleteMany(hosts, _) => hosts
+                        .iter()
+                        .any(|host| host.vault_provider() == Some(VaultProvider::OnePassword)),
+                    _ => false,
+                };
+                if involves_onepassword && let JobError::Remote(error) = &error {
+                    self.onepassword.note_result(Some(error.code));
+                }
                 let text = match error {
                     JobError::Conflict => {
                         let group = HostGroup::of_provider(Some(provider));
@@ -595,14 +642,14 @@ impl HostsApp {
                     }
                     _ => word(&self.catalog, &error),
                 };
-                if let VaultTaskKind::Save(_) = kind {
+                if let VaultTaskKind::Save(..) = kind {
                     self.editor_save_failed(text);
                 } else {
                     self.set_status(super::status::StatusKind::Error, text);
                 }
             }
             Err(error) => {
-                if let VaultTaskKind::Save(_) = kind {
+                if let VaultTaskKind::Save(..) = kind {
                     self.editor_save_failed(error);
                 } else {
                     self.set_status(super::status::StatusKind::Error, error);
@@ -641,24 +688,51 @@ impl HostsApp {
 /// still holds the typed password and rebuilds the write.
 enum VaultTaskKind {
     Refresh { quiet: bool },
-    Save(HostWrite),
+    Save(HostWrite, Option<Uuid>),
     Delete(Uuid),
     Transfer(TransferRequest),
-    DeleteMany(Vec<HostProfile>),
+    DeleteMany(Vec<HostProfile>, Vec<Uuid>),
 }
 
 impl VaultTaskKind {
-    fn into_task(self, editor: &Option<super::HostEditor>) -> VaultTask {
-        match self {
+    fn provider_label(&self, primary: VaultProvider) -> &'static str {
+        let mixed = match self {
+            Self::Transfer(request) => {
+                request.involves(VaultProvider::Bitwarden)
+                    && request.involves(VaultProvider::OnePassword)
+            }
+            Self::DeleteMany(hosts, _) => {
+                hosts
+                    .iter()
+                    .any(|host| host.vault_provider() == Some(VaultProvider::Bitwarden))
+                    && hosts
+                        .iter()
+                        .any(|host| host.vault_provider() == Some(VaultProvider::OnePassword))
+            }
+            _ => false,
+        };
+        if mixed {
+            return "Bitwarden / 1Password";
+        }
+        match primary {
+            VaultProvider::Bitwarden => "Bitwarden",
+            VaultProvider::OnePassword => "1Password",
+        }
+    }
+
+    fn into_task(self, editor: Option<&super::HostEditor>) -> Option<VaultTask> {
+        Some(match self {
             Self::Refresh { quiet } => VaultTask::Refresh { quiet },
             Self::Delete(id) => VaultTask::Delete(id),
             Self::Transfer(request) => VaultTask::Transfer(request),
-            Self::DeleteMany(hosts) => VaultTask::DeleteMany(hosts),
-            Self::Save(write) => VaultTask::Save(match editor {
-                Some(editor) => editor.vault_write_or(write),
-                None => write,
-            }),
-        }
+            Self::DeleteMany(hosts, local_ids) => VaultTask::DeleteMany(hosts, local_ids),
+            Self::Save(write, None) => VaultTask::Save(write),
+            Self::Save(_, Some(id)) => VaultTask::Save(
+                editor
+                    .filter(|editor| editor.saving && editor.profile.id == id)?
+                    .vault_write(),
+            ),
+        })
     }
 }
 
@@ -797,6 +871,7 @@ enum FolderChoice {
 /// The account setup, one step at a time. The master password stays here
 /// until the wizard closes and goes only to `bw` through its environment.
 struct Wizard {
+    id: Uuid,
     step: WizardStep,
     cli_path: String,
     profile_id: Uuid,
@@ -852,6 +927,7 @@ impl Wizard {
     fn new(settings: &BitwardenSettings) -> Self {
         let current = settings.profile.as_ref();
         Self {
+            id: Uuid::new_v4(),
             step: WizardStep::Cli,
             cli_path: settings
                 .cli_path
@@ -965,6 +1041,7 @@ enum ManagerAction {
     Logout,
     RemoveSetup,
     StartWizard,
+    BrowseCli,
     SaveSettings,
     /// The re-authentication policy chosen in the Settings tab.
     SetPolicy(ReauthPolicy),
@@ -991,11 +1068,11 @@ enum ManagerAction {
 impl HostsApp {
     pub(super) fn show_vault_progress(&self, ui: &mut egui::Ui) -> bool {
         if let Some(running) = &self.vault_job {
-            let service = match running.provider {
-                VaultProvider::Bitwarden => "Bitwarden",
-                VaultProvider::OnePassword => "1Password",
-            };
-            running.job.show(ui, &self.catalog, service);
+            running.job.show(
+                ui,
+                &self.catalog,
+                running.kind.provider_label(running.provider),
+            );
         } else if let Some(job) = self
             .credential_services
             .as_ref()
@@ -1051,15 +1128,18 @@ impl HostsApp {
         }
     }
 
-    fn save_bitwarden_settings(&mut self) {
-        match self.store.save() {
-            Ok(()) => {
-                if let Err(error) = vault_hosts::cache::reset(VaultProvider::Bitwarden) {
-                    self.set_status_format("storage_error", &[("error", &error)]);
-                }
-            }
-            Err(error) => self.set_status_format("storage_error", &[("error", &error.to_string())]),
+    fn save_bitwarden_settings(
+        &mut self,
+        update: impl FnOnce(&mut crate::storage::HostStore) -> Result<(), String>,
+    ) -> bool {
+        if let Err(error) = self.mutate_store(update) {
+            self.set_status_format("storage_error", &[("error", &error)]);
+            return false;
         }
+        if let Err(error) = vault_hosts::cache::reset(VaultProvider::Bitwarden) {
+            self.set_status_format("storage_error", &[("error", &error)]);
+        }
+        true
     }
 
     fn manager_act(&mut self, action: ManagerAction) {
@@ -1071,6 +1151,7 @@ impl HostsApp {
         };
         match action {
             ManagerAction::Close => {
+                self.vault_cache_draft = [None; 2];
                 self.credential_services = None;
                 self.onepassword.close();
             }
@@ -1084,12 +1165,16 @@ impl HostsApp {
                 manager.message = None;
             }
             ManagerAction::NewHost => {
+                self.vault_cache_draft = [None; 2];
                 self.credential_services = None;
                 self.switch_editor(EditorSwitch::New(HostGroup::Bitwarden));
             }
             ManagerAction::SaveSettings => {
-                self.store.bitwarden.sync_max_age_seconds = manager.sync_max_age;
-                self.save_bitwarden_settings();
+                let max_age = manager.sync_max_age;
+                self.save_bitwarden_settings(|store| {
+                    store.bitwarden.sync_max_age_seconds = max_age;
+                    Ok(())
+                });
             }
             ManagerAction::SetPolicy(policy) => {
                 let policy = match policy {
@@ -1098,12 +1183,26 @@ impl HostsApp {
                     },
                     other => other,
                 };
-                let Some(profile) = self.store.bitwarden.profile.as_mut() else {
+                let Some(id) = settings.profile.as_ref().map(|profile| profile.id) else {
                     return;
                 };
-                profile.policy = policy;
+                let conflict = self.catalog.text("host_changed").to_owned();
+                if !self.save_bitwarden_settings(|store| {
+                    let profile = store
+                        .bitwarden
+                        .profile
+                        .as_mut()
+                        .filter(|profile| profile.id == id)
+                        .ok_or(conflict)?;
+                    profile.policy = policy;
+                    Ok(())
+                }) {
+                    return;
+                }
+                let Some(profile) = self.store.bitwarden.profile.as_ref() else {
+                    return;
+                };
                 let applied = session::apply_policy(profile);
-                self.save_bitwarden_settings();
                 match applied {
                     // "Every call" from now on: the kept key is retired and
                     // `bw` locked, so the next use asks.
@@ -1180,23 +1279,51 @@ impl HostsApp {
                 }));
             }
             ManagerAction::RemoveSetup => {
-                if let Some(profile) = self.store.bitwarden.profile.take() {
-                    session::remove_account(profile.id);
+                let previous = settings.profile.as_ref().map(|profile| profile.id);
+                let conflict = self.catalog.text("host_changed").to_owned();
+                if !self.save_bitwarden_settings(|store| {
+                    if store.bitwarden.profile.as_ref().map(|profile| profile.id) != previous {
+                        return Err(conflict);
+                    }
+                    store.bitwarden.profile = None;
+                    store.hosts.retain(|host| !host.is_bitwarden_host());
+                    Ok(())
+                }) {
+                    return;
                 }
-                // The mirrors are defined by the account; without it they
-                // are meaningless rows.
-                self.store.hosts.retain(|host| !host.is_bitwarden_host());
+                if let Some(id) = previous {
+                    session::remove_account(id);
+                }
                 self.vault_session = None;
                 self.vault_state = None;
                 self.vault_note = None;
                 self.vault_problems.clear();
-                manager.status = None;
-                manager.session = None;
-                manager.items.clear();
-                manager.problems.clear();
-                self.save_bitwarden_settings();
-                if let Err(error) = self.refresh_hosts() {
-                    self.set_status_format("storage_error", &[("error", &error)]);
+                if let Some(manager) = self.credential_services.as_mut() {
+                    manager.status = None;
+                    manager.session = None;
+                    manager.items.clear();
+                    manager.problems.clear();
+                }
+            }
+            ManagerAction::BrowseCli => {
+                if let Some(id) = manager.wizard.as_ref().map(|wizard| wizard.id) {
+                    self.start_file_picker(
+                        || {
+                            rfd::FileDialog::new()
+                                .add_filter("bw", &["exe"])
+                                .pick_file()
+                        },
+                        move |app, path| {
+                            if let Some(wizard) = app
+                                .credential_services
+                                .as_mut()
+                                .and_then(|manager| manager.wizard.as_mut())
+                                .filter(|wizard| wizard.id == id && wizard.step == WizardStep::Cli)
+                            {
+                                wizard.cli_path = path.display().to_string();
+                            }
+                        },
+                    );
                 }
             }
             ManagerAction::StartWizard => {
@@ -1438,41 +1565,59 @@ impl HostsApp {
                         .cloned(),
                     FolderChoice::Create => None,
                 };
-                let mut store_error = None;
                 if let Some(profile) = settings.profile.as_mut() {
                     profile.folder_id = folder.as_ref().map(|folder| folder.id);
                     profile.folder_name = folder.map(|folder| folder.name).unwrap_or_default();
                     profile.policy = wizard.chosen_policy();
-                    if let Some(key) = wizard.session.as_ref()
-                        && let Err(error) = session::store(profile, key)
-                    {
-                        store_error = Some(error);
-                    }
                 }
-                self.vault_session = wizard.session.as_ref().map(copy_key);
-                self.vault_state = Some(if self.vault_session.is_some() {
-                    VaultState::Unlocked
-                } else {
-                    VaultState::Locked
-                });
                 let previous = self
                     .store
                     .bitwarden
                     .profile
                     .as_ref()
                     .map(|profile| profile.id);
-                let done = settings.profile.as_ref().map(|profile| SetupDone {
-                    service: HostGroup::Bitwarden,
-                    account: profile.email.clone(),
-                    place: profile.folder_name.clone(),
-                    store_error,
-                });
-                self.store.bitwarden = settings;
-                if let Some(previous) = previous.filter(|id| *id != wizard.profile_id) {
-                    session::remove_account(previous);
-                    self.store.hosts.retain(|host| !host.is_bitwarden_host());
+                let changed_account = previous.filter(|id| *id != wizard.profile_id);
+                let conflict = self.catalog.text("host_changed").to_owned();
+                if !self.save_bitwarden_settings(|store| {
+                    if store.bitwarden.profile.as_ref().map(|profile| profile.id) != previous {
+                        return Err(conflict);
+                    }
+                    store.bitwarden.enabled = settings.enabled;
+                    store.bitwarden.cli_path = settings.cli_path;
+                    store.bitwarden.profile = settings.profile;
+                    if changed_account.is_some() {
+                        store.hosts.retain(|host| !host.is_bitwarden_host());
+                    }
+                    Ok(())
+                }) {
+                    if let Some(manager) = self.credential_services.as_mut() {
+                        manager.wizard = Some(wizard);
+                    }
+                    return;
                 }
-                self.save_bitwarden_settings();
+                if let Some(id) = changed_account {
+                    session::remove_account(id);
+                }
+                let done = self
+                    .store
+                    .bitwarden
+                    .profile
+                    .as_ref()
+                    .map(|profile| SetupDone {
+                        service: HostGroup::Bitwarden,
+                        account: profile.email.clone(),
+                        place: profile.folder_name.clone(),
+                        store_error: wizard
+                            .session
+                            .as_ref()
+                            .and_then(|key| session::store(profile, key).err()),
+                    });
+                self.vault_session = wizard.session.as_ref().map(copy_key);
+                self.vault_state = Some(if self.vault_session.is_some() {
+                    VaultState::Unlocked
+                } else {
+                    VaultState::Locked
+                });
                 self.set_status_key("bw_setup_done");
                 // The wizard's job is done: the window says so and offers
                 // the next step instead of leaving the user on a settings page.
@@ -1650,11 +1795,15 @@ impl HostsApp {
         }
     }
 
-    pub(super) fn bitwarden_dialogs(&mut self, context: &egui::Context) {
+    pub(super) fn poll_vault_work(&mut self) {
         self.enforce_vault_policy();
         self.poll_vault_job();
         self.poll_onepassword();
+        self.poll_credential_services();
         self.approval_unlock();
+    }
+
+    pub(super) fn bitwarden_dialogs(&mut self, context: &egui::Context) {
         self.unlock_prompt_dialog(context);
         self.credential_services_dialog(context);
         self.setup_done_dialog(context);
@@ -1907,7 +2056,7 @@ impl HostsApp {
                 }
             } else if let Some(VaultTask::Save(_)) = then {
                 self.editor_save_failed(catalog.text("bw_err_locked").to_owned());
-            } else if let Some(VaultTask::Transfer(_) | VaultTask::DeleteMany(_)) = then {
+            } else if let Some(VaultTask::Transfer(_) | VaultTask::DeleteMany(..)) = then {
                 self.set_status(
                     super::status::StatusKind::Error,
                     catalog.text("bw_err_locked"),
@@ -1917,19 +2066,22 @@ impl HostsApp {
     }
 
     fn credential_services_dialog(&mut self, context: &egui::Context) {
-        self.poll_credential_services();
+        let Some(manager) = self.credential_services.as_mut() else {
+            return;
+        };
         let catalog = self.catalog.clone();
         let settings = self.store.bitwarden.clone();
         let hosts = self.store.hosts.clone();
         let mut enabled = settings.enabled;
-        let mut cache_minutes = [
+        let cache_minutes = [
             settings.login_cache_minutes,
             self.store.onepassword.login_cache_minutes,
         ];
-        let mut clear_cache = [false; 2];
-        let Some(manager) = self.credential_services.as_mut() else {
-            return;
-        };
+        let mut cache_edits = super::vault_cache::CacheEdits::default();
+        let configured = [
+            settings.profile.is_some(),
+            self.store.onepassword.account.is_some(),
+        ];
         let mut action = None;
         let mut onepassword_action = None;
         let onepassword_open = self.onepassword.showing();
@@ -1943,21 +2095,30 @@ impl HostsApp {
         } else {
             catalog.text("credential_services")
         };
+        let show_cache = configured.iter().any(|value| *value)
+            && manager.wizard.is_none()
+            && !self.onepassword.setting_up();
+        if !show_cache {
+            self.vault_cache_draft = [None; 2];
+        }
         dialog_shell(context, "credential_services", 760.0, title, |ui| {
-            clear_cache = super::vault_cache::controls(ui, &catalog, &mut cache_minutes);
+            if show_cache {
+                cache_edits = super::vault_cache::controls(
+                    ui,
+                    &catalog,
+                    configured,
+                    cache_minutes,
+                    &mut self.vault_cache_draft,
+                );
+            }
             if let Some(job) = &manager.job {
                 job.show(ui, &catalog, "Bitwarden");
             }
             self.onepassword.show_progress(ui, &catalog);
             if let Some(running) = &self.vault_job {
-                running.job.show(
-                    ui,
-                    &catalog,
-                    match running.provider {
-                        VaultProvider::Bitwarden => "Bitwarden",
-                        VaultProvider::OnePassword => "1Password",
-                    },
-                );
+                running
+                    .job
+                    .show(ui, &catalog, running.kind.provider_label(running.provider));
             }
             if let Some(wizard) = manager.wizard.as_mut() {
                 action = wizard_body(ui, &catalog, wizard);
@@ -1994,10 +2155,12 @@ impl HostsApp {
                 action = Some(ManagerAction::Close);
             }
         });
-        self.apply_vault_cache_settings(cache_minutes, clear_cache);
+        self.apply_vault_cache_settings(cache_edits);
         if enabled != settings.enabled {
-            self.store.bitwarden.enabled = enabled;
-            self.save_bitwarden_settings();
+            self.save_bitwarden_settings(|store| {
+                store.bitwarden.enabled = enabled;
+                Ok(())
+            });
         }
         if let Some(act) = onepassword_action {
             self.onepassword_act(act);
@@ -2294,10 +2457,14 @@ fn account_tab(
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 );
-                if ui.button(catalog.text("copy_commands")).clicked() {
-                    ui.ctx().copy_text(commands);
-                    manager.message = Some((false, catalog.text("copied").to_owned()));
-                }
+                theme::copy_button(
+                    ui,
+                    catalog,
+                    "copy_commands",
+                    ui.make_persistent_id("copy_commands"),
+                    Some(&commands),
+                    false,
+                );
             });
     } else {
         ui.label(
@@ -2774,9 +2941,14 @@ fn terminal_handoff(
                     .desired_width(f32::INFINITY),
             );
             ui.horizontal(|ui| {
-                if ui.button(catalog.text("copy_commands")).clicked() {
-                    ui.ctx().copy_text(commands);
-                }
+                theme::copy_button(
+                    ui,
+                    catalog,
+                    "copy_commands",
+                    ui.make_persistent_id("copy_commands"),
+                    Some(&commands),
+                    false,
+                );
                 if ui
                     .add_enabled(
                         !busy,
@@ -2823,12 +2995,11 @@ fn wizard_body(ui: &mut egui::Ui, catalog: &Catalog, wizard: &mut Wizard) -> Opt
             ui.add(egui::Label::new(catalog.text("wizard_cli_hint")).wrap());
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut wizard.cli_path).desired_width(420.0));
-                if ui.button(catalog.text("wizard_browse_cli")).clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("bw", &["exe"])
-                        .pick_file()
+                if ui
+                    .add_enabled(!busy, egui::Button::new(catalog.text("wizard_browse_cli")))
+                    .clicked()
                 {
-                    wizard.cli_path = path.display().to_string();
+                    action = Some(ManagerAction::BrowseCli);
                 }
             });
             let ready = std::path::Path::new(wizard.cli_path.trim()).is_file();

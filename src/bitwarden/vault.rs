@@ -449,7 +449,7 @@ impl<R: CliRunner> Vault<R> {
             let session = self.require_session()?;
             BwInvocation::create_item(&self.exe, &self.profile, session, encode_item_json(&json))
         };
-        let output = self.run_ok(invocation).await?;
+        let output = self.run_item_write(invocation).await?;
         Ok(VaultItem::parse(output.stdout)?)
     }
 
@@ -469,7 +469,7 @@ impl<R: CliRunner> Vault<R> {
                 encode_item_json(&json),
             )
         };
-        let output = self.run_ok(invocation).await?;
+        let output = self.run_item_write(invocation).await?;
         Ok(VaultItem::parse(output.stdout)?)
     }
 
@@ -479,7 +479,7 @@ impl<R: CliRunner> Vault<R> {
             let session = self.require_session()?;
             BwInvocation::delete_item(&self.exe, &self.profile, session, id)
         };
-        self.run_ok(invocation).await.map(drop)
+        self.run_item_write(invocation).await.map(drop)
     }
 
     pub(crate) async fn restore_item(&mut self, id: Uuid) -> Result<(), VaultError> {
@@ -488,7 +488,14 @@ impl<R: CliRunner> Vault<R> {
             let session = self.require_session()?;
             BwInvocation::restore_item(&self.exe, &self.profile, session, id)
         };
-        self.run_ok(invocation).await.map(drop)
+        self.run_item_write(invocation).await.map(drop)
+    }
+
+    async fn run_item_write(&mut self, invocation: BwInvocation) -> Result<BwOutput, VaultError> {
+        let result = self.run_ok(invocation).await;
+        // The item may have changed even when the CLI failed to return its result.
+        let _ = crate::vault_hosts::cache::reset(crate::model::VaultProvider::Bitwarden);
+        result
     }
 
     /// Reads one Login item's password, refusing trashed items, other kinds,

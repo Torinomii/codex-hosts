@@ -368,7 +368,8 @@ fn local_kinds(host: &HostProfile) -> Vec<CredentialKind> {
 }
 
 /// The item a host becomes in a password manager; over `existing` when
-/// given. A password the host does not have leaves the item's alone.
+/// given. An absent credential keeps the item password. An explicit local
+/// no-password credential clears it on overwrite.
 fn item_write(
     provider: VaultProvider,
     profile: &HostProfile,
@@ -385,6 +386,7 @@ fn item_write(
         username: profile.username.trim().to_owned(),
         password: match password {
             Some(password) if !password.is_empty() => FieldEdit::Set(password.clone()),
+            Some(_) if existing.is_some() && !profile.is_vault_host() => FieldEdit::Clear,
             _ => FieldEdit::Keep,
         },
         description: profile.description.trim().to_owned(),
@@ -602,8 +604,7 @@ impl HostsApp {
         let stores = self.transfer_stores();
         let groups: Vec<HostGroup> = self
             .store
-            .hosts
-            .iter()
+            .served_hosts()
             .filter(|host| ids.contains(&host.id))
             .map(HostGroup::of)
             .collect();
@@ -637,8 +638,7 @@ impl HostsApp {
         let catalog = self.catalog.clone();
         let chosen: Vec<&HostProfile> = self
             .store
-            .hosts
-            .iter()
+            .served_hosts()
             .filter(|host| prompt.ids.contains(&host.id))
             .collect();
         let subject = match chosen.as_slice() {
@@ -794,11 +794,17 @@ impl HostsApp {
             self.set_status_key("busy");
             return;
         }
+        let ids: Vec<_> = self
+            .store
+            .served_hosts()
+            .filter(|host| prompt.ids.contains(&host.id))
+            .map(|host| host.id)
+            .collect();
         let request = TransferRequest::new(
             prompt.mode,
             prompt.target,
             prompt.on_conflict,
-            &prompt.ids,
+            &ids,
             &self.store.hosts,
         );
         if request.sources.is_empty() {
@@ -854,6 +860,7 @@ impl HostsApp {
             for host in &removed {
                 let _ = credentials::delete_host(host);
                 crate::ssh::invalidate_profile(host.id);
+                self.stop_host_tunnels(host.id);
                 self.test_operations.remove(&host.id);
                 self.test_states.remove(&host.id);
             }
@@ -1403,6 +1410,23 @@ mod tests {
             assert!(!result.done[0].overwrote);
         }
         assert!(vaults.saved.iter().all(|(_, over, _, _)| over.is_none()));
+    }
+
+    #[test]
+    fn overwriting_a_vault_item_with_local_no_password_clears_the_password() {
+        let source = HostProfile::new("local".into());
+        let existing = Existing::local(&source);
+        let empty = Zeroizing::new(String::new());
+        for provider in [VaultProvider::Bitwarden, VaultProvider::OnePassword] {
+            assert!(matches!(
+                item_write(provider, &source, Some(&empty), Some(&existing)).password,
+                FieldEdit::Clear
+            ));
+            assert!(matches!(
+                item_write(provider, &source, None, Some(&existing)).password,
+                FieldEdit::Keep
+            ));
+        }
     }
 
     #[test]

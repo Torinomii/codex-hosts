@@ -54,6 +54,8 @@ pub struct OperationLimits {
     /// Only the MCP server keeps sessions between calls; the GUI never
     /// retains, whatever the profile says.
     pub retain_sessions: bool,
+    /// Keep the transport alive for a long-lived channel, independent of retention.
+    pub(crate) keepalive: bool,
     /// The user approved this call's hosts as the dialog showed them. A vault
     /// host whose item then moves its endpoint or login fails with
     /// `APPROVAL_TARGET_CHANGED` instead of connecting somewhere unapproved.
@@ -210,7 +212,7 @@ struct ObservedHostKey {
 }
 
 #[derive(Clone)]
-struct ServerKeyObserver {
+pub(crate) struct ServerKeyObserver {
     observed: Arc<Mutex<Option<ObservedHostKey>>>,
 }
 
@@ -244,6 +246,7 @@ impl client::Handler for ServerKeyObserver {
 struct SessionKey {
     parent: Option<Box<SessionKey>>,
     probe_scope: Option<uuid::Uuid>,
+    tunnel_scope: Option<uuid::Uuid>,
     host_id: uuid::Uuid,
     address: String,
     port: u16,
@@ -280,6 +283,7 @@ impl SessionKey {
         Self {
             parent: parent.cloned().map(Box::new),
             probe_scope: vault_hosts::probe::scope(),
+            tunnel_scope: None,
             host_id: host.id,
             address: host.address.trim().to_owned(),
             port: host.port,
@@ -1000,10 +1004,8 @@ async fn execute_operation_async(
         Command::Su(launch) => Some(launch.user.clone()),
         _ => None,
     };
-    let chain = resolve_ssh_chain(profile, hosts)
-        .map_err(|_| RemoteFailure::new("INVALID_HOST_CHAIN", "The SSH host chain is invalid."))?;
     let (sessions, verified_host_keys, auth_key_fingerprints) =
-        connect_chain(&chain, limits).await?;
+        connect_chain(profile, hosts, limits).await?;
     let capture_budget = CaptureBudget::new(limits.output_bytes.unwrap_or(MAX_CAPTURE_BYTES));
     let result = run_with_optional_timeout(
         limits.command_timeout,
@@ -1084,10 +1086,8 @@ async fn execute_many_async(
     max_concurrency: usize,
     limits: OperationLimits,
 ) -> Result<RemoteManyResult, RemoteFailure> {
-    let chain = resolve_ssh_chain(profile, hosts)
-        .map_err(|_| RemoteFailure::new("INVALID_HOST_CHAIN", "The SSH host chain is invalid."))?;
     let (sessions, verified_host_keys, auth_key_fingerprints) =
-        connect_chain(&chain, limits).await?;
+        connect_chain(profile, hosts, limits).await?;
     let target = sessions
         .last()
         .ok_or_else(|| RemoteFailure::new("INVALID_HOST_CHAIN", "The SSH chain is empty."))?;
@@ -1219,8 +1219,49 @@ impl Drop for ChainLease {
             .filter(|(_, retention)| retention.is_none())
             .map(|(session, _)| Arc::clone(session))
             .collect::<Vec<_>>();
-        disconnect_sessions(pool.evict(&released));
+        let mut dropped = pool.evict(&released);
+        // Drop this lease's references before reaping sessions whose retention
+        // was revoked by `disconnect` while the call or tunnel was active.
+        self.hops.clear();
+        dropped.extend(pool.take_unretained());
+        disconnect_sessions(dropped);
     }
+}
+
+/// Holds the target and all of its jump hops for the lifetime of a channel.
+pub(crate) struct ConnectedChain {
+    target: Arc<PooledSession>,
+    _lease: ChainLease,
+    verified_host_keys: Vec<VerifiedHostKey>,
+}
+
+impl ConnectedChain {
+    pub(crate) fn target_handle(&self) -> &client::Handle<ServerKeyObserver> {
+        &self.target.handle
+    }
+
+    pub(crate) fn verified_host_keys(&self) -> &[VerifiedHostKey] {
+        &self.verified_host_keys
+    }
+}
+
+pub(crate) async fn open_chain(
+    host: &HostProfile,
+    hosts: &[HostProfile],
+    limits: OperationLimits,
+) -> Result<ConnectedChain, RemoteFailure> {
+    let (mut lease, verified_host_keys, _) = connect_chain(host, hosts, limits).await?;
+    let target = lease
+        .last()
+        .cloned()
+        .ok_or_else(|| RemoteFailure::new("INVALID_HOST_CHAIN", "The SSH chain is empty."))?;
+    // A channel opened by this caller never needs the vault login password.
+    lease.target_vault_password = None;
+    Ok(ConnectedChain {
+        target,
+        _lease: lease,
+        verified_host_keys,
+    })
 }
 
 /// Connects (or reuses) every hop of the chain. A hop is retained only when it
@@ -1229,9 +1270,26 @@ impl Drop for ChainLease {
 /// is per-call, and a per-call jump makes everything behind it per-call, since
 /// a kept tunnel would let later calls skip that hop's authentication.
 async fn connect_chain(
-    chain: &[&HostProfile],
+    host: &HostProfile,
+    hosts: &[HostProfile],
     limits: OperationLimits,
 ) -> Result<(ChainLease, Vec<VerifiedHostKey>, Vec<Option<String>>), RemoteFailure> {
+    let audit = crate::logging::Span::new("ssh", "open_chain", Some(&host.alias));
+    let audit_metrics = |hops, reused| {
+        serde_json::json!({
+            "pool_reused": reused > 0, "reused_hops": reused, "hops": hops,
+            "auth_method": host.ssh_auth.stable_name(),
+        })
+    };
+    let Ok(chain) = resolve_ssh_chain(host, hosts) else {
+        let outcome = Err(RemoteFailure::new(
+            "INVALID_HOST_CHAIN",
+            "The SSH host chain is invalid.",
+        ));
+        audit.finish(&outcome, || audit_metrics(0, 0));
+        return outcome;
+    };
+    let mut reused = 0;
     let mut sessions = ChainLease {
         hops: Vec::with_capacity(chain.len()),
         batch_scope: limits.batch_scope,
@@ -1239,6 +1297,7 @@ async fn connect_chain(
     };
     let mut verified_host_keys = Vec::with_capacity(chain.len());
     let mut auth_key_fingerprints = Vec::with_capacity(chain.len());
+    let tunnel_scope = limits.keepalive.then(uuid::Uuid::new_v4);
 
     for (index, host) in chain.iter().enumerate() {
         let retention = if limits.retain_sessions {
@@ -1247,14 +1306,41 @@ async fn connect_chain(
             None
         };
         let parent = sessions.last().cloned();
-        let (session, vault_password) =
-            pooled_connection(host, parent.as_ref(), limits, retention).await?;
+        let hop_audit = crate::logging::Span::new("ssh", "connect_hop", Some(&host.alias));
+        let mut timings = HopTimings::default();
+        let outcome = pooled_connection(
+            host,
+            parent.as_ref(),
+            limits,
+            retention,
+            tunnel_scope,
+            &mut timings,
+        )
+        .await;
+        reused += usize::from(timings.pool_reused);
+        hop_audit.finish(&outcome, || {
+            serde_json::json!({
+                "pool_reused": timings.pool_reused, "hops": index + 1,
+                "auth_method": host.ssh_auth.stable_name(), "tcp_ms": timings.tcp,
+                "handshake_ms": timings.handshake, "auth_ms": timings.auth,
+            })
+        });
+        let (session, vault_password) = match outcome {
+            Ok(connected) => connected,
+            Err(error) => {
+                let outcome = Err(error);
+                audit.finish(&outcome, || audit_metrics(chain.len(), reused));
+                return outcome;
+            }
+        };
         sessions.target_vault_password = vault_password;
         verified_host_keys.push(session.verified_host_key.clone());
         auth_key_fingerprints.push(session.auth_key_fingerprint.clone());
         sessions.hops.push((session, retention));
     }
-    Ok((sessions, verified_host_keys, auth_key_fingerprints))
+    let outcome = Ok((sessions, verified_host_keys, auth_key_fingerprints));
+    audit.finish(&outcome, || audit_metrics(chain.len(), reused));
+    outcome
 }
 
 async fn pooled_connection(
@@ -1262,6 +1348,8 @@ async fn pooled_connection(
     parent: Option<&Arc<PooledSession>>,
     limits: OperationLimits,
     retention: Option<Retention>,
+    tunnel_scope: Option<uuid::Uuid>,
+    timings: &mut HopTimings,
 ) -> Result<(Arc<PooledSession>, Option<zeroize::Zeroizing<String>>), RemoteFailure> {
     // A vault-backed host is admitted before the pool is consulted: the item
     // is read afresh (synced per the configured window), so the key and the
@@ -1288,15 +1376,29 @@ async fn pooled_connection(
     } else {
         host
     };
-    let key = SessionKey::new(host, parent.map(|session| &session.key), admission.as_ref());
-    if let Some(session) = session_pool().ready(&key, limits.batch_scope, retention)? {
-        return Ok((session, vault_password));
-    }
-    let connection_lock = session_pool().connection_lock(&key);
-    let _guard = connection_lock.lock().await;
-    if let Some(session) = session_pool().ready(&key, limits.batch_scope, retention)? {
-        return Ok((session, vault_password));
-    }
+    let mut key = SessionKey::new(host, parent.map(|session| &session.key), admission.as_ref());
+    // A per-call tunnel holds its chain beyond the originating call. Isolate
+    // those hops so another call can neither reuse nor release their sessions.
+    key.tunnel_scope = tunnel_scope.filter(|_| retention.is_none());
+    let connection_lock = if key.tunnel_scope.is_none() {
+        if let Some(session) = session_pool().ready(&key, limits.batch_scope, retention)? {
+            timings.pool_reused = true;
+            return Ok((session, vault_password));
+        }
+        Some(session_pool().connection_lock(&key))
+    } else {
+        None
+    };
+    let _guard = if let Some(lock) = &connection_lock {
+        let guard = lock.lock().await;
+        if let Some(session) = session_pool().ready(&key, limits.batch_scope, retention)? {
+            timings.pool_reused = true;
+            return Ok((session, vault_password));
+        }
+        Some(guard)
+    } else {
+        None
+    };
 
     let pool = Arc::clone(session_pool());
     let (evicted, reservation) = pool.begin_connection()?;
@@ -1313,6 +1415,7 @@ async fn pooled_connection(
         limits,
         retention,
         vault_login.take(),
+        timings,
     )
     .await;
     if let Err(error) = &connected {
@@ -1332,6 +1435,22 @@ async fn pooled_connection(
     result.map(|session| (session, vault_password))
 }
 
+#[derive(Default)]
+struct HopTimings {
+    pool_reused: bool,
+    tcp: Option<u64>,
+    handshake: Option<u64>,
+    auth: Option<u64>,
+}
+
+fn stage_start() -> Option<Instant> {
+    crate::logging::is_enabled().then(Instant::now)
+}
+
+fn stage_ms(start: Option<Instant>) -> Option<u64> {
+    start.map(|start| crate::logging::ms(start.elapsed()))
+}
+
 async fn connect_one(
     host: &HostProfile,
     parent: Option<&Arc<PooledSession>>,
@@ -1339,29 +1458,33 @@ async fn connect_one(
     limits: OperationLimits,
     retention: Option<Retention>,
     vault_login: Option<vault_hosts::VaultLogin>,
+    timings: &mut HopTimings,
 ) -> Result<Arc<PooledSession>, RemoteFailure> {
     // A retained session must survive quiet stretches between calls, so the
     // link is watched with keepalives instead of the first call's command timeout.
-    let config = Arc::new(if retention.is_some() || limits.batch_scope.is_some() {
-        client::Config {
-            inactivity_timeout: None,
-            keepalive_interval: Some(host.advanced.keepalive()),
-            keepalive_max: RETAINED_KEEPALIVE_MAX,
-            nodelay: true,
-            ..Default::default()
-        }
-    } else {
-        client::Config {
-            inactivity_timeout: limits.command_timeout,
-            nodelay: true,
-            ..Default::default()
-        }
-    });
+    let config = Arc::new(
+        if retention.is_some() || limits.batch_scope.is_some() || limits.keepalive {
+            client::Config {
+                inactivity_timeout: None,
+                keepalive_interval: Some(host.advanced.keepalive()),
+                keepalive_max: RETAINED_KEEPALIVE_MAX,
+                nodelay: true,
+                ..Default::default()
+            }
+        } else {
+            client::Config {
+                inactivity_timeout: limits.command_timeout,
+                nodelay: true,
+                ..Default::default()
+            }
+        },
+    );
     let observed = Arc::new(Mutex::new(None));
     let observer = ServerKeyObserver {
         observed: Arc::clone(&observed),
     };
     let mut session = if let Some(parent) = parent {
+        let start = stage_start();
         let channel = run_with_optional_timeout(
             limits.connect_timeout,
             "CONNECT_TIMEOUT",
@@ -1379,8 +1502,11 @@ async fn connect_one(
                     .map_err(|error| RemoteFailure::new("JUMP_CHANNEL_FAILED", error.to_string()))
             },
         )
-        .await?;
-        run_with_optional_timeout(
+        .await;
+        timings.tcp = stage_ms(start);
+        let channel = channel?;
+        let start = stage_start();
+        let handshake = run_with_optional_timeout(
             limits.connect_timeout,
             "CONNECT_TIMEOUT",
             "The SSH handshake through the jump host timed out.",
@@ -1390,8 +1516,11 @@ async fn connect_one(
                     .map_err(|error| RemoteFailure::new("HANDSHAKE_FAILED", error.to_string()))
             },
         )
-        .await?
+        .await;
+        timings.handshake = stage_ms(start);
+        handshake?
     } else {
+        let start = stage_start();
         let stream = run_with_optional_timeout(
             limits.connect_timeout,
             "CONNECT_TIMEOUT",
@@ -1402,9 +1531,12 @@ async fn connect_one(
                     .map_err(|error| RemoteFailure::new("CONNECT_FAILED", error.to_string()))
             },
         )
-        .await?;
+        .await;
+        timings.tcp = stage_ms(start);
+        let stream = stream?;
         let _ = stream.set_nodelay(true);
-        run_with_optional_timeout(
+        let start = stage_start();
+        let handshake = run_with_optional_timeout(
             limits.connect_timeout,
             "CONNECT_TIMEOUT",
             "The SSH handshake timed out.",
@@ -1414,7 +1546,9 @@ async fn connect_one(
                     .map_err(|error| RemoteFailure::new("HANDSHAKE_FAILED", error.to_string()))
             },
         )
-        .await?
+        .await;
+        timings.handshake = stage_ms(start);
+        handshake?
     };
 
     let detected = observed
@@ -1431,6 +1565,7 @@ async fn connect_one(
         return Err(RemoteFailure::host_key(host, detected));
     }
 
+    let start = stage_start();
     let auth_key_fingerprint = run_with_optional_timeout(
         if host_may_require_interaction(host) {
             vault_hosts::probe::auth_timeout().or(limits.connect_timeout)
@@ -1441,7 +1576,9 @@ async fn connect_one(
         "SSH authentication timed out.",
         authenticate(&mut session, host, vault_login),
     )
-    .await?;
+    .await;
+    timings.auth = stage_ms(start);
+    let auth_key_fingerprint = auth_key_fingerprint?;
     let mut chain_ids = parent
         .map(|session| session.chain_ids.clone())
         .unwrap_or_default();

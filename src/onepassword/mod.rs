@@ -138,7 +138,6 @@ impl<R: OpRunner> Op<R> {
     /// Writes the host into its item, or creates the item. An existing item
     /// whose version is not the one the editor read is left alone.
     pub(crate) async fn save(&self, write: &HostWrite) -> Result<OpItem, WriteFailure> {
-        cache::clear();
         let (account, vault) = (&self.account.account_id, &self.account.vault_id);
         let mut codex = write.codex_fields();
         let section: Vec<(&str, String)> = [DESCRIPTION_FIELD, TAGS_FIELD]
@@ -158,7 +157,6 @@ impl<R: OpRunner> Op<R> {
                 let json = cli::new_item_json(&fields);
                 self.run(|| OpCall::item_create(account, vault, json.clone()))
                     .await
-                    .map_err(|error| failure(error, alias))?
             }
             Some(item_id) => {
                 let current = self
@@ -174,21 +172,22 @@ impl<R: OpRunner> Op<R> {
                     .map_err(|error| failure(error, alias))?;
                 self.run(|| OpCall::item_edit(account, vault, item_id, json.clone()))
                     .await
-                    .map_err(|error| failure(error, alias))?
             }
         };
+        let _ = vault_hosts::cache::reset(crate::model::VaultProvider::OnePassword);
+        let stdout = stdout.map_err(|error| failure(error, alias))?;
         cli::parse_item(stdout).map_err(|error| failure(error, alias).into())
     }
 
     /// Moves the item to the 1Password archive; an item already gone is
     /// fine.
     pub(crate) async fn archive(&self, item_id: &str) -> Result<(), OpError> {
-        cache::clear();
         let (account, vault) = (&self.account.account_id, &self.account.vault_id);
-        match self
+        let result = self
             .run(|| OpCall::item_archive(account, vault, item_id))
-            .await
-        {
+            .await;
+        let _ = vault_hosts::cache::reset(crate::model::VaultProvider::OnePassword);
+        match result {
             Ok(_) | Err(OpError::ItemMissing) => Ok(()),
             Err(error) => Err(error),
         }
@@ -215,18 +214,26 @@ async fn save_with<R: OpRunner>(
 /// The host items of the configured vault, as their list entries describe
 /// them (no description or tags, nothing secret).
 pub(crate) async fn list_hosts() -> Result<Vec<(ItemKey, HostFacts)>, RemoteFailure> {
-    let _turn = CLI_GATE.lock().await;
-    let op = Op::from_settings(&settings()?)?;
-    let items = op.list_items().await.map_err(|error| failure(error, ""))?;
-    Ok(items
-        .iter()
-        .filter(|item| item.vault.id == op.account.vault_id)
-        .filter_map(|item| {
-            listed_facts(item, None)
-                .ok()
-                .map(|facts| (op.item_key(&item.id), facts))
-        })
-        .collect())
+    let audit = crate::logging::Span::new("vault", "vault_refresh", None);
+    let outcome = async {
+        let _turn = CLI_GATE.lock().await;
+        let op = Op::from_settings(&settings()?)?;
+        let items = op.list_items().await.map_err(|error| failure(error, ""))?;
+        Ok(items
+            .iter()
+            .filter(|item| item.vault.id == op.account.vault_id)
+            .filter_map(|item| {
+                listed_facts(item, None)
+                    .ok()
+                    .map(|facts| (op.item_key(&item.id), facts))
+            })
+            .collect())
+    }
+    .await;
+    audit.finish(&outcome, || {
+        vault_hosts::audit_metrics(VaultProvider::OnePassword, false)
+    });
+    outcome
 }
 
 /// Archives the item behind a 1Password host.
@@ -460,28 +467,38 @@ async fn read_item<R: OpRunner>(op: &Op<R>, host: &HostProfile) -> Result<OpItem
 /// mirror, so the connection uses the endpoint, account and password the
 /// vault holds now.
 pub(crate) async fn admit(host: &HostProfile) -> Result<AdmittedLogin, RemoteFailure> {
-    let _turn = CLI_GATE.lock().await;
-    let op = Op::from_settings(&settings()?)?;
-    let (read, fresh) = cache::read(&op, host).await?;
-    let refreshed = match vault_hosts::persist_refreshed(&read.key, &read.facts) {
-        Ok(Some(stored)) => stored,
-        _ => {
-            let mut copy = host.clone();
-            vault_hosts::apply(&read.facts, &read.key, &mut copy);
-            copy
+    let audit = crate::logging::Span::new("vault", "vault_read", Some(&host.alias));
+    let mut cache_hit = false;
+    let outcome = async {
+        let _turn = CLI_GATE.lock().await;
+        let op = Op::from_settings(&settings()?)?;
+        let (read, fresh) = cache::read(&op, host).await?;
+        cache_hit = !fresh;
+        let refreshed = match vault_hosts::persist_refreshed(&read.key, &read.facts) {
+            Ok(Some(stored)) => stored,
+            _ => {
+                let mut copy = host.clone();
+                vault_hosts::apply(&read.facts, &read.key, &mut copy);
+                copy
+            }
+        };
+        if fresh {
+            cache::remember(&op, &read)?;
         }
-    };
-    if fresh {
-        cache::remember(&op, &read)?;
+        Ok(AdmittedLogin {
+            host: refreshed,
+            admission: Admission::OnePassword {
+                item_id: read.key.id,
+                revision: read.facts.revision,
+            },
+            login: VaultLogin::OnePassword(read.password),
+        })
     }
-    Ok(AdmittedLogin {
-        host: refreshed,
-        admission: Admission::OnePassword {
-            item_id: read.key.id,
-            revision: read.facts.revision,
-        },
-        login: VaultLogin::OnePassword(read.password),
-    })
+    .await;
+    audit.finish(&outcome, || {
+        vault_hosts::audit_metrics(VaultProvider::OnePassword, cache_hit)
+    });
+    outcome
 }
 
 /// Reads the login password of a 1Password host from its item; the item's
@@ -502,22 +519,31 @@ pub(crate) async fn resolve_login_password(
 pub(crate) async fn login_password(
     host: &HostProfile,
 ) -> Result<Option<Zeroizing<String>>, RemoteFailure> {
-    let _turn = CLI_GATE.lock().await;
-    let op = Op::from_settings(&settings()?)?;
-    let (read, fresh) = cache::read(&op, host).await?;
-    if read.facts.username != host.username.trim() {
-        return Err(RemoteFailure::new(
-            "ONEPASSWORD_ITEM_MISMATCH",
-            format!(
-                "The 1Password item behind {} now names another user; use the host again so it is refreshed.",
-                host.alias
-            ),
-        ));
-    }
-    if fresh {
-        cache::remember(&op, &read)?;
-    }
-    Ok(read.password.filter(|password| !password.is_empty()))
+    let audit = crate::logging::Span::new("vault", "vault_read", Some(&host.alias));
+    let mut cache_hit = false;
+    let outcome = async {
+        let _turn = CLI_GATE.lock().await;
+        let op = Op::from_settings(&settings()?)?;
+        let (read, fresh) = cache::read(&op, host).await?;
+        cache_hit = !fresh;
+        if read.facts.username != host.username.trim() {
+            return Err(RemoteFailure::new(
+                "ONEPASSWORD_ITEM_MISMATCH",
+                format!(
+                    "The 1Password item behind {} now names another user; use the host again so it is refreshed.",
+                    host.alias
+                ),
+            ));
+        }
+        if fresh {
+            cache::remember(&op, &read)?;
+        }
+        Ok(read.password.filter(|password| !password.is_empty()))
+    }.await;
+    audit.finish(&outcome, || {
+        vault_hosts::audit_metrics(VaultProvider::OnePassword, cache_hit)
+    });
+    outcome
 }
 
 /// Lists the vault and mirrors it into the store (saved when something
@@ -526,20 +552,28 @@ pub(crate) async fn login_password(
 pub(crate) async fn refresh_store<R: OpRunner>(
     op: &Op<R>,
 ) -> Result<(Reconciled, Vec<OpItemSummary>), RemoteFailure> {
-    let items = op
-        .list_items()
-        .await
-        .map_err(|error| failure(error, &op.account.vault_name))?;
-    let _write = crate::storage::write_lock();
-    let mut store = HostStore::load()
-        .map_err(|error| RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string()))?;
-    let result = reconcile(op, &mut store, &items);
-    if result.changed {
-        store
-            .save()
+    let audit = crate::logging::Span::new("vault", "vault_refresh", None);
+    let outcome = async {
+        let items = op
+            .list_items()
+            .await
+            .map_err(|error| failure(error, &op.account.vault_name))?;
+        let _write = crate::storage::write_lock();
+        let mut store = HostStore::load()
             .map_err(|error| RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string()))?;
+        let result = reconcile(op, &mut store, &items);
+        if result.changed {
+            store.save().map_err(|error| {
+                RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string())
+            })?;
+        }
+        Ok((result, items))
     }
-    Ok((result, items))
+    .await;
+    audit.finish(&outcome, || {
+        vault_hosts::audit_metrics(VaultProvider::OnePassword, false)
+    });
+    outcome
 }
 
 /// Mirrors the vault before an alias lookup fails, so a host created in

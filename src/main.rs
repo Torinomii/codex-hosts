@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod activity;
 mod approval;
 mod approval_ui;
 mod bitwarden;
@@ -8,9 +9,11 @@ mod credentials;
 mod fido;
 mod i18n;
 mod import;
+mod logging;
 mod mcp;
 mod model;
 mod onepassword;
+mod sftp;
 mod ssh;
 mod storage;
 mod su;
@@ -19,6 +22,7 @@ mod telnet;
 mod temporary_secrets;
 mod tool;
 mod tray;
+mod tunnel;
 mod ui;
 mod vault_hosts;
 
@@ -28,34 +32,44 @@ use eframe::egui;
 use model::{Prefill, Protocol, SshAuth};
 
 fn main() {
-    match parse_args(std::env::args().skip(1).collect()) {
-        Ok(LaunchMode::Gui(options)) => launch_gui(*options),
+    let exit_code = match parse_args(std::env::args().skip(1).collect()) {
+        Ok(LaunchMode::Gui(options)) => {
+            logging::init(if options.codex_edit { "editor" } else { "gui" });
+            launch_gui(*options)
+        }
         Ok(LaunchMode::TemporarySecrets(session)) => {
             let _ = session;
+            logging::init("gui");
             launch_gui(ui::LaunchOptions {
                 show_temporary: true,
                 ..Default::default()
-            });
+            })
         }
-        Ok(LaunchMode::Mcp) => std::process::exit(mcp::run()),
+        Ok(LaunchMode::Mcp) => {
+            logging::init("mcp");
+            mcp::run()
+        }
         Ok(LaunchMode::Version) => {
             println!("codex-hosts {}", env!("CARGO_PKG_VERSION"));
+            return;
         }
         Err(error) => {
             eprintln!("codex-hosts: {error}");
             std::process::exit(2)
         }
-    }
+    };
+    logging::shutdown(exit_code);
+    std::process::exit(exit_code);
 }
 
-fn launch_gui(options: ui::LaunchOptions) {
+fn launch_gui(options: ui::LaunchOptions) -> i32 {
     let restore = if options.codex_edit {
         Ok(false)
     } else {
         temporary_secrets::restore_existing(options.show_temporary)
     };
     if matches!(restore, Ok(true)) {
-        return;
+        return 0;
     }
     let preferred_locale = storage::HostStore::load_recovering()
         .ok()
@@ -67,7 +81,7 @@ fn launch_gui(options: ui::LaunchOptions) {
             .set_title(&title)
             .set_description(catalog.text("temp_incompatible_holder"))
             .show();
-        return;
+        return 1;
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
         .expect("embedded application icon is valid");
@@ -79,14 +93,17 @@ fn launch_gui(options: ui::LaunchOptions) {
             .with_min_inner_size([820.0, 620.0]),
         ..Default::default()
     };
-    let _ = eframe::run_native(
-        "Codex Hosts",
-        native_options,
-        Box::new(move |creation_context| {
-            tray::use_embedded_window_icon(creation_context);
-            Ok(Box::new(ui::HostsApp::new(creation_context, options)?))
-        }),
-    );
+    i32::from(
+        eframe::run_native(
+            "Codex Hosts",
+            native_options,
+            Box::new(move |creation_context| {
+                tray::use_embedded_window_icon(creation_context);
+                Ok(Box::new(ui::HostsApp::new(creation_context, options)?))
+            }),
+        )
+        .is_err(),
+    )
 }
 
 enum LaunchMode {

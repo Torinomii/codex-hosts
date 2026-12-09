@@ -1,32 +1,29 @@
 # Hardware keys and SSH Agents
 
-Read this when a host authenticates with a `*_sk` FIDO handle or through an Agent, when a FIDO SSH credential must be created or recovered, or when a `FIDO_*`, `SSH_AGENT_*`, `AUTH_FAILED`, or `PRIVATE_KEY_LOAD_FAILED` failure needs advice.
+## Three key routes
 
-## Three routes
-
-| route | profile | who signs | discovery |
+| Route | Profile `auth` / `ssh_auth` | Signer | Discovery tool |
 |---|---|---|---|
-| OpenSSH key file | `private_key` with a regular key path | codex-hosts reads the file; an encrypted file needs its passphrase in the masked field | none |
-| Direct FIDO handle | `private_key` with a `*_sk` handle path | the connected hardware key through the Windows OpenSSH FIDO component (`ssh-sk-helper.exe`); no Agent, Pageant, vendor software, or service | `fido_identities` |
-| SSH Agent / Pageant | `ssh_agent`, optionally `agent_key_fingerprint` | a separately running Windows OpenSSH Agent or Pageant | `agent_identities` |
+| OpenSSH key file | `private-key` / `private_key` | codex-hosts reads key file (optional passphrase in app) | none |
+| Direct FIDO handle (`*_sk`) | `private-key` / `private_key` | Hardware key via Windows `ssh-sk-helper.exe` (no Agent or vendor tool) | `fido_identities` |
+| SSH Agent / Pageant | `ssh-agent` / `ssh_agent` (+ optional `agent_key_fingerprint`) | Running Windows OpenSSH Agent or Pageant | `agent_identities` |
 
-- `fido_identities` scans saved handle files and reports `helper_available`; it does not prove the hardware is connected. Save a returned `path` as a `private_key` host.
-- `agent_identities` lists only identities a running Agent or Pageant already exposes, at most 32. Select one by SHA-256 fingerprint and save it as `ssh_agent`; an empty fingerprint tries the exposed identities in order.
-- Windows or Google passkeys are not SSH identities. Without an SSH handle, the user creates one in the GUI: the editor's **Create / recover FIDO SSH…** button opens the **FIDO SSH credential** dialog. Its recoverable option stores the credential on the key, recoverable on another supported computer through two Windows Security prompts; its compatible option writes a handle file that cannot be recovered if lost. Neither makes the hardware private key portable.
-- Credentials this app creates are ECDSA-SK (what the built-in Windows WebAuthn provider supports); existing ECDSA-SK and Ed25519-SK files keep working. Never silently fall back to a different Agent key.
-- Creating a credential grants no server access: the user must authorize its public key (the dialog's **Copy public key for server authorization**) on every intended server before testing.
+- `fido_identities` scans saved `*_sk` handle files and reports `helper_available` (does not prove the hardware key is plugged in). Save a returned `path` as `private-key`. If no SSH FIDO handle exists, the user can create or recover one in the host editor's FIDO dialog and authorize its public key on each server (Windows/Google passkeys are not SSH identities).
+- `agent_identities` lists up to 32 keys exposed by a running Agent/Pageant. Save a chosen SHA-256 `agent_key_fingerprint` as `ssh-agent` (omitting it tries exposed keys in order; never silently switch away from a pinned fingerprint).
 
-## Prompts
+## Prompts & sessions
 
-- Direct FIDO and Agent signing each expect a touch or PIN. Only one authentication prompt runs at a time across processes; authenticated channels then run concurrently.
-- Unless the host keeps its session, every call authenticates again: group short commands with `exec_many` and give `connect_timeout_ms` room for the prompt. On a host that keeps its session, `probe` it once at the start so the touch comes when the user expects it.
-- To avoid touches entirely, the user can create the credential with OpenSSH's `no-touch-required` option and mark the key the same way in the server's `authorized_keys`; that is a key-level choice outside this app.
-- The hardware private key never leaves the device; Agent forwarding stays disabled.
+- Direct FIDO and Agent signing may require a physical touch or Windows Security PIN. Signing prompts serialize across processes (one prompt at a time); authenticated channels run concurrently.
+- On per-call hosts, bundle short commands with `exec_many` and leave `connect_timeout_ms` headroom for user touch/PIN. On retained-session hosts, `probe` once up front so the touch happens predictably.
+- Hardware private keys stay on device; Agent forwarding is always disabled.
 
-## Failures
+## Failure guidance
 
-- `PRIVATE_KEY_LOAD_FAILED`: the path is unreadable, the file is not an OpenSSH key or handle, or an encrypted file lacks its passphrase. Open the alias to fix the path or enter the file passphrase. A hardware PIN never goes in the passphrase field, only in the FIDO dialog or the Windows Security prompt.
-- `AUTH_FAILED` on a key file: the server rejected its public key; authorize it or select another file.
-- `FIDO_KEY_INVALID`: the file is not an `ecdsa-sk` or `ed25519-sk` handle. `FIDO_SIGNING_FAILED`: the Windows FIDO component is missing, or the device, PIN, or touch failed (the message says which). `FIDO_AUTH_REJECTED`: the server has not authorized the FIDO public key. For direct handles, do not suggest YubiKey Manager or enabling an Agent.
-- `SSH_AGENT_UNAVAILABLE`, `SSH_AGENT_NO_KEYS`, `SSH_AGENT_KEY_NOT_FOUND`: report the Agent or Pageant state and let the user start or load their existing Agent; never start, enable, or persist an Agent service, and keep the selected fingerprint. `SSH_AGENT_SIGNING_REJECTED`: the Agent refused to sign. `SSH_AGENT_AUTH_REJECTED`: the server accepted none of the exposed identities. None of these apply to direct handles.
-- `HARDWARE_AUTH_LOCK_FAILED`: the cross-process prompt lock was unavailable; report it instead of retrying in a loop.
+- `PRIVATE_KEY_LOAD_FAILED`: unreadable path, invalid OpenSSH key/handle, or missing file passphrase. Open the editor for that alias (never put a hardware PIN in the file passphrase field).
+- `AUTH_FAILED` (key file): server rejected the public key; authorize it on the server or pick another key.
+- `FIDO_KEY_INVALID`: file is not an `ecdsa-sk` or `ed25519-sk` handle.
+- `FIDO_SIGNING_FAILED`: missing Windows FIDO helper, or device/PIN/touch failed (see error message). Do not suggest enabling SSH Agent or third-party vendor managers for direct handles.
+- `FIDO_AUTH_REJECTED`: server has not authorized the FIDO public key.
+- `SSH_AGENT_UNAVAILABLE`, `SSH_AGENT_NO_KEYS`, `SSH_AGENT_KEY_NOT_FOUND`: report Agent/Pageant state so the user can start or load keys; never start/enable an Agent service or clear the selected fingerprint.
+- `SSH_AGENT_AUTH_FAILED`, `SSH_AGENT_SIGNING_REJECTED`, `SSH_AGENT_AUTH_REJECTED`, `SSH_AGENT_TIMEOUT` (> 5 s discovery): report exact failure and let the user inspect Agent state or server `authorized_keys`.
+- `HARDWARE_AUTH_LOCK_FAILED`: cross-process prompt lock unavailable; report instead of tight-retrying.

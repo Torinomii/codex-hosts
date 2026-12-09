@@ -120,7 +120,36 @@ impl HostsApp {
                         .temporary
                         .as_ref()
                         .is_some_and(|secrets| secrets.visible);
-                self.version.show(ui, &self.catalog, notify);
+                let version_was_open = self.version.open;
+                self.version.show(
+                    ui,
+                    &self.catalog,
+                    notify && !self.activity.open && !self.logging_panel.open,
+                );
+                if !version_was_open && self.version.open {
+                    self.activity.open = false;
+                    self.logging_panel.open = false;
+                }
+                if !self.launch.codex_edit
+                    && let Some(secrets) = &mut self.temporary
+                {
+                    self.activity.show(ui, &self.catalog, secrets);
+                    if self.activity.open {
+                        self.version.open = false;
+                        self.logging_panel.open = false;
+                    }
+                }
+                if !self.launch.codex_edit {
+                    if let Some(enabled) =
+                        self.logging_panel.show(ui, &self.catalog, self.batch_mode)
+                    {
+                        self.toggle_logging(enabled);
+                    }
+                    if self.logging_panel.open {
+                        self.activity.open = false;
+                        self.version.open = false;
+                    }
+                }
                 let summary = if self.testing_all {
                     let running = self.test_operations.len();
                     self.catalog.format(

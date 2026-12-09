@@ -1,49 +1,41 @@
-# Approval and authorization dialogs
+# Approval dialogs
 
-Read this when an SSH call awaits app authorization, a temporary-secret run is pending, or approval fails. These dialogs require the user's decision: explain the requested operation, but do not approve your own request, turn approval off, or switch tools/accounts to bypass a denial.
+App approval dialogs require the user's decision. Explain what needs review and wait; never approve your own request, disable approval, resubmit automatically, or switch tools/accounts to bypass a denial.
 
-## Keep the controls distinct
+## Separate controls
 
-| Control | Default and owner | What it authorizes |
+| Control | Default & owner | Authorizes |
 |---|---|---|
-| Codex/client tool approval | Client configuration | The client invoking a tool; separate from the app's dialog |
-| **Approve each Codex call** / `require_call_approval` | Off; user changes it in the host's Advanced settings | One complete SSH tool call, including its listed hosts and commands |
-| **Allow saved passwords for sudo** / **Allow saved passwords for su** | Off; independently confirmed in the host editor | Use of saved account passwords for that mechanism, not remote execution permission |
-| Temporary field **Call approval** / `requires_approval` | Inherits the window-wide setting (initially on). The user can override individual fields in the app. | One local run that references this field |
-| Host-key trust and remote sudoers/PAM policy | User-confirmed pin and remote host policy | Which host is trusted, and whether native authentication/execution is allowed |
+| Client tool approval | Client config | Calling an MCP tool (independent of app dialogs) |
+| Host `require_call_approval` | Off; user edits in host Advanced settings | One complete SSH/SFTP/tunnel call before connecting |
+| Host `sudo_enabled` / `su_enabled` | Off; independent host Advanced settings | Supplying saved account passwords (not remote sudoers/PAM policy) |
+| Temporary field `requires_approval` | Inherits window default (initially on); user changes in app | One local `temporary_secrets_run` referencing that field |
 
-An app approval does not supply a password, trust a host key, or override sudoers/PAM. A saved password, a successful prior call, or a retained SSH connection does not authorize the next call. Passwordless sudo/su can work with password supply off but still requires call approval if that separate policy is enabled.
+None of these substitute for another: call approval never supplies a password, trusts a host key, or overrides sudoers/PAM; retained SSH sessions and prior approvals never carry over to a later call.
 
-## SSH calls
+## SSH, SFTP & tunnel approvals
 
-- `list_hosts` exposes `require_call_approval` for SSH hosts. If any execution target or SSH jump host requires it, the entire call is reviewed before connecting. This includes `probe`, `batch_probe`, `exec`, `exec_stdin`, `exec_many`, `batch_exec`, `exec_sudo`, and `exec_su`; a mixed batch can also show Telnet execution targets in the same review.
-- Review covers the exact hosts, commands and inputs in that call, from launch to completion. For sudo/su it shows the selected execution user; this is not necessarily the password's authentication account. It is whole-call approval, not separate authorization of each script-internal command.
-- While the dialog waits, the original tool call remains pending. Tell the user which operation needs review and wait; do not submit it again or open an unrelated host editor to approve it. The app may appear behind the client; point the user to its taskbar window if needed.
-- The blue overview has red **Allow all** and white **Reject all** buttons for the frozen batch currently displayed. Later arrivals are not included; the user selects **View next batch**. Do not ask for blanket approval of unrelated calls.
-- Clicking a command or **View full details** opens the full call: execution targets and jump hosts are distinct; commands and stdin retain their exact text. Long text is paged with **Copy full text**, not silently truncated. Detail buttons decide that entire call, not only the clicked command.
-- **Back** or Escape in details returns to the overview without deciding. Escape in the overview rejects only the displayed batch, not later arrivals. Clicking outside the modal does not approve anything. View transitions briefly disable actions to avoid carrying a click to a new request.
-- When the call reads a Bitwarden host and the vault is locked, the same dialog asks for the master password and its button reads **Unlock and allow all** (or **Unlock and allow this call**). The calls are allowed only after the vault opens; a wrong password keeps them waiting with the reason shown. Without call approval, the app shows its own unlock prompt instead.
-- When the call reads a 1Password host, the 1Password app may ask the user to allow codex-hosts after the call is allowed; that prompt belongs to 1Password, and declining it fails the call with `ONEPASSWORD_LOCKED`.
-- Waiting requests expire after five minutes; the queue holds at most 16 review records. Decisions are single-use and never carried to another call. Cancellation removes the pending request; expiry/cancellation invalidates open details. Feedback saying Allowed/Rejected is an authorization decision, not an execution result.
+- **Scope**: if `require_call_approval:true` on any execution target or SSH jump hop, one GUI review runs before connecting for **all 15 remote SSH operations**: `probe`, `batch_probe`, `exec`, `exec_stdin`, `exec_many`, `batch_exec`, `exec_sudo`, `exec_su`, `upload_file`, `download_file`, `upload_dir`, `download_dir`, `sftp_stat`, `sftp_list`, and `tunnel_start` (mixed batches include their Telnet targets in the same review).
+- **What is reviewed**: exact targets, jump hops, commands, exact `stdin`, `exec_sudo`/`exec_su` execution `user`, SFTP operation/paths/flags, or `ssh -L <local>:<remote>` mapping. For `tunnel_start`, the local loopback port binds before review and releases immediately if rejected/cancelled.
+- **Behavior**: one review covers the whole call (including all hosts in a batch or files in a directory transfer). Waiting calls stay pending; tell the user to check the app (it may flash on the taskbar) and wait. Do not re-submit or open an editor to approve.
+- **Frozen queue & lifetime**: the dialog displays a frozen batch (later arrivals wait in the next batch; queue cap 16; 5-minute expiry). Decisions are single-use.
+- **Vault integration**: for a locked Bitwarden host with call approval enabled, the same dialog collects the master password and unlocks before approving. For 1Password, the 1Password desktop app may prompt separately after approval (`ONEPASSWORD_LOCKED` if declined).
 
-## Temporary-secret runs
+## Temporary-secret run approvals
 
-- Read `ready` and `requires_approval` for each field from `temporary_secrets_open` or `temporary_secrets_status`. If any field named in the run's `env` mapping requires approval, the run waits for the user's decision.
-- The blue authorization popup is inside the temporary-secret editor. Its top red **Allow this run** and white **Reject this run** buttons decide only that operation, not every waiting local operation. The summary shows distinct field count, pending count and the five-minute deadline.
-- Command details show program, JSON argv, working directory, execution timeout and environment-variable-to-field mappings. Secrets are never shown. Back/Escape in details makes no decision; Escape in the overview rejects the displayed run. SSH review takes precedence if both kinds are pending.
-- Only one local child runs at a time. While another runs, Allow is disabled and Stop is available. If all referenced fields have approval off, the run starts directly or waits as `queued`, then starts automatically. See [temporary-secrets.md](temporary-secrets.md) for child isolation and lifetime limits.
-- `temporary_secrets_run` returns an `operation_id`; poll that session's `_status` for that operation. `saved`, Allowed, `pending`, `queued`, and `running` are not success. Only `completed` with exit code 0 means successful completion.
-- Saving, replacing or clearing a value, or changing field approval settings, cancels pending and queued local runs. An already-running child keeps its original environment. Reopening a field or clearing its value preserves its approval setting.
+- If any field in `temporary_secrets_run`'s `env` reports `requires_approval:true`, the run waits for user approval inside the temporary secrets window (5-minute expiry; shows program, argv, cwd, timeout, and var→field names without values).
+- Each approval decides **only that single run** (unlike SSH batch review). Only one local child runs at a time; if all referenced fields have approval off, the run starts immediately or waits as `queued`.
+- Saving, replacing, clearing a field, or changing approval switches cancels pending/queued runs (an already-running child keeps its starting environment).
+- SSH review takes UI precedence when both kinds are pending.
+- `saved`, Allowed, `pending`, `queued`, and `running` are **not** completion; poll `temporary_secrets_status` for the returned `operation_id` and require `status:"completed"` with `exit_code:0`.
 
 ## Failures and retries
 
-| Result | Agent action |
+| Outcome | Action |
 |---|---|
-| `APPROVAL_CANCELLED` | The SSH call was not authorized. Report the rejection/cancellation and stop; do not resubmit or bypass it. |
-| `APPROVAL_EXPIRED` | The SSH review expired before execution. Ask whether the user wants a new call; never re-prompt automatically. |
-| `APPROVAL_UNAVAILABLE` | The GUI/IPC may be unavailable, the running holder incompatible, or the review queue full. Report the exact result and resolve the app state with the user; do not disable policy or treat this as a password error. |
-| `APPROVAL_TARGET_CHANGED` | Verify the new destination. For a batch, check results per host and request fresh approval only for affected work confirmed unstarted. |
-| Local run `cancelled` or `expired` | Report the terminal operation state and wait for a new request before submitting another run. |
-| Missing response, timeout, or client cancellation | Do not infer no execution. SSH has no resumable approval handle. For a local run, reconcile through its session's operations when possible; never blindly resubmit. |
-
-Review cancellation, expiry and unavailability stop the call before SSH execution. `APPROVAL_TARGET_CHANGED` can arise after approval while other batch targets execute. Wait for the structured result and inspect individual outcomes, including `status` and `exit_code` where available.
+| `APPROVAL_CANCELLED` | Report rejection/cancellation and stop; never resubmit or bypass. |
+| `APPROVAL_EXPIRED` | Ask whether the user wants a new call; never re-prompt automatically. |
+| `APPROVAL_UNAVAILABLE` | GUI/IPC unavailable, incompatible holder, or review queue full. Resolve app state with the user; never disable policy. |
+| `APPROVAL_TARGET_CHANGED` | Endpoint or login changed after approval; execution stopped on affected targets. Inspect per-host batch results, verify the updated target, and request fresh approval only for unstarted work. |
+| Local run `cancelled` / `expired` | Report terminal state and wait for a new user request. |
+| Lost response / timeout / client cancel | Do not assume non-execution. SSH has no resumable approval handle; inspect remote state read-only. Reconcile local runs via `temporary_secrets_status`. |

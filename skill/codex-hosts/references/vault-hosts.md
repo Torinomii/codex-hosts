@@ -1,15 +1,14 @@
 # Bitwarden and 1Password hosts
 
-A vault host is a Login item in the user's configured Bitwarden folder or 1Password vault. Its name or title supplies the alias, its `ssh://` or `telnet://` URI the endpoint, and its login fields the credentials. Use codex-hosts for access. The app handles `bw` and `op` and the user completes any prompts.
+Vault hosts are Login items in the user's configured Bitwarden folder or 1Password vault (`name`/`title` = alias, `ssh://` or `telnet://` URI = endpoint, login fields = credentials). Never ask for vault credentials in chat or run `bw`/`op` directly—codex-hosts invokes them and the user completes prompts.
 
 | Behavior | Bitwarden | 1Password |
 |---|---|---|
-| Discovery | Lists local mirrors. A quiet refresh can use a reusable vault session. Background listings can share a 60-second window. Refreshing the host group bypasses it. | Lists items as last read while the service is enabled. The listing itself never queries 1Password. |
-| Absent alias | An operation naming the exact alias can discover a new item even within the refresh window. | An exact-alias operation or a user refresh can discover a new or renamed item. |
-| Unlock | The user enters the master password in codex-hosts. If SSH approval is required, the same dialog can unlock and approve. A new-device code also belongs in the app. | codex-hosts can locate and start the installed desktop app. The user signs in, unlocks or grants access in 1Password, including Windows Hello when requested. |
+| `list_hosts` | Reads local mirrors (quiet refresh if session reusable; 60 s background window). | Reads last known local mirrors; never queries 1Password during listing. |
+| Absent alias | Exact-alias host call can discover a new folder item even within the 60 s window. | Exact-alias host call (or user refresh) can discover a new/renamed item. |
+| Unlock | User enters master password in codex-hosts (combined with SSH approval dialog when required). | User unlocks/approves in the 1Password desktop app (e.g. Windows Hello); declining returns `ONEPASSWORD_LOCKED`. |
 
-Wait for the original call while the user acts. For a locked, signed-out, disabled or unconfigured service, report the code and retry only after the user confirms the issue is resolved. For a missing or mismatched item, repair it in the provider. Use `open_host_editor` only if the alias still identifies the listed vault profile. Opening an unknown alias can create a local profile. Report other [provider errors](errors.md) without repeating the unchanged call.
-
-Each service's process-memory cache defaults to 60 idle minutes, renewed on each hit. The user can set 0–1440 minutes under **Credential services** or clear caches across running GUI/MCP processes. Zero disables caching. Bitwarden checks its unlock policy on every use and skips login-password caching under **every call**. With 1Password, external item changes or app locks may remain unseen until cache expiry or manual clearing. Its editor checks the current item for conflicts before writing.
-
-Privileged calls can reuse the vault login password only when the chosen mechanism permits supply and requests that account's password. See [sudo](sudo.md) or [su](su.md) for the matching rules.
+- Wait on the pending call while the user responds. On locked, signed-out, disabled, or unconfigured errors, report the code and retry only after the user confirms recovery.
+- On `*_ITEM_MISSING` / `*_ITEM_MISMATCH`, repair in the vault provider (use `open_host_editor` only if the alias still matches a listed vault profile; opening an unknown alias creates a local profile). See [errors.md#editor-temporary-secrets--vaults](errors.md#editor-temporary-secrets--vaults).
+- **Process-memory cache**: defaults to 60 idle minutes (user-configurable `0–1440` under **Credential services**; `0` disables caching; user can clear caches across GUI/MCP). Bitwarden skips login caching under its every-call unlock policy. External edits in 1Password may remain unseen until cache expiry or manual clear.
+- Privileged `exec_sudo`/`exec_su` can reuse a vault login password only when the corresponding supply switch is on and the prompt matches that account ([sudo.md](sudo.md), [su.md](su.md)).

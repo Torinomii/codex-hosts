@@ -87,6 +87,7 @@ impl Context {
             VaultProvider::OnePassword => &self.onepassword,
         };
         cell.get_or_init(|| async {
+            let audit = crate::logging::Span::new("vault", "vault_read", None);
             let hosts: Vec<_> = self
                 .hosts
                 .values()
@@ -99,14 +100,17 @@ impl Context {
                     VaultProvider::OnePassword => onepassword::probe::load(&hosts).await,
                 }
             };
-            tokio::time::timeout(self.credential_timeout, load)
+            let outcome = tokio::time::timeout(self.credential_timeout, load)
                 .await
                 .map_err(|_| {
                     RemoteFailure::new(
                         crate::ssh::TOTAL_TIMEOUT_CODE,
                         "Preparing credentials for the connection tests timed out.",
                     )
-                })?
+                })
+                .and_then(std::convert::identity);
+            audit.finish(&outcome, || audit_metrics(provider, false));
+            outcome
         })
         .await
         .as_ref()

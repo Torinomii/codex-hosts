@@ -106,14 +106,19 @@ pub async fn run_command(
         .ok_or_else(|| BwRunError::Io(std::io::Error::other("child stderr was not captured")))?;
 
     let work = async {
-        if let (Some(mut stdin), Some(payload)) = (stdin, payload) {
-            stdin.write_all(&payload).await?;
-            stdin.shutdown().await?;
-            drop(stdin);
-        }
+        let write = async move {
+            if let (Some(mut stdin), Some(payload)) = (stdin, payload) {
+                stdin.write_all(&payload).await?;
+                stdin.shutdown().await?;
+            }
+            Ok::<(), BwRunError>(())
+        };
         let progress = control.clone().zip(stage);
-        let (stdout, stderr) =
-            tokio::try_join!(read_capped(stdout, progress), read_capped(stderr, None))?;
+        let ((), stdout, stderr) = tokio::try_join!(
+            write,
+            read_capped(stdout, progress),
+            read_capped(stderr, None),
+        )?;
         let status = child.wait().await?;
         Ok::<BwOutput, BwRunError>(BwOutput {
             exit_code: status.code(),
@@ -178,4 +183,60 @@ async fn read_capped<R: AsyncRead + Unpin>(
     };
     chunk.zeroize();
     result.map(|()| buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::*;
+
+    const OUTPUT_SIZE: usize = 256 * 1024;
+
+    #[test]
+    fn duplex_child() {
+        if std::env::var_os("CODEX_HOSTS_TEST_DUPLEX_CHILD").is_none() {
+            return;
+        }
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&vec![b'o'; OUTPUT_SIZE]).unwrap();
+        stdout.flush().unwrap();
+        let mut stderr = std::io::stderr().lock();
+        stderr.write_all(&vec![b'e'; OUTPUT_SIZE]).unwrap();
+        stderr.flush().unwrap();
+        let mut payload = Vec::new();
+        std::io::stdin().read_to_end(&mut payload).unwrap();
+        writeln!(stdout, "input_len={}", payload.len()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_input_and_both_output_streams_can_fill_pipes_at_the_same_time() {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.env("CODEX_HOSTS_TEST_DUPLEX_CHILD", "1").args([
+            "--exact",
+            "runner::tests::duplex_child",
+            "--nocapture",
+        ]);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let input_size = 512 * 1024;
+        let output = run_command(
+            command,
+            Some(Zeroizing::new(vec![b'i'; input_size])),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.exit_code, Some(0));
+        assert!(
+            output
+                .stdout
+                .split(|byte| *byte != b'o')
+                .any(|chunk| chunk.len() == OUTPUT_SIZE)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("input_len={input_size}"))
+        );
+        assert_eq!(*output.stderr, vec![b'e'; OUTPUT_SIZE]);
+    }
 }

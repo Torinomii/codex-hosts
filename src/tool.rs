@@ -113,6 +113,21 @@ pub(crate) struct BatchResult {
     summary: BatchSummary,
 }
 
+impl BatchResult {
+    pub(crate) fn audit_summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "requested": self.summary.requested, "succeeded": self.summary.succeeded,
+            "remote_errors": self.summary.remote_errors, "failed": self.summary.failed,
+            "cancelled": self.summary.cancelled,
+            "duration_ms": u64::try_from(self.duration_ms).unwrap_or(u64::MAX),
+        })
+    }
+
+    pub(crate) fn activity_summary(&self) -> (&'static str, usize, usize) {
+        (self.status, self.summary.succeeded, self.summary.requested)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum BatchAction {
     Probe,
@@ -156,9 +171,8 @@ pub(crate) fn list_hosts(
     };
     let mut hosts = Vec::with_capacity(store.hosts.len());
     for host in store
-        .hosts
-        .iter()
-        .filter(|host| !host.advanced.codex_hidden && filter.matches(host) && store.serves(host))
+        .served_hosts()
+        .filter(|host| !host.advanced.codex_hidden && filter.matches(host))
     {
         // A Credential Manager read that fails for one host should not hide
         // the whole list; that host simply reports no usable secret. A
@@ -233,32 +247,46 @@ pub(crate) fn list_hosts(
 pub(crate) type BatchTimeouts =
     Arc<dyn Fn(&HostProfile) -> (Option<u64>, Option<u64>) + Send + Sync>;
 
+pub(crate) struct BatchOptions {
+    pub(crate) max_concurrency: Option<usize>,
+    pub(crate) timeouts: BatchTimeouts,
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) continue_on_error: bool,
+}
+
 /// Runs every host as a task on the caller's runtime. Dropping the returned
 /// future (MCP cancellation) aborts the tasks, which closes their channels.
 /// Hosts that opt into retention keep their sessions, as for single-host calls.
 pub(crate) async fn execute_batch(
-    hosts: &[HostProfile],
+    store: HostStore,
     aliases: Vec<String>,
     action: BatchAction,
-    max_concurrency: Option<usize>,
-    timeouts: BatchTimeouts,
-    batch_timeout_ms: Option<u64>,
-    continue_on_error: bool,
+    options: BatchOptions,
+    activity: &crate::mcp::CallActivity,
+    gates: &crate::mcp::CallGates,
 ) -> Result<BatchResult, RemoteFailure> {
-    let snapshot = Arc::new(hosts.to_vec());
-    let hosts = resolve_batch_hosts(&snapshot, &aliases)?;
+    let BatchOptions {
+        max_concurrency,
+        timeouts,
+        timeout_ms,
+        continue_on_error,
+    } = options;
+    let hosts = resolve_batch_hosts(&store, &aliases)?;
+    let snapshot = Arc::new(store.hosts);
     let command = match &action {
         BatchAction::Probe => "hostname",
         BatchAction::Exec(command) => command,
     };
-    let approved = crate::approval::authorize(crate::approval::Review::new(
-        &hosts,
-        &snapshot,
-        vec![command.into()],
-        None,
-        None,
-    )?)
-    .await?;
+    let approved = activity
+        .authorize(crate::approval::Review::new(
+            &hosts,
+            &snapshot,
+            vec![command.into()],
+            None,
+            None,
+        )?)
+        .await?;
+    let _guard = gates.batch().await;
     let concurrency = max_concurrency
         .unwrap_or(DEFAULT_BATCH_CONCURRENCY)
         .clamp(1, MAX_BATCH_CONCURRENCY)
@@ -275,7 +303,8 @@ pub(crate) async fn execute_batch(
     }
     let _scope_guard = ScopeGuard(batch_scope);
     let started_at = Instant::now();
-    let deadline = batch_timeout_ms.map(|millis| started_at + timeout_duration(millis));
+    activity.running();
+    let deadline = timeout_ms.map(|millis| started_at + timeout_duration(millis));
     let queue = Arc::new(Mutex::new(
         hosts
             .into_iter()
@@ -571,7 +600,7 @@ fn truncate_utf8(value: &mut String, limit: usize) {
 }
 
 fn resolve_batch_hosts(
-    hosts: &[HostProfile],
+    store: &HostStore,
     aliases: &[String],
 ) -> Result<Vec<HostProfile>, RemoteFailure> {
     if aliases.is_empty() {
@@ -597,7 +626,7 @@ fn resolve_batch_hosts(
                 format!("The batch contains an empty or duplicate alias: {alias}."),
             ));
         }
-        let host = find_host_in(hosts, alias)?.clone();
+        let host = find_host(store, alias)?.clone();
         validate_profile(&host)?;
         resolved.push(host);
     }
@@ -711,11 +740,12 @@ pub(crate) fn limits(
         output_bytes: None,
         batch_scope: None,
         retain_sessions: false,
+        keepalive: false,
         approved: false,
     }
 }
 
-fn timeout_duration(milliseconds: u64) -> Duration {
+pub(crate) fn timeout_duration(milliseconds: u64) -> Duration {
     Duration::from_millis(milliseconds.min(MAX_TOOL_TIMEOUT_MS))
 }
 
@@ -763,9 +793,15 @@ pub(crate) async fn load_host(alias: &str) -> Result<(HostStore, HostProfile), R
 /// any alias is unknown.
 pub(crate) async fn load_store_for_aliases(aliases: &[String]) -> Result<HostStore, RemoteFailure> {
     let store = load_store()?;
-    let unknown = aliases
-        .iter()
-        .any(|alias| crate::model::find_alias(&store.hosts, alias).is_none());
+    let mut unknown = false;
+    for alias in aliases {
+        if let Err(error) = find_host(&store, alias) {
+            if error.code != "ALIAS_NOT_FOUND" {
+                return Err(error);
+            }
+            unknown |= store.find_alias(alias).is_none();
+        }
+    }
     if unknown && crate::vault_hosts::discover(&store).await? {
         return load_store();
     }
@@ -896,7 +932,7 @@ mod tests {
         assert_eq!(listed.hosts[0].max_channels, 8);
         assert_eq!(find_host(&store, "secret").unwrap_err().code, "HOST_HIDDEN");
         assert_eq!(
-            resolve_batch_hosts(&store.hosts, &["open".into(), "SECRET".into()])
+            resolve_batch_hosts(&store, &["open".into(), "SECRET".into()])
                 .unwrap_err()
                 .code,
             "HOST_HIDDEN"
@@ -937,7 +973,7 @@ mod tests {
     #[test]
     fn rejects_implicit_all_host_batch() {
         let store = HostStore::default();
-        let error = resolve_batch_hosts(&store.hosts, &[]).unwrap_err();
+        let error = resolve_batch_hosts(&store, &[]).unwrap_err();
         assert_eq!(error.code, "BATCH_ALIASES_REQUIRED");
     }
 
@@ -949,7 +985,7 @@ mod tests {
         host.username = "tester".to_owned();
         store.hosts.push(host);
         let aliases = vec!["web-1".to_owned(), "WEB-1".to_owned()];
-        let error = resolve_batch_hosts(&store.hosts, &aliases).unwrap_err();
+        let error = resolve_batch_hosts(&store, &aliases).unwrap_err();
         assert_eq!(error.code, "BATCH_ALIAS_INVALID");
     }
 

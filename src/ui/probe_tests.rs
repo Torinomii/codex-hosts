@@ -659,6 +659,7 @@ fn a_jump_key_prompt_updates_the_failed_hop_and_retries_the_original_target() {
         ..Default::default()
     };
     let mut app = app(vec![jump.clone(), target.clone()]);
+    app.store.save().unwrap();
     app.selected = Some(target.id);
     let mut error = RemoteFailure::new("HOSTKEY_UNKNOWN", "Untrusted jump host.");
     error.host_id = Some(jump.id);
@@ -667,11 +668,15 @@ fn a_jump_key_prompt_updates_the_failed_hop_and_retries_the_original_target() {
         observed_fingerprint: Some("SHA256:jump".into()),
         ..Default::default()
     }));
-    app.finish_test(target.id, connection::probes::Outcome::failed(error));
+    app.finish_test(target.id, Err(error));
     let prompt = app.fingerprint_prompt.as_ref().unwrap();
     assert_eq!(prompt.host_id, jump.id);
     assert_eq!(prompt.retry_test, Some(target.id));
+    let mut external = HostStore::load().unwrap();
+    external.hosts[1].description = "external edit".into();
+    external.save().unwrap();
     app.apply_fingerprint_choice(true, &egui::Context::default());
+    assert_eq!(app.store.hosts[1].description, "external edit");
     assert_eq!(
         app.store.hosts[0].host_fingerprint.as_deref(),
         Some("SHA256:jump")

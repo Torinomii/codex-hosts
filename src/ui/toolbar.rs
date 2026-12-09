@@ -4,6 +4,13 @@ use super::services::HostGroup;
 use super::theme;
 use super::{HostsApp, retain_visible_selection};
 use crate::i18n::Catalog;
+use crate::storage::ThemePreference;
+
+const THEMES: [(ThemePreference, &str); 3] = [
+    (ThemePreference::System, "theme_system"),
+    (ThemePreference::Light, "theme_light"),
+    (ThemePreference::Dark, "theme_dark"),
+];
 
 impl HostsApp {
     /// The window-wide bar: credential services, temporary secrets, the
@@ -12,6 +19,8 @@ impl HostsApp {
     pub(super) fn toolbar(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
         let mut open_credentials = false;
         let mut open_service = None;
+        let mut open_tunnels = false;
+        let mut chips_below = false;
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             if !self.launch.codex_edit
@@ -31,10 +40,14 @@ impl HostsApp {
             {
                 temporary.visible = true;
             }
+            if !self.launch.codex_edit && ui.button(self.tunnels_button_text()).clicked() {
+                open_tunnels = true;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
                 self.language_selector(ui, context);
                 ui.label(self.catalog.text("language"));
+                self.theme_selector(ui);
                 if !self.launch.codex_edit
                     && !self.tray_available
                     && ui.button(self.catalog.text("tray_exit")).clicked()
@@ -43,14 +56,83 @@ impl HostsApp {
                     context.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 if !self.launch.codex_edit {
-                    open_service = self.service_chips(ui);
+                    chips_below = self.service_chips_width(ui) > ui.available_width();
+                    if !chips_below {
+                        open_service = self.service_chips(ui);
+                    }
                 }
             });
         });
-        if open_credentials {
+        if chips_below {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    open_service = self.service_chips(ui);
+                });
+            });
+        }
+        if open_tunnels {
+            self.open_tunnels(self.saved_transfer_host().map(|host| host.id));
+        } else if open_credentials {
             self.open_credential_services();
         } else if let Some(group) = open_service {
             self.open_service_page(group);
+        }
+    }
+
+    fn service_chips_width(&self, ui: &egui::Ui) -> f32 {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        HostGroup::VAULTS
+            .into_iter()
+            .filter_map(|group| self.service_chip(group, ui.visuals()))
+            .map(|(text, color)| {
+                ui.painter()
+                    .layout_no_wrap(format!("●  {text}"), font.clone(), color)
+                    .size()
+                    .x
+                    + 2.0 * ui.spacing().button_padding.x
+                    + ui.spacing().item_spacing.x
+            })
+            .sum()
+    }
+
+    fn theme_selector(&mut self, ui: &mut egui::Ui) {
+        let current = self.store.theme;
+        let key = match current {
+            ThemePreference::System => "theme_system",
+            ThemePreference::Light => "theme_light",
+            ThemePreference::Dark => "theme_dark",
+        };
+        let hint = self
+            .catalog
+            .format("theme_hint", &[("theme", self.catalog.text(key))]);
+        let button = theme::theme_button(ui, current, &hint);
+        let mut chosen = current;
+        let behavior = if button.clicked() {
+            egui::PopupCloseBehavior::IgnoreClicks
+        } else {
+            egui::PopupCloseBehavior::CloseOnClickOutside
+        };
+        egui::Popup::menu(&button)
+            .close_behavior(behavior)
+            .show(|ui| {
+                for (preference, key) in THEMES {
+                    if ui
+                        .selectable_label(current == preference, self.catalog.text(key))
+                        .clicked()
+                    {
+                        chosen = preference;
+                        ui.close();
+                    }
+                }
+            });
+        if chosen != current
+            && let Err(error) = self.mutate_store(|store| {
+                store.theme = chosen;
+                Ok(())
+            })
+        {
+            self.set_status_format("storage_error", &[("error", &error)]);
         }
     }
 
@@ -86,11 +168,7 @@ impl HostsApp {
         if self.launch.codex_edit {
             return;
         }
-        retain_visible_selection(
-            &self.store.hosts,
-            &self.host_filter,
-            &mut self.batch_selected,
-        );
+        retain_visible_selection(&self.store, &self.host_filter, &mut self.batch_selected);
         let mut open_import = false;
         let mut test_all = false;
         let mut begin_batch = false;
@@ -149,34 +227,37 @@ impl HostsApp {
                 }
             });
         if let Some(locale) = chosen {
+            if let Err(error) = self.mutate_store(|store| {
+                store.preferred_locale = Some(locale.to_owned());
+                Ok(())
+            }) {
+                self.set_status_format("storage_error", &[("error", &error)]);
+                return;
+            }
             self.catalog = Catalog::for_locale(Some(locale));
             theme::configure_fonts(context, locale);
-            self.store.preferred_locale = Some(locale.to_owned());
+            if let Some(tray) = &self.tray {
+                tray.set_catalog(&self.catalog);
+            }
             context.send_viewport_cmd(egui::ViewportCommand::Title(
                 self.catalog.text("app_title").to_owned(),
             ));
-            match self.store.save() {
-                Ok(()) => self.set_status_key("status_ready"),
-                Err(error) => {
-                    self.set_status_format("storage_error", &[("error", &error.to_string())])
-                }
-            }
+            self.set_status_key("status_ready");
         }
     }
 
     /// Contextual action bar shown under the toolbar while batch mode is active.
     pub(super) fn selection_bar(&mut self, ui: &mut egui::Ui) {
+        retain_visible_selection(&self.store, &self.host_filter, &mut self.batch_selected);
         let visible = self
             .store
-            .hosts
-            .iter()
+            .served_hosts()
             .filter(|host| self.host_filter.matches(host))
             .count();
         let all_selected = visible > 0
             && self
                 .store
-                .hosts
-                .iter()
+                .served_hosts()
                 .filter(|host| self.host_filter.matches(host))
                 .all(|host| self.batch_selected.contains(&host.id));
         let count = self.batch_selected.len();
@@ -185,8 +266,19 @@ impl HostsApp {
         let mut export_batch = false;
         let mut transfer_batch = false;
         let can_transfer = self.transfer_stores().len() > 1;
-        let mut cancel_batch =
-            !self.version.open && ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let previous_focus = ui
+            .ctx()
+            .data(|data| data.get_temp::<egui::Id>(egui::Id::new("hosts_previous_focus")));
+        let input_released = previous_focus
+            .is_some_and(|id| ui.ctx().memory(|memory| memory.had_focus_last_frame(id)));
+        let mut cancel_batch = !self.shortcuts_blocked()
+            && !self.logging_panel.open
+            && !self.version.open
+            && !self.activity.open
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !ui.ctx().egui_wants_keyboard_input()
+            && !input_released
+            && theme::consume_unmodified_key(ui.ctx(), egui::Key::Escape);
         egui::Frame::new()
             .fill(theme::accent_bar_fill(ui.visuals()))
             .inner_margin(egui::Margin::symmetric(12, 6))

@@ -5,6 +5,8 @@ use uuid::Uuid;
 
 use super::bitwarden::VaultState;
 use super::services::Section;
+use super::status::StatusKind;
+use super::theme;
 use super::transfer::TransferMode;
 use super::{EditorSwitch, HostTestState, HostsApp, retain_visible_selection};
 use crate::i18n::Catalog;
@@ -19,6 +21,7 @@ pub(super) const TEST_FAILURE_FILL_LIGHT: Color32 = Color32::from_rgb(246, 200, 
 /// Horizontal inset shared by the list title, the search box text and the row text, so
 /// every left edge in the panel lines up.
 pub(super) const LIST_INSET: f32 = 12.0;
+pub(super) const HOST_SEARCH_INPUT: &str = "host_search_input";
 const ROW_PADDING_Y: f32 = 9.0;
 const ROW_LINE_GAP: f32 = 3.0;
 const ROW_ACCENT_WIDTH: f32 = 3.0;
@@ -39,6 +42,47 @@ enum ListRow<'a> {
     Host(&'a HostProfile),
     /// A line under an empty password-manager section saying why it is empty.
     Note(&'a str),
+}
+
+enum QuickAction {
+    FileTransfer(Uuid),
+    Tunnels(Uuid),
+    Copy(String),
+}
+
+pub(super) fn host_address(host: &HostProfile) -> String {
+    let address = crate::tunnel::remote_address(&host.address, host.port);
+    format!("{}@{address}", host.username)
+}
+
+fn host_tooltip(host: &HostProfile, model: &HostRowModel, catalog: &Catalog) -> String {
+    let mut lines = vec![format!("{} · {}", host.alias, host_address(host))];
+    let description = host.description.trim();
+    if !description.is_empty() {
+        lines.push(description.to_owned());
+    }
+    let tags = host
+        .tags
+        .iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty())
+        .collect::<Vec<_>>();
+    if !tags.is_empty() {
+        lines.push(tags.join(", "));
+    }
+    if model.retained {
+        lines.push(format!(
+            "{RETAINED_GLYPH} {}",
+            catalog.text("persistence_retained_hint")
+        ));
+    }
+    lines.extend(
+        model
+            .badges
+            .iter()
+            .map(|badge| badge.hint(catalog).to_owned()),
+    );
+    lines.join("\n")
 }
 
 /// The rows to draw: a flat list while no password manager is set up and
@@ -416,10 +460,9 @@ impl<'a> HostRowModel<'a> {
         Self {
             alias: &host.alias,
             detail: format!(
-                "{} · {}:{}",
+                "{} · {}",
                 host.protocol.stable_name().to_ascii_uppercase(),
-                host.address,
-                host.port
+                crate::tunnel::remote_address(&host.address, host.port)
             ),
             marker,
             retained: host.effective_auth_persistence() != crate::model::AuthPersistence::PerCall,
@@ -605,6 +648,45 @@ pub(super) fn host_row(
 }
 
 impl HostsApp {
+    fn host_list_sections(&self) -> Vec<(HostGroup, Section)> {
+        HostGroup::VAULTS
+            .into_iter()
+            .filter_map(|group| self.service_section(group).map(|section| (group, section)))
+            .collect()
+    }
+
+    pub(super) fn select_adjacent_host(&mut self, forward: bool) {
+        let destination = {
+            let hosts = self
+                .store
+                .served_hosts()
+                .filter(|host| self.host_filter.matches(host))
+                .collect::<Vec<_>>();
+            let sections = self.host_list_sections();
+            let notes = sections
+                .iter()
+                .map(|(group, section)| (*group, section.note.as_str()))
+                .collect::<Vec<_>>();
+            let visible = group_rows(&hosts, self.collapsed_groups, &notes)
+                .into_iter()
+                .filter_map(|row| match row {
+                    ListRow::Host(host) => Some(host.id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            match visible.iter().position(|id| Some(*id) == self.selected) {
+                Some(index) if forward => visible.get(index + 1),
+                Some(index) => index.checked_sub(1).and_then(|index| visible.get(index)),
+                None if forward => visible.first(),
+                None => visible.last(),
+            }
+            .copied()
+        };
+        if let Some(id) = destination {
+            self.switch_editor(EditorSwitch::Select(id));
+            self.scroll_to_selected = true;
+        }
+    }
     pub(super) fn host_list(&mut self, ui: &mut egui::Ui) {
         super::theme::host_pane_type(ui);
         ui.add_space(super::theme::PANE_HEADER_TOP);
@@ -622,57 +704,67 @@ impl HostsApp {
                 ui.add_space(LIST_INSET);
                 self.host_actions_menu(ui);
                 let label = format!("＋ {}", self.catalog.text("new_host"));
+                let hint = (!self.launch.codex_edit).then(|| {
+                    theme::shortcut_hint(
+                        ui.ctx(),
+                        &self.catalog,
+                        "new_host_shortcut_hint",
+                        egui::Key::N,
+                    )
+                });
                 let vaults = self.ready_vaults();
                 if !vaults.is_empty() {
                     // Several stores: the button asks which one the host goes to.
                     let mut choice = None;
-                    ui.menu_button(label, |ui| {
-                        if ui.button(self.catalog.text("group_local")).clicked() {
-                            choice = Some(HostGroup::Local);
-                            ui.close();
-                        }
-                        for group in vaults {
-                            let hint = group.texts().map_or("", |texts| texts.new_host_hint);
-                            if ui
-                                .button(self.catalog.format(
-                                    "new_service_host",
-                                    &[("service", self.catalog.text(group.label_key()))],
-                                ))
-                                .on_hover_text(self.catalog.text(hint))
-                                .clicked()
-                            {
-                                choice = Some(group);
+                    let response = ui
+                        .menu_button(label, |ui| {
+                            if ui.button(self.catalog.text("group_local")).clicked() {
+                                choice = Some(HostGroup::Local);
                                 ui.close();
                             }
-                        }
-                    });
+                            for group in vaults {
+                                let hint = group.texts().map_or("", |texts| texts.new_host_hint);
+                                if ui
+                                    .button(self.catalog.format(
+                                        "new_service_host",
+                                        &[("service", self.catalog.text(group.label_key()))],
+                                    ))
+                                    .on_hover_text(self.catalog.text(hint))
+                                    .clicked()
+                                {
+                                    choice = Some(group);
+                                    ui.close();
+                                }
+                            }
+                        })
+                        .response;
+                    if let Some(hint) = hint {
+                        response.on_hover_text(hint);
+                    }
                     if let Some(group) = choice {
                         self.switch_editor(EditorSwitch::New(group));
                     }
-                } else if ui.button(label).clicked() {
-                    self.switch_editor(EditorSwitch::New(HostGroup::Local));
+                } else {
+                    let mut button = ui.button(label);
+                    if let Some(hint) = hint {
+                        button = button.on_hover_text(hint);
+                    }
+                    if button.clicked() {
+                        self.switch_editor(EditorSwitch::New(HostGroup::Local));
+                    }
                 }
             });
         });
         ui.add_space(8.0);
         self.filter_row(ui);
         ui.add_space(8.0);
-        retain_visible_selection(
-            &self.store.hosts,
-            &self.host_filter,
-            &mut self.batch_selected,
-        );
+        retain_visible_selection(&self.store, &self.host_filter, &mut self.batch_selected);
         let hosts = self
             .store
-            .hosts
-            .iter()
+            .served_hosts()
             .filter(|host| self.host_filter.matches(host))
-            .filter(|host| self.store.serves(host))
             .collect::<Vec<_>>();
-        let services: Vec<(HostGroup, Section)> = HostGroup::VAULTS
-            .into_iter()
-            .filter_map(|group| self.service_section(group).map(|section| (group, section)))
-            .collect();
+        let services = self.host_list_sections();
         if hosts.is_empty() && services.is_empty() {
             ui.add_space(12.0);
             ui.vertical_centered(|ui| {
@@ -700,7 +792,6 @@ impl HostsApp {
         let no_target_hint = self.catalog.text("transfer_no_target").to_owned();
         let stores = self.transfer_stores();
         let test_label = self.catalog.text("test_connection").to_owned();
-        let retained_hint = self.catalog.text("persistence_retained_hint").to_owned();
         let mut selection_request = None;
         let mut deletion_request = None;
         let mut test_request = None;
@@ -709,6 +800,7 @@ impl HostsApp {
         let mut group_select_request = None;
         let mut fold_request = None;
         let mut vault_request = None;
+        let mut quick_action = None;
         let three_lines = hosts
             .iter()
             .any(|host| !host.tags.is_empty() || !host.description.trim().is_empty());
@@ -720,9 +812,10 @@ impl HostsApp {
         let mut reveal_offset = None;
         // On the first frame egui reports a placeholder (huge) height; wait for a real one.
         let viewport = ui.available_height();
-        if self.scroll_to_selected && viewport > 4000.0 {
+        let reveal_selected = self.scroll_to_selected && self.pending_switch.is_none();
+        if reveal_selected && viewport > 4000.0 {
             ui.ctx().request_repaint();
-        } else if self.scroll_to_selected
+        } else if reveal_selected
             && let Some(index) = rows
                 .iter()
                 .position(|row| matches!(row, ListRow::Host(host) if Some(host.id) == selected_id))
@@ -782,14 +875,7 @@ impl HostsApp {
                     batch_mode.then(|| batch_selected.contains(&id)),
                 );
                 let (response, checkbox_change) = host_row(ui, &model, row_height, &self.catalog);
-                let mut hover = format!("{}\n{}", host.description, host.tags.join(", "));
-                if model.retained {
-                    hover = format!("{hover}\n{RETAINED_GLYPH} {retained_hint}");
-                }
-                for badge in &model.badges {
-                    hover = format!("{hover}\n{}", badge.hint(&self.catalog));
-                }
-                let response = response.on_hover_text(hover);
+                let response = response.on_hover_text(host_tooltip(host, &model, &self.catalog));
                 if let Some(checked) = checkbox_change {
                     batch_toggle_request = Some((id, checked));
                 } else if response.clicked() || response.secondary_clicked() {
@@ -801,46 +887,80 @@ impl HostsApp {
                     }
                 }
                 if !batch_mode {
-                    response.context_menu(|ui| {
-                        let testable = !self.testing_all && !self.host_test_running(id);
-                        if ui
-                            .add_enabled(testable, egui::Button::new(&test_label))
-                            .clicked()
-                        {
-                            test_request = Some(id);
-                            ui.close();
-                        }
-                        let targets: Vec<HostGroup> = stores
-                            .iter()
-                            .copied()
-                            .filter(|group| *group != HostGroup::of(host))
-                            .collect();
-                        for (label, mode) in [
-                            (&copy_label, TransferMode::Copy),
-                            (&move_label, TransferMode::Move),
-                        ] {
-                            ui.add_enabled_ui(!targets.is_empty(), |ui| {
-                                ui.menu_button(label, |ui| {
-                                    for target in &targets {
-                                        if ui
-                                            .button(self.catalog.text(target.label_key()))
-                                            .clicked()
-                                        {
-                                            transfer_request = Some((id, mode, *target));
-                                            ui.close();
+                    let behavior = if response.secondary_clicked() {
+                        egui::PopupCloseBehavior::IgnoreClicks
+                    } else {
+                        egui::PopupCloseBehavior::CloseOnClick
+                    };
+                    egui::Popup::context_menu(&response)
+                        .close_behavior(behavior)
+                        .show(|ui| {
+                            let testable = !self.testing_all && !self.host_test_running(id);
+                            if ui
+                                .add_enabled(testable, egui::Button::new(&test_label))
+                                .clicked()
+                            {
+                                test_request = Some(id);
+                                ui.close();
+                            }
+                            if !self.launch.codex_edit && host.protocol == Protocol::Ssh {
+                                if ui
+                                    .add_enabled(
+                                        !self
+                                            .file_transfer
+                                            .as_ref()
+                                            .is_some_and(|window| window.is_running()),
+                                        egui::Button::new(self.catalog.text("sftp_title")),
+                                    )
+                                    .clicked()
+                                {
+                                    quick_action = Some(QuickAction::FileTransfer(id));
+                                    ui.close();
+                                }
+                                if ui.button(self.catalog.text("tunnel_title")).clicked() {
+                                    quick_action = Some(QuickAction::Tunnels(id));
+                                    ui.close();
+                                }
+                            }
+                            if ui.button(self.catalog.text("host_copy_address")).clicked() {
+                                quick_action = Some(QuickAction::Copy(host_address(host)));
+                                ui.close();
+                            }
+                            if ui.button(self.catalog.text("host_copy_alias")).clicked() {
+                                quick_action = Some(QuickAction::Copy(host.alias.clone()));
+                                ui.close();
+                            }
+                            let targets: Vec<HostGroup> = stores
+                                .iter()
+                                .copied()
+                                .filter(|group| *group != HostGroup::of(host))
+                                .collect();
+                            for (label, mode) in [
+                                (&copy_label, TransferMode::Copy),
+                                (&move_label, TransferMode::Move),
+                            ] {
+                                ui.add_enabled_ui(!targets.is_empty(), |ui| {
+                                    ui.menu_button(label, |ui| {
+                                        for target in &targets {
+                                            if ui
+                                                .button(self.catalog.text(target.label_key()))
+                                                .clicked()
+                                            {
+                                                transfer_request = Some((id, mode, *target));
+                                                ui.close();
+                                            }
                                         }
-                                    }
-                                })
-                                .response
-                                .on_disabled_hover_text(&no_target_hint);
-                            });
-                        }
-                        ui.separator();
-                        if ui.button(&delete_label).clicked() {
-                            deletion_request = Some(id);
-                            ui.close();
-                        }
-                    });
+                                    })
+                                    .response
+                                    .on_disabled_hover_text(&no_target_hint);
+                                });
+                            }
+                            ui.separator();
+                            if ui.button(&delete_label).clicked() {
+                                deletion_request = Some(id);
+                                ui.close();
+                            }
+                        });
                 }
             }
         });
@@ -888,6 +1008,19 @@ impl HostsApp {
             self.switch_editor(EditorSwitch::Test(id));
         } else if let Some((id, mode, target)) = transfer_request {
             self.open_transfer(vec![id], mode, Some(target));
+        } else if let Some(action) = quick_action {
+            match action {
+                QuickAction::FileTransfer(id) => self.open_file_transfer_for(id),
+                QuickAction::Tunnels(id) => self.open_tunnels(Some(id)),
+                QuickAction::Copy(value) => {
+                    self.set_status(
+                        StatusKind::Success,
+                        self.catalog
+                            .format("host_copied_value", &[("value", &value)]),
+                    );
+                    ui.ctx().copy_text(value);
+                }
+            }
         } else if let Some(id) = selection_request {
             self.switch_editor(EditorSwitch::Select(id));
         }
@@ -896,8 +1029,7 @@ impl HostsApp {
     fn filter_row(&mut self, ui: &mut egui::Ui) {
         let mut available_tags = normalize_tags(
             self.store
-                .hosts
-                .iter()
+                .served_hosts()
                 .flat_map(|host| host.tags.iter())
                 .chain(self.host_filter.tags.iter()),
         );
@@ -915,13 +1047,22 @@ impl HostsApp {
                 (ui.available_width() - combo_width - clear_width - spacing * 2.0 - LIST_INSET)
                     .max(80.0);
             let margin = super::theme::input_margin(ui);
-            ui.add(
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut self.host_filter.search)
+                    .id(egui::Id::new(HOST_SEARCH_INPUT))
                     .hint_text(self.catalog.text("search_hosts"))
                     .desired_width(search_width)
                     .margin(margin)
                     .vertical_align(egui::Align::Center),
             );
+            if !self.launch.codex_edit {
+                search.on_hover_text(theme::shortcut_hint(
+                    ui.ctx(),
+                    &self.catalog,
+                    "search_hosts_shortcut_hint",
+                    egui::Key::F,
+                ));
+            }
             let tag_count = self.host_filter.tags.len();
             egui::ComboBox::from_id_salt("host_tag_filter")
                 .wrap_mode(egui::TextWrapMode::Truncate)
@@ -1084,6 +1225,32 @@ mod tests {
             ..Default::default()
         });
         host
+    }
+
+    #[test]
+    fn keyboard_navigation_follows_visible_grouped_rows_without_wrapping() {
+        let _guard = crate::credentials::test_lock();
+        let ctx = egui::Context::default();
+        let local = HostProfile::new("match-local".into());
+        let vault = bitwarden_host("match-vault");
+        let mut app = metadata_test_app(&ctx, "en", local.clone());
+        app.store.bitwarden.enabled = true;
+        app.store.hosts.insert(0, vault.clone());
+        app.store
+            .hosts
+            .push(HostProfile::new("hidden-by-search".into()));
+        app.host_filter.search = "match".into();
+        app.collapsed_groups.toggle(HostGroup::Bitwarden);
+        app.select_adjacent_host(true);
+        assert_eq!(app.selected, Some(local.id));
+        app.collapsed_groups.unfold(HostGroup::Bitwarden);
+        app.select_adjacent_host(true);
+        assert_eq!(app.selected, Some(vault.id));
+        assert!(app.scroll_to_selected);
+        app.select_adjacent_host(true);
+        assert_eq!(app.selected, Some(vault.id));
+        app.select_adjacent_host(false);
+        assert_eq!(app.selected, Some(local.id));
     }
 
     fn group_header(app: &HostsApp, group: HostGroup, count: usize, collapsed: bool) -> String {
@@ -1435,6 +1602,92 @@ mod tests {
             "test comes first, then copy and move"
         );
         assert!(moving.bottom() <= delete.top(), "delete comes last");
+    }
+
+    #[test]
+    fn host_context_actions_copy_addresses_and_alias_and_offer_ssh_tools_only_for_ssh() {
+        if !in_isolated_store(
+            "ui::host_list::tests::host_context_actions_copy_addresses_and_alias_and_offer_ssh_tools_only_for_ssh",
+        ) {
+            return;
+        }
+        let _guard = crate::credentials::test_lock();
+        for (protocol, address, endpoint) in [
+            (Protocol::Ssh, "192.0.2.1", "test-user@192.0.2.1:2222"),
+            (
+                Protocol::Telnet,
+                "2001:db8::1",
+                "test-user@[2001:db8::1]:2222",
+            ),
+        ] {
+            let context = egui::Context::default();
+            let host = HostProfile {
+                alias: "target-alias".into(),
+                address: address.into(),
+                username: "test-user".into(),
+                port: 2222,
+                protocol,
+                description: "   ".into(),
+                ..Default::default()
+            };
+            let mut app = metadata_test_app(&context, "en", host.clone());
+            app.store = crate::storage::HostStore::load().unwrap();
+            app.store.hosts = vec![host.clone()];
+            app.store.save().unwrap();
+            let catalog = app.catalog.clone();
+            let toast = |value| catalog.format("host_copied_value", &[("value", value)]);
+            let menu = open_menu(&mut app, &context, &host.alias);
+            for key in ["sftp_title", "tunnel_title"] {
+                assert_eq!(
+                    find_text_rect(&menu.shapes, catalog.text(key)).is_some(),
+                    protocol == Protocol::Ssh
+                );
+            }
+            let mut initial_menu = Some(menu);
+            for (key, value) in [
+                ("host_copy_address", endpoint),
+                ("host_copy_alias", host.alias.as_str()),
+            ] {
+                let menu = initial_menu
+                    .take()
+                    .unwrap_or_else(|| open_menu(&mut app, &context, &host.alias));
+                let target = find_text_rect(&menu.shapes, catalog.text(key))
+                    .unwrap_or_else(|| panic!("{protocol:?}: {key}"));
+                let output = list_frame(
+                    &mut app,
+                    &context,
+                    340.0,
+                    click(target.center(), egui::PointerButton::Primary),
+                );
+                assert!(
+                    output
+                        .platform_output
+                        .commands
+                        .contains(&egui::OutputCommand::CopyText(value.into()))
+                );
+                assert_eq!(app.status.kind, StatusKind::Success);
+                assert_eq!(app.status.text, toast(value));
+            }
+            let model = HostRowModel::from_profile(&host, None, false, None);
+            assert_eq!(
+                host_tooltip(&host, &model, &catalog),
+                format!("target-alias · {endpoint}")
+            );
+            if protocol == Protocol::Ssh {
+                for key in ["sftp_title", "tunnel_title"] {
+                    let menu = open_menu(&mut app, &context, &host.alias);
+                    let target = find_text_rect(&menu.shapes, catalog.text(key)).unwrap();
+                    list_frame(
+                        &mut app,
+                        &context,
+                        340.0,
+                        click(target.center(), egui::PointerButton::Primary),
+                    );
+                }
+                assert!(app.file_transfer.is_some());
+                assert!(app.tunnels_window.open);
+            }
+        }
     }
 
     #[test]

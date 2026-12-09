@@ -12,11 +12,28 @@ use crate::model::{BitwardenSettings, HostProfile, OnePasswordSettings, VaultPro
 
 const STORE_VERSION: u32 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn is_system(&self) -> bool {
+        matches!(self, Self::System)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostStore {
     pub version: u32,
     pub preferred_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "ThemePreference::is_system")]
+    pub theme: ThemePreference,
     pub hosts: Vec<HostProfile>,
     /// The Bitwarden account and folder; non-secret.
     pub bitwarden: BitwardenSettings,
@@ -26,6 +43,8 @@ pub struct HostStore {
     /// which new fields start with. Written only when switched off.
     #[serde(skip_serializing_if = "is_true")]
     pub temporary_call_approval: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub logging_enabled: bool,
     #[serde(skip)]
     write_blocked: Option<String>,
     // Exact loaded bytes (None means no primary). Never written into hosts.json.
@@ -49,10 +68,12 @@ impl Default for HostStore {
         Self {
             version: STORE_VERSION,
             preferred_locale: None,
+            theme: ThemePreference::System,
             hosts: Vec::new(),
             bitwarden: BitwardenSettings::default(),
             onepassword: OnePasswordSettings::default(),
             temporary_call_approval: true,
+            logging_enabled: false,
             write_blocked: None,
             revision: RefCell::new(None),
         }
@@ -61,6 +82,10 @@ impl Default for HostStore {
 
 fn is_true(value: &bool) -> bool {
     *value
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl HostStore {
@@ -77,6 +102,10 @@ impl HostStore {
     pub fn serves(&self, host: &HostProfile) -> bool {
         host.vault_provider()
             .is_none_or(|provider| self.provider_enabled(provider))
+    }
+
+    pub(crate) fn served_hosts(&self) -> impl Iterator<Item = &HostProfile> {
+        self.hosts.iter().filter(|host| self.serves(host))
     }
 
     pub fn load() -> Result<Self, StorageError> {
@@ -354,8 +383,12 @@ pub fn data_directory() -> Result<PathBuf, StorageError> {
     Err(StorageError::NoDataDirectory)
 }
 
-fn hosts_path() -> Result<PathBuf, StorageError> {
+pub(crate) fn hosts_path() -> Result<PathBuf, StorageError> {
     Ok(data_directory()?.join("hosts.json"))
+}
+
+pub(crate) fn logs_dir() -> Result<PathBuf, StorageError> {
+    Ok(data_directory()?.join("logs"))
 }
 
 /// Result of comparing the host store's owner with the current user.
@@ -491,6 +524,33 @@ pub enum StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_preferences_round_trip_and_system_uses_the_implicit_default() {
+        assert_eq!(
+            serde_json::from_str::<HostStore>("{}").unwrap().theme,
+            ThemePreference::System
+        );
+        for (theme, expected) in [
+            (ThemePreference::System, None),
+            (ThemePreference::Light, Some("light")),
+            (ThemePreference::Dark, Some("dark")),
+        ] {
+            let store = HostStore {
+                theme,
+                ..HostStore::default()
+            };
+            let json = serde_json::to_value(store).unwrap();
+            assert_eq!(
+                json.get("theme").and_then(serde_json::Value::as_str),
+                expected
+            );
+            assert_eq!(
+                serde_json::from_value::<HostStore>(json).unwrap().theme,
+                theme
+            );
+        }
+    }
 
     #[test]
     fn owner_judgement_accepts_self_and_administrators_only() {
