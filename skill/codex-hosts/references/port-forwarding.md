@@ -15,6 +15,6 @@
 
 - Capacity: up to 16 active tunnels per MCP server and 64 simultaneous TCP streams per tunnel.
 - Per-call hops use a per-tunnel keepalive SSH transport released on shutdown; retained hops share their pooled keepalive session. A dropped SSH transport ends the tunnel (`TUNNEL_DISCONNECTED`) and releases the local listener.
-- **Shutdown triggers**: `tunnel_stop`, `disconnect` (stops tunnels targeting or jumping through the given alias, or all tunnels when alias is omitted; note `disconnect`'s `disconnected` count reflects retained SSH sessions only), SSH transport drop, or MCP server exit.
+- **Shutdown triggers**: `tunnel_stop`, `disconnect` (stops tunnels targeting or jumping through the given alias, or all tunnels when alias is omitted; note `disconnect`'s `disconnected` count counts retained SSH and device Telnet sessions), SSH transport drop, or MCP server exit.
 - GUI-started tunnels belong to the GUI process and are separate from MCP server tunnels.
 - For recovery actions, see [errors.md#port-forwarding](errors.md#port-forwarding).

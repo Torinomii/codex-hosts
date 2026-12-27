@@ -54,7 +54,7 @@ pub(super) struct LoggingPanel {
     stats: Option<LogStats>,
     recent: Vec<LogEntry>,
     filter: LogFilter,
-    task: Option<mpsc::Receiver<Snapshot>>,
+    task: Option<(Action, mpsc::Receiver<Snapshot>)>,
     last_refresh: Option<Instant>,
     refresh_requested: bool,
     failed: bool,
@@ -98,7 +98,7 @@ impl HostsApp {
 
 impl LoggingPanel {
     fn poll(&mut self, context: &egui::Context) {
-        if let Some(task) = &self.task {
+        if let Some((_, task)) = &self.task {
             match task.try_recv() {
                 Ok(snapshot) => {
                     self.stats = snapshot.stats;
@@ -122,6 +122,11 @@ impl LoggingPanel {
     }
 
     fn start(&mut self, context: &egui::Context, action: Action) {
+        // Coalesce refreshes. An explicit open/clear may supersede an in-flight
+        // read, whose old snapshot can no longer overwrite the action's result.
+        if self.task.is_some() && matches!(action, Action::Refresh) {
+            return;
+        }
         let context = context.clone();
         let (send, receive) = mpsc::channel();
         let task = std::thread::Builder::new()
@@ -142,7 +147,7 @@ impl LoggingPanel {
             });
         self.last_refresh = Some(Instant::now());
         if task.is_ok() {
-            self.task = Some(receive);
+            self.task = Some((action, receive));
         } else {
             self.failed = true;
         }
@@ -309,6 +314,7 @@ impl LoggingPanel {
             ui.add(egui::Label::new(RichText::new(path.as_ref()).weak()).truncate())
                 .on_hover_text(path.as_ref());
         }
+        let busy = matches!(self.task, Some((Action::Open | Action::Clear, _)));
         ui.horizontal_wrapped(|ui| {
             for (key, available, request) in [
                 (
@@ -320,7 +326,7 @@ impl LoggingPanel {
                 ("logging_clear", has_logs, Action::Clear),
             ] {
                 let button = ui.add_enabled(
-                    available && self.task.is_none(),
+                    available && !busy,
                     egui::Button::new(catalog.text(key)).small(),
                 );
                 if button.clicked() {
@@ -355,17 +361,38 @@ impl LoggingPanel {
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
+            // Reserve the same footprint for every state of each filter.
+            // A selectable button's hover frame and changing digit counts
+            // must not wrap the last filter and move this bottom-anchored popup.
+            ui.spacing_mut().button_padding.x = 3.0;
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let font = egui::TextStyle::Small.resolve(ui.style());
             for (filter, key) in LogFilter::OPTIONS {
                 let count = self
                     .recent
                     .iter()
                     .filter(|entry| filter.matches(entry))
                     .count();
-                let label = format!("{} {count}", catalog.text(key));
+                let caption = catalog.text(key);
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        format!("{caption} {PREVIEW_LIMIT}"),
+                        font.clone(),
+                        egui::Color32::PLACEHOLDER,
+                    )
+                    .size()
+                    .x
+                    .ceil()
+                    + 10.0;
+                let (_, slot) = ui.allocate_space(egui::vec2(width, ui.spacing().interact_size.y));
+                let label = RichText::new(format!("{caption} {count}")).font(font.clone());
                 if ui
-                    .add(
+                    .place(
+                        slot,
                         egui::Button::selectable(self.filter == filter, label)
                             .small()
+                            .truncate()
                             .corner_radius(12),
                     )
                     .clicked()
@@ -700,6 +727,107 @@ mod tests {
                 find_text_rect(&editor.shapes, &button).is_none(),
                 "{locale}"
             );
+        }
+    }
+
+    #[test]
+    fn hovering_filters_and_polling_snapshots_keep_the_log_controls_stable() {
+        for locale in ["en", "ja", "zh-CN", "zh-TW"] {
+            let context = egui::Context::default();
+            super::super::configure_fonts(&context, locale);
+            super::super::apply_style(&context);
+            let catalog = Catalog::for_locale(Some(locale));
+            let mut panel = LoggingPanel {
+                recent: (0..100)
+                    .map(|i| {
+                        entry(
+                            i,
+                            if i < 67 {
+                                "ssh"
+                            } else if i < 94 {
+                                "mcp"
+                            } else {
+                                "app"
+                            },
+                            "info",
+                            None,
+                        )
+                    })
+                    .collect(),
+                filter: LogFilter::Ssh,
+                stats: Some(sample_stats()),
+                ..Default::default()
+            };
+            let render = |panel: &mut LoggingPanel, events| {
+                context.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(460.0, 720.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        panel.contents(ui, &catalog, true, false);
+                    },
+                )
+            };
+            let _ = render(&mut panel, vec![]);
+            let initial = render(&mut panel, vec![]);
+            let labels = std::array::from_fn::<_, 6, _>(|i| {
+                format!(
+                    "{} {}",
+                    catalog.text(LogFilter::OPTIONS[i].1),
+                    [100, 0, 27, 67, 0, 0][i]
+                )
+            });
+            let rects = labels.each_ref().map(|label| text(&initial, label));
+            assert!(
+                (rects[0].center().y - rects[5].center().y).abs() < 1.0,
+                "{locale}: {rects:?}"
+            );
+            let opacity = |output: &egui::FullOutput| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text)
+                            if text.galley.job.text == catalog.text("logging_open_dir") =>
+                        {
+                            Some(text.opacity_factor)
+                        }
+                        _ => None,
+                    })
+                    .expect("the open-folder action should be visible")
+            };
+            let (_pending, receive) = mpsc::channel();
+            panel.task = Some((Action::Refresh, receive));
+            for (index, (filter, _)) in LogFilter::OPTIONS.iter().enumerate() {
+                let pos = rects[index].center();
+                for _ in 0..3 {
+                    let output = render(&mut panel, vec![egui::Event::PointerMoved(pos)]);
+                    assert_eq!(opacity(&output), opacity(&initial));
+                    for (key, previous) in labels.iter().zip(rects) {
+                        assert!(
+                            text(&output, key).center().distance(previous.center()) <= 1.0,
+                            "{key}"
+                        );
+                    }
+                }
+                let _ = render(&mut panel, click_events(pos));
+                assert!(panel.filter == *filter, "{}", labels[index]);
+            }
+            panel.task = None;
+            panel.recent.truncate(1);
+            let output = render(&mut panel, vec![]);
+            assert!(
+                text(&output, &labels[5])
+                    .center()
+                    .distance(rects[5].center())
+                    <= 1.0
+            );
+            assert_eq!(opacity(&output), opacity(&initial));
         }
     }
 

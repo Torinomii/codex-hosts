@@ -49,6 +49,27 @@ pub struct Review {
 }
 
 impl Review {
+    /// Use the same target and jump-host policy as other SSH operations.
+    pub(crate) fn cli_config(
+        target: &HostProfile,
+        all: &[HostProfile],
+        commands: &[String],
+    ) -> Result<Self, RemoteFailure> {
+        if target.protocol != Protocol::Ssh {
+            return Err(RemoteFailure::new(
+                "SSH_REQUIRED",
+                "This device CLI tool requires SSH.",
+            ));
+        }
+        Self::new(
+            std::slice::from_ref(target),
+            all,
+            commands.to_vec(),
+            None,
+            None,
+        )
+    }
+
     pub(crate) fn new(
         targets: &[HostProfile],
         all: &[HostProfile],
@@ -1263,6 +1284,31 @@ mod tests {
         assert_eq!(queue.submit(cancelled, review()), "unavailable");
         assert!(!queue.pending());
     }
+    #[tokio::test]
+    async fn cli_config_honors_target_and_jump_approval_settings() {
+        let mut target = HostProfile::new("device".into());
+        let commands = vec!["configure".into(), "ip vrouter lab".into(), "exit".into()];
+        let direct = Review::cli_config(&target, std::slice::from_ref(&target), &commands).unwrap();
+        assert!(!direct.required());
+        assert!(!authorize(Uuid::new_v4(), direct).await.unwrap());
+        let mut jump = HostProfile::new("jump".into());
+        target.jump_host = Some(jump.id);
+        for (target_on, jump_on) in [(false, false), (true, false), (false, true), (true, true)] {
+            target.advanced.require_call_approval = target_on;
+            jump.advanced.require_call_approval = jump_on;
+            let all = [target.clone(), jump.clone()];
+            let review = Review::cli_config(&target, &all, &commands).unwrap();
+            assert_eq!(review.required(), target_on || jump_on);
+            assert_eq!(review.commands, commands);
+            assert_eq!(review.hosts.len(), 2);
+            assert!(review.stdin.is_none());
+        }
+        target.protocol = Protocol::Telnet;
+        let failure = Review::cli_config(&target, &[], &commands).unwrap_err();
+        assert_eq!(failure.code, "SSH_REQUIRED");
+        assert_eq!(&*failure.message, "This device CLI tool requires SSH.");
+    }
+
     #[test]
     fn jump_hosts_can_require_approval_and_telnet_cannot() {
         let mut jump = HostProfile::new("jump".into());

@@ -41,6 +41,76 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        term: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        assert_eq!(term, "vt100");
+        session.channel_success(id)
+    }
+
+    async fn shell_request(
+        &mut self,
+        id: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(id)?;
+        let mut channel = self.channels.remove(&id).unwrap();
+        let observations = Arc::clone(&self.observations);
+        self.workers.spawn(async move {
+            channel.data(&b"CLI banner\r\nfirewall"[..]).await.unwrap();
+            channel.data(&b"# \r\nlogin notice\r\n"[..]).await.unwrap();
+            let mut input = Vec::new();
+            while !input.ends_with(b"\r") {
+                match channel.wait().await.unwrap() {
+                    ChannelMsg::Data { data } => input.extend_from_slice(&data),
+                    ChannelMsg::RequestPty { .. } | ChannelMsg::RequestShell { .. } => {}
+                    other => panic!("expected one CLI query, got {other:?}"),
+                }
+            }
+            observations.received.lock().unwrap().clone_from(&input);
+            match input.as_slice() {
+                b"configure\r" => config_fixture(channel, observations).await,
+                b"show long\r" => send_paged_cli_output(channel).await,
+                b"show split\r" => {
+                    channel.data(&b"firewall# show split\r\nfirewall#"[..]).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    channel.data(&b" is output\r\nfirewall# \x1b"[..]).await.unwrap();
+                    channel.data(&b"[0m"[..]).await.unwrap();
+                }
+                b"show stuck\r" => {
+                    channel.data(&b"show stuck\r\n--More--"[..]).await.unwrap();
+                    while let Some(message) = channel.wait().await {
+                        if let ChannelMsg::Data { data } = message {
+                            observations.received.lock().unwrap().extend_from_slice(&data);
+                            channel.data(&b"--More--"[..]).await.unwrap();
+                        }
+                    }
+                }
+                b"show closed\r" => {
+                    channel.data(&b"partial-test-output\r\n"[..]).await.unwrap();
+                    channel.exit_status(0).await.unwrap();
+                    channel.eof().await.unwrap();
+                    channel.close().await.unwrap();
+                }
+                _ => {
+                    channel
+                        .data(&b"login event\r\nshow version\r\nDCFOS test version\r\nfirewall# \r\nlater event\r\n"[..])
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        Ok(())
+    }
+
     async fn exec_request(
         &mut self,
         id: ChannelId,
@@ -61,6 +131,11 @@ impl server::Handler for TestServer {
             return Ok(());
         }
         self.workers.spawn(async move {
+            if mode == "synthetic-255" {
+                channel.exit_status(255).await.unwrap();
+                channel.close().await.unwrap();
+                return;
+            }
             if mode == "early" {
                 channel.exit_status(7).await.unwrap();
                 channel.close().await.unwrap();
@@ -103,6 +178,113 @@ impl server::Handler for TestServer {
         });
         Ok(())
     }
+}
+
+async fn config_fixture(mut channel: Channel<server::Msg>, observations: Arc<Observations>) {
+    channel
+        .data(&b"configure\r\n\x1b[32mfirewall(con"[..])
+        .await
+        .unwrap();
+    channel.data(&b"fig)#\x1b[0m "[..]).await.unwrap();
+    let mut input = Vec::new();
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => {
+                observations
+                    .received
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&data);
+                input.extend_from_slice(&data);
+                if !input.ends_with(b"\r") {
+                    continue;
+                }
+                let command = std::str::from_utf8(&input[..input.len() - 1]).unwrap();
+                if command == "ip vrouter noecho" {
+                    channel
+                        .data(&b"firewall(config-vrouter)# "[..])
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                channel.data(input.as_slice()).await.unwrap();
+                let response = match command {
+                    "ip vrouter wrong" => "\nother(config-vrouter)# ",
+                    "ip vrouter confirm" => "\nProceed [y/n]",
+                    "ip vrouter closed" => {
+                        channel.eof().await.unwrap();
+                        channel.close().await.unwrap();
+                        return;
+                    }
+                    "ip vrouter stalled" => "\n",
+                    "ip vrouter late" => {
+                        channel
+                            .data(&b"\nfirewall(config-vrouter)# "[..])
+                            .await
+                            .unwrap();
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        "\r\n% Invalid input\r\n"
+                    }
+                    "ip vrouter stderr" => {
+                        channel
+                            .extended_data(1, &b"synthetic diagnostic"[..])
+                            .await
+                            .unwrap();
+                        return;
+                    }
+                    "dnatrule from bad" => {
+                        "\n% Invalid input (synthetic diagnostic)\r\nfirewall(config-vrouter)# "
+                    }
+                    "dnatrule from unclear" => {
+                        "\nrule id = 44\r\nunexpected message\r\nfirewall(config-vrouter)# "
+                    }
+                    "end" => "\nfirewall# \r\n",
+                    cmd if cmd.starts_with("snatrule ") => {
+                        "\nrule id=21\r\nfirewall(config-vrouter)# "
+                    }
+                    cmd if cmd.starts_with("dnatrule ") => {
+                        "\nrule id = 37\r\nfirewall(config-vrouter)# "
+                    }
+                    _ => "\nfirewall(config-vrouter)# ",
+                };
+                if channel.data(response.as_bytes()).await.is_err() {
+                    return;
+                }
+                input.clear();
+            }
+            ChannelMsg::Close | ChannelMsg::Eof => return,
+            _ => {}
+        }
+    }
+}
+
+async fn send_paged_cli_output(mut channel: Channel<server::Msg>) {
+    channel.data(&b"show long\r\n--More--"[..]).await.unwrap();
+    // This marker belongs to a printed line even though it is split at the
+    // packet boundary. Only the live pager below should receive a keystroke.
+    channel.data(&b"\r\n"[..]).await.unwrap();
+    let rows = b"synthetic test row for a long paged response\r\n".repeat(300);
+    for pager in [&b"\x1b[7m--More--\x1b[0m"[..], &b"---- More ---- (67%)"[..]] {
+        channel.data(rows.as_slice()).await.unwrap();
+        let split = pager.len() / 2;
+        channel.data(&pager[..split]).await.unwrap();
+        channel.data(&pager[split..]).await.unwrap();
+        loop {
+            match channel.wait().await.unwrap() {
+                ChannelMsg::Data { data } => {
+                    assert_eq!(data.as_ref(), b" ");
+                    break;
+                }
+                ChannelMsg::WindowAdjusted { .. } => {}
+                other => panic!("expected one page advance, got {other:?}"),
+            }
+        }
+        channel.data(&b"\r\x1b[2K\x08 \x08"[..]).await.unwrap();
+    }
+    channel
+        .data(&b"last test row\r\n\x1b[32mfirewall# \x1b[0m"[..])
+        .await
+        .unwrap();
 }
 
 async fn sudo_fixture(
@@ -549,6 +731,246 @@ async fn stop(client: client::Handle<ServerKeyObserver>, server: tokio::task::Jo
     drop(client);
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_config_confirms_each_mode_tracks_ids_and_sends_exactly_the_reviewed_lines() {
+    let (client, server, observations) = connect_test_server().await;
+    for middle in [
+        vec![],
+        vec![
+            r#"snatrule from "Any" to 192.0.2.1/32 service "500" eif ethernet0/7 trans-to eif-ip mode dynamicport log"#,
+            r#"dnatrule from "Any" to 192.0.2.2/32 service "test" trans-to 192.0.2.3"#,
+        ],
+        vec!["no dnatrule id 37", "no snatrule id 21"],
+    ] {
+        let mut commands = vec!["configure", r#"ip vrouter "trust-vr""#];
+        commands.extend(middle);
+        commands.push("end");
+        let plan =
+            cli_config::Plan::parse(commands.iter().map(|s| s.to_string()).collect()).unwrap();
+        let call = uuid::Uuid::new_v4();
+        let result = plan
+            .run(&client, "lab", call, Duration::from_secs(4))
+            .await
+            .unwrap();
+        let report = serde_json::to_value(result).unwrap();
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["completed"], commands.len());
+        assert_eq!(report["call_id"], call.to_string());
+        assert_eq!(report["expected_modes"][commands.len() - 1], "exec");
+        if commands[2].starts_with("snatrule") {
+            assert_eq!(
+                report["rule_ids"],
+                serde_json::json!([
+                    {"step":3,"kind":"snat","id":21}, {"step":4,"kind":"dnat","id":37}
+                ])
+            );
+        } else {
+            assert_eq!(report["rule_ids"], serde_json::json!([]));
+        }
+        assert_eq!(
+            *observations.received.lock().unwrap(),
+            format!("{}\r", commands.join("\r")).as_bytes()
+        );
+    }
+    stop(client, server).await;
+}
+
+#[tokio::test]
+async fn cli_config_fails_closed_without_confirming_saving_or_replaying() {
+    let (client, server, observations) = connect_test_server().await;
+    for (router, code) in [
+        ("wrong", "CLI_PROMPT_MISMATCH"),
+        ("noecho", "CLI_PROMPT_MISMATCH"),
+        ("confirm", "CLI_INTERACTION_REQUIRED"),
+        ("closed", "CLI_INCOMPLETE"),
+        ("late", "CLI_REJECTED"),
+        ("stderr", "CLI_REJECTED"),
+        ("stalled", "COMMAND_TIMEOUT"),
+    ] {
+        let plan = cli_config::Plan::parse(vec![
+            "configure".into(),
+            format!("ip vrouter {router}"),
+            "end".into(),
+        ])
+        .unwrap();
+        let error = plan
+            .run(&client, "lab", uuid::Uuid::new_v4(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code, "{router}");
+        let error = serde_json::to_value(error).unwrap();
+        assert_eq!(error["cli_progress"]["completed"], 1);
+        assert_eq!(error["cli_progress"]["attempted_step"], 2);
+        assert!(!error.to_string().contains("synthetic diagnostic"));
+        assert_eq!(
+            *observations.received.lock().unwrap(),
+            format!("configure\rip vrouter {router}\r").as_bytes()
+        );
+    }
+    stop(client, server).await;
+}
+
+#[tokio::test]
+async fn cli_config_reports_partial_ids_and_stops_after_the_first_unconfirmed_step() {
+    let (client, server, observations) = connect_test_server().await;
+    for (label, code) in [
+        ("bad", "CLI_REJECTED"),
+        ("unclear", "CLI_UNEXPECTED_OUTPUT"),
+    ] {
+        let plan = cli_config::Plan::parse(vec![
+            "configure".into(),
+            "ip vrouter lab".into(),
+            "snatrule from test".into(),
+            format!("dnatrule from {label}"),
+            "end".into(),
+        ])
+        .unwrap();
+        let error = plan
+            .run(&client, "lab", uuid::Uuid::new_v4(), Duration::from_secs(4))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        let error = serde_json::to_value(error).unwrap();
+        let progress = &error["cli_progress"];
+        assert_eq!(progress["completed"], 3);
+        assert_eq!(progress["attempted_step"], 4);
+        assert_eq!(progress["rule_ids"][0]["id"], 21);
+        if label == "unclear" {
+            assert_eq!(progress["rule_ids"][1]["id"], 44);
+        }
+        assert!(!error.to_string().contains("synthetic diagnostic"));
+        assert_eq!(
+            *observations.received.lock().unwrap(),
+            format!("configure\rip vrouter lab\rsnatrule from test\rdnatrule from {label}\r")
+                .as_bytes()
+        );
+    }
+    stop(client, server).await;
+}
+
+#[tokio::test]
+async fn device_cli_executes_one_query_and_waits_for_the_same_prompt() {
+    assert!(validate_cli_query("show version").is_ok());
+    for rejected in [
+        "show",
+        "show version\nconfigure",
+        "show version; save",
+        "show | reboot",
+    ] {
+        assert!(validate_cli_query(rejected).is_err(), "{rejected}");
+    }
+    let (client, server, observations) = connect_test_server().await;
+    let budget = CaptureBudget::new(MAX_CAPTURE_BYTES);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        cli::query(
+            &client,
+            &CliQuery::new("show version".into(), None).unwrap(),
+            &budget,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.stdout, "DCFOS test version");
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(*observations.received.lock().unwrap(), b"show version\r");
+    stop(client, server).await;
+}
+
+#[tokio::test]
+async fn device_cli_advances_pages_and_recognizes_a_decorated_prompt_beyond_the_capture_limit() {
+    let (client, server, _) = connect_test_server().await;
+    for limit in [MAX_CAPTURE_BYTES, 128] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            cli::query(
+                &client,
+                &CliQuery::new("show long".into(), None).unwrap(),
+                &CaptureBudget::new(limit),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert!(result.stdout.starts_with("--More--\nsynthetic test row"));
+        assert_eq!(result.stdout.matches("--More--").count(), 1);
+        assert_eq!(result.output_truncated, limit == 128);
+        if !result.output_truncated {
+            assert_eq!(result.stdout.matches("synthetic test row").count(), 600);
+            assert!(result.stdout.ends_with("last test row"));
+        }
+    }
+    stop(client, server).await;
+}
+
+#[tokio::test]
+async fn queries_settle_split_prompts_and_stop_a_pager_that_does_not_advance() {
+    let (client, server, observations) = connect_test_server().await;
+    for command in ["show split", "show stuck"] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            cli::query(
+                &client,
+                &CliQuery::new(command.into(), None).unwrap(),
+                &CaptureBudget::new(1024),
+            ),
+        )
+        .await
+        .unwrap();
+        if command == "show split" {
+            assert_eq!(result.unwrap().stdout, "firewall# is output");
+        } else {
+            assert_eq!(result.err().unwrap().code, "CLI_PAGER_STALLED");
+            assert_eq!(*observations.received.lock().unwrap(), b"show stuck\r ");
+        }
+    }
+    stop(client, server).await;
+}
+
+#[tokio::test]
+async fn device_cli_keeps_premature_closure_an_error_with_only_counts() {
+    let (client, server, _) = connect_test_server().await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        cli::query(
+            &client,
+            &CliQuery::new("show closed".into(), None).unwrap(),
+            &CaptureBudget::new(MAX_CAPTURE_BYTES),
+        ),
+    )
+    .await
+    .unwrap();
+    let Err(error) = result else {
+        panic!("a closed shell without a returning prompt must fail");
+    };
+    assert_eq!(error.code, "CLI_INCOMPLETE");
+    assert!(error.message.contains("exit status 0"));
+    assert!(
+        error
+            .message
+            .contains("21 terminal bytes, advanced 0 pages")
+    );
+    assert!(!error.message.contains("partial-test-output"));
+    stop(client, server).await;
+}
+
+#[tokio::test]
+async fn ordinary_exec_preserves_255_without_switching_to_a_terminal() {
+    let (client, server, _) = connect_test_server().await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_command(&client, "synthetic-255", None, &CaptureBudget::new(4096)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.exit_code, 255);
+    assert!(result.stdout.is_empty());
+    stop(client, server).await;
 }
 
 #[tokio::test]

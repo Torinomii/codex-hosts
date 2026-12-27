@@ -28,6 +28,10 @@ fn action(id: usize) -> Option<Event> {
     }
 }
 const CALLBACK: u32 = WM_APP + 1;
+const TRIM_SCHEDULE: u32 = WM_APP + 2;
+const TRIM_CANCEL: u32 = WM_APP + 3;
+const TRIM_TIMER: usize = 1;
+const TRIM_DELAY_MS: u32 = 500;
 /// `build.rs` embeds `assets/icon.ico` under this resource ID.
 const APP_ICON_RESOURCE: u16 = 1;
 
@@ -136,9 +140,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         match msg {
             CALLBACK => {
                 if l as u32 == WM_LBUTTONUP {
+                    KillTimer(hwnd, TRIM_TIMER);
                     emit(Event::Open);
                 }
                 if l as u32 == WM_RBUTTONUP {
+                    KillTimer(hwnd, TRIM_TIMER);
                     let labels = STATE.with(|s| {
                         s.borrow().as_ref().and_then(|s| {
                             s.catalog.lock().ok().map(|c| {
@@ -194,11 +200,25 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 }
                 0
             }
+            TRIM_SCHEDULE => {
+                SetTimer(hwnd, TRIM_TIMER, TRIM_DELAY_MS, None);
+                0
+            }
+            TRIM_CANCEL => {
+                KillTimer(hwnd, TRIM_TIMER);
+                0
+            }
+            WM_TIMER if w == TRIM_TIMER => {
+                KillTimer(hwnd, TRIM_TIMER);
+                trim_working_set();
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, TRIM_TIMER);
                 PostQuitMessage(0);
                 0
             }
@@ -320,6 +340,16 @@ impl Tray {
             *current = catalog.clone();
         }
     }
+    pub fn schedule_trim(&self) {
+        unsafe {
+            PostMessageW(self.hwnd as HWND, TRIM_SCHEDULE, 0, 0);
+        }
+    }
+    pub fn cancel_trim(&self) {
+        unsafe {
+            PostMessageW(self.hwnd as HWND, TRIM_CANCEL, 0, 0);
+        }
+    }
 }
 impl Drop for Tray {
     fn drop(&mut self) {
@@ -331,6 +361,18 @@ impl Drop for Tray {
         }
     }
 }
+/// Hints Windows to trim idle resident pages after hiding the window to the
+/// system tray. Active pages fault back on demand with no state loss.
+fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +480,45 @@ mod tests {
         assert_eq!(action(2), Some(Event::Secrets));
         assert_eq!(action(3), Some(Event::Exit));
         assert_eq!(action(0), None);
+    }
+
+    #[test]
+    fn delayed_trim_message_handles_schedule_cancel_and_timer() {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wide(&format!(
+                "CodexHostsTrayTrimTest-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let definition = WNDCLASSW {
+                lpfnWndProc: Some(procedure),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&definition), 0);
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                wide("Trim Test").as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            // Schedule then cancel does not panic and leaves the window responsive.
+            assert_eq!(SendMessageW(hwnd, TRIM_SCHEDULE, 0, 0), 0);
+            assert_eq!(SendMessageW(hwnd, TRIM_CANCEL, 0, 0), 0);
+            // Direct timer dispatch executes trim_working_set cleanly.
+            assert_eq!(SendMessageW(hwnd, WM_TIMER, TRIM_TIMER, 0), 0);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class.as_ptr(), instance);
+        }
     }
 }

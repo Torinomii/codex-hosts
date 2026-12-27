@@ -3,6 +3,7 @@
 mod activity;
 mod approval;
 mod approval_ui;
+mod binary;
 mod bitwarden;
 mod connection;
 mod credentials;
@@ -45,12 +46,27 @@ fn main() {
                 ..Default::default()
             })
         }
-        Ok(LaunchMode::Mcp) => {
+        Ok(LaunchMode::RestartGui(pid)) => {
+            if !wait_for_previous_gui(pid, 15_000) {
+                std::process::exit(1);
+            }
+            logging::init("gui");
+            launch_gui(ui::LaunchOptions::default())
+        }
+        Ok(LaunchMode::Mcp) if std::env::var_os("CODEX_HOSTS_NO_HOT_RELOAD").is_none() => {
+            mcp::supervisor::run()
+        }
+        Ok(LaunchMode::Mcp | LaunchMode::McpWorker) => {
             logging::init("mcp");
             mcp::run()
         }
         Ok(LaunchMode::Version) => {
             println!("codex-hosts {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Ok(LaunchMode::Capabilities) => {
+            // Pure metadata. Do not start logging, MCP, a GUI or any host provider.
+            println!("{}", mcp::device_capabilities());
             return;
         }
         Err(error) => {
@@ -60,6 +76,31 @@ fn main() {
     };
     logging::shutdown(exit_code);
     std::process::exit(exit_code);
+}
+
+#[cfg(windows)]
+fn wait_for_previous_gui(pid: u32, timeout_ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    // SAFETY: the handle is owned here, used only for waiting and closed exactly once.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            // A fast shutdown may have already removed the process object.
+            return std::io::Error::last_os_error().raw_os_error()
+                == Some(ERROR_INVALID_PARAMETER as i32);
+        }
+        let exited = WaitForSingleObject(process, timeout_ms) == WAIT_OBJECT_0;
+        CloseHandle(process);
+        exited
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_previous_gui(_pid: u32, _timeout_ms: u32) -> bool {
+    true
 }
 
 fn launch_gui(options: ui::LaunchOptions) -> i32 {
@@ -91,6 +132,7 @@ fn launch_gui(options: ui::LaunchOptions) -> i32 {
             .with_icon(icon)
             .with_inner_size([1040.0, 760.0])
             .with_min_inner_size([820.0, 620.0]),
+        wgpu_options: low_memory_wgpu_options(),
         ..Default::default()
     };
     i32::from(
@@ -106,14 +148,63 @@ fn launch_gui(options: ui::LaunchOptions) -> i32 {
     )
 }
 
+fn low_memory_wgpu_options() -> eframe::WgpuConfiguration {
+    use eframe::wgpu;
+
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    #[cfg(windows)]
+    {
+        // Restrict Windows to DX12 so wgpu does not probe Vulkan/OpenGL drivers
+        // into memory; Windows 10+ always provides DX12 via hardware or WARP.
+        setup.instance_descriptor.backends =
+            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+    }
+    // Prefer integrated/low-power GPUs when available and automatically fall
+    // back to Windows WARP on GPU-less Remote Desktop hosts.
+    setup.power_preference =
+        wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+    setup.device_descriptor = std::sync::Arc::new(|adapter| {
+        let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::default()
+        };
+        wgpu::DeviceDescriptor {
+            label: Some("codex-hosts wgpu device"),
+            required_limits: wgpu::Limits {
+                max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.min(8192),
+                ..base_limits
+            },
+            memory_hints: wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
+            },
+            ..Default::default()
+        }
+    });
+    eframe::WgpuConfiguration {
+        surface: eframe::SurfaceConfig::LOW_LATENCY,
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    }
+}
+
 enum LaunchMode {
     TemporarySecrets(uuid::Uuid),
     Gui(Box<ui::LaunchOptions>),
+    RestartGui(u32),
     Mcp,
+    McpWorker,
     Version,
+    Capabilities,
 }
 
 fn parse_args(args: Vec<String>) -> Result<LaunchMode, String> {
+    if args.first().is_some_and(|arg| arg == "--capabilities") {
+        if args.len() != 1 {
+            return Err("--capabilities accepts no other arguments".into());
+        }
+        return Ok(LaunchMode::Capabilities);
+    }
     if args.first().is_some_and(|arg| arg == "--temporary-secrets") {
         if args.len() != 2 {
             return Err("temporary secrets requires only a session UUID".into());
@@ -122,11 +213,27 @@ fn parse_args(args: Vec<String>) -> Result<LaunchMode, String> {
             .map(LaunchMode::TemporarySecrets)
             .map_err(|_| "invalid session UUID".into());
     }
-    if args.first().is_some_and(|arg| arg == "--mcp") {
+    if args.first().is_some_and(|arg| arg == "--wait-pid") {
+        return args
+            .get(1)
+            .filter(|_| args.len() == 2)
+            .and_then(|arg| arg.parse::<u32>().ok())
+            .filter(|pid| *pid != 0)
+            .map(LaunchMode::RestartGui)
+            .ok_or_else(|| "--wait-pid requires one positive process ID".into());
+    }
+    if args
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "--mcp" | "--mcp-worker"))
+    {
         if args.len() != 1 {
-            return Err("--mcp accepts no other arguments".into());
+            return Err(format!("{} accepts no other arguments", args[0]));
         }
-        return Ok(LaunchMode::Mcp);
+        return Ok(if args[0] == "--mcp" {
+            LaunchMode::Mcp
+        } else {
+            LaunchMode::McpWorker
+        });
     }
     if args.first().is_some_and(|arg| arg == "--version") {
         if args.len() != 1 {
@@ -152,6 +259,7 @@ fn parse_args(args: Vec<String>) -> Result<LaunchMode, String> {
                 )
             }
             "--user" => options.prefill.username = Some(next_value(&args, &mut index, flag)?),
+            "--allow-legacy-ssh" => options.prefill.allow_legacy_ssh = Some(next_value(&args, &mut index, flag)?.parse().map_err(|_| "--allow-legacy-ssh needs true or false".to_owned())?),
             "--sudo-enabled" => options.prefill.sudo_enabled = Some(next_value(&args, &mut index, flag)?.parse().map_err(|_| "--sudo-enabled needs true or false".to_owned())?),
             "--su-enabled" => options.prefill.su_enabled = Some(next_value(&args, &mut index, flag)?.parse().map_err(|_| "--su-enabled needs true or false".to_owned())?),
             "--sudo-auth-user" => options.prefill.sudo_users.get_or_insert_with(Vec::new).push(next_value(&args, &mut index, flag)?),
@@ -229,6 +337,8 @@ mod tests {
             "--codex-edit",
             "--alias",
             "example",
+            "--allow-legacy-ssh",
+            "true",
             "--description",
             " notes\n中文 ",
             "--tag",
@@ -245,6 +355,7 @@ mod tests {
         };
         let mut host = crate::model::HostProfile::default();
         host.apply_prefill(&options.prefill);
+        assert!(host.advanced.allow_legacy_ssh);
         assert_eq!(host.description, " notes\n中文 ");
         assert_eq!(host.tags, ["Prod", "web"]);
         let LaunchMode::Gui(options) = parse_args(vec![]).unwrap() else {
@@ -271,7 +382,29 @@ mod tests {
         assert!(error.contains("SSH Agent/Pageant"));
     }
     #[test]
+    #[cfg(windows)]
+    fn restart_timeout_does_not_start_a_second_gui_while_the_first_is_alive() {
+        assert!(!super::wait_for_previous_gui(std::process::id(), 0));
+    }
+
+    #[test]
     fn mcp_and_version_modes_take_no_other_arguments() {
+        assert!(matches!(
+            parse_args(vec!["--mcp-worker".into()]),
+            Ok(LaunchMode::McpWorker)
+        ));
+        assert!(parse_args(vec!["--mcp-worker".into(), "--mcp".into()]).is_err());
+        assert!(matches!(
+            parse_args(vec!["--wait-pid".into(), "123".into()]),
+            Ok(LaunchMode::RestartGui(123))
+        ));
+        assert!(parse_args(vec!["--wait-pid".into(), "0".into()]).is_err());
+        assert!(parse_args(vec!["--wait-pid".into(), "123".into(), "--mcp".into()]).is_err());
+        assert!(matches!(
+            parse_args(vec!["--capabilities".into()]).unwrap(),
+            LaunchMode::Capabilities
+        ));
+        assert!(parse_args(vec!["--capabilities".into(), "--mcp".into()]).is_err());
         assert!(matches!(
             parse_args(vec!["--mcp".into()]).unwrap(),
             LaunchMode::Mcp

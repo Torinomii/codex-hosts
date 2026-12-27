@@ -370,6 +370,7 @@ pub(super) const RETAINED_GLYPH: &str = "∞";
 /// A feature enabled on the host, shown as a small pill after the alias.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowBadge {
+    NetworkDevice,
     Sudo,
     Su,
     CallApproval,
@@ -380,6 +381,7 @@ pub(super) enum RowBadge {
 impl RowBadge {
     fn label(self, catalog: &Catalog) -> &str {
         match self {
+            Self::NetworkDevice => catalog.text("network_device"),
             Self::Sudo => "sudo",
             Self::Su => "su",
             Self::CallApproval => catalog.text("badge_call_approval"),
@@ -390,6 +392,7 @@ impl RowBadge {
 
     fn hint(self, catalog: &Catalog) -> &str {
         catalog.text(match self {
+            Self::NetworkDevice => "network_device_hint",
             Self::Sudo => "sudo_enabled",
             Self::Su => "su_enabled",
             Self::CallApproval => "ssh_call_approval",
@@ -402,13 +405,15 @@ impl RowBadge {
 fn row_badges(host: &HostProfile) -> Vec<RowBadge> {
     let advanced = &host.advanced;
     let ssh = host.protocol == Protocol::Ssh;
+    let os_shell = ssh && !advanced.network_device;
     [
+        (advanced.network_device, RowBadge::NetworkDevice),
         (
-            ssh && advanced.sudo.as_ref().is_some_and(|sudo| sudo.enabled),
+            os_shell && advanced.sudo.as_ref().is_some_and(|sudo| sudo.enabled),
             RowBadge::Sudo,
         ),
         (
-            ssh && advanced.su.as_ref().is_some_and(|su| su.enabled),
+            os_shell && advanced.su.as_ref().is_some_and(|su| su.enabled),
             RowBadge::Su,
         ),
         (
@@ -1209,6 +1214,11 @@ mod tests {
         assert!(!row_badges(&host).contains(&RowBadge::Sudo));
         host.protocol = Protocol::Telnet;
         assert_eq!(row_badges(&host), [RowBadge::CodexHidden]);
+        host.advanced.network_device = true;
+        assert_eq!(
+            row_badges(&host),
+            [RowBadge::NetworkDevice, RowBadge::CodexHidden]
+        );
     }
 
     fn bitwarden_host(alias: &str) -> HostProfile {

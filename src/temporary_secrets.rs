@@ -577,6 +577,21 @@ pub(crate) struct SecretsApp {
 }
 
 impl SecretsApp {
+    pub(crate) fn has_fields(&self) -> bool {
+        !self.vault.fields.is_empty()
+    }
+
+    pub(crate) fn blocks_restart(&self) -> bool {
+        self.has_fields()
+            || self.running.is_some()
+            || self.ssh_approvals.pending()
+            || self.bitwarden_unlocks.pending().is_some()
+            || self
+                .operations
+                .iter()
+                .any(|op| matches!(op.result.status.as_str(), "pending" | "queued" | "running"))
+    }
+
     fn response(&self) -> Response {
         Response {
             schema_version: 1,
@@ -1966,7 +1981,7 @@ pub(crate) fn request_gui(request: Request) -> Result<Response, &'static str> {
     if let Ok(response) = ipc::discover(request.clone()) {
         return check_holder(response);
     }
-    let exe = std::env::current_exe().map_err(|_| "TEMPORARY_WINDOW_FAILED")?;
+    let exe = crate::mcp::supervisor::gui_executable().map_err(|_| "TEMPORARY_WINDOW_FAILED")?;
     let (mut child, shares_job) = spawn_holder(&exe).map_err(|_| "TEMPORARY_WINDOW_FAILED")?;
     let start = Instant::now();
     loop {

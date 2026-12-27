@@ -11,11 +11,13 @@ App approval dialogs require the user's decision. Explain what needs review and 
 | Host `sudo_enabled` / `su_enabled` | Off; independent host Advanced settings | Supplying saved account passwords (not remote sudoers/PAM policy) |
 | Temporary field `requires_approval` | Inherits window default (initially on); user changes in app | One local `temporary_secrets_run` referencing that field |
 
-None of these substitute for another: call approval never supplies a password, trusts a host key, or overrides sudoers/PAM; retained SSH sessions and prior approvals never carry over to a later call.
+Call approval never supplies a password, trusts a host key, or overrides sudoers/PAM. A retained SSH or device Telnet session still requires fresh approval for each call covered by the policy.
 
 ## SSH, SFTP & tunnel approvals
 
-- **Scope**: if `require_call_approval:true` on any execution target or SSH jump hop, one GUI review runs before connecting for **all 15 remote SSH operations**: `probe`, `batch_probe`, `exec`, `exec_stdin`, `exec_many`, `batch_exec`, `exec_sudo`, `exec_su`, `upload_file`, `download_file`, `upload_dir`, `download_dir`, `sftp_stat`, `sftp_list`, and `tunnel_start` (mixed batches include their Telnet targets in the same review).
+- Device CLI previews run offline. Live calls use the saved target and jump-host settings. When all switches are off, Codex Hosts skips the call approval dialog. If a review is enabled, it includes every line and help key in order. Vault unlock and host key trust remain independent.
+
+- **Scope**: if `require_call_approval:true` on any execution target or SSH jump hop, one GUI review runs before connecting for **all 19 remote SSH operations**: `probe`, `batch_probe`, `exec`, `exec_stdin`, `exec_many`, `batch_exec`, `exec_sudo`, `exec_su`, `exec_cli_config`, `ssh_cli_help`, `ssh_cli_trace_check`, `exec_cli_clear`, `upload_file`, `download_file`, `upload_dir`, `download_dir`, `sftp_stat`, `sftp_list`, and `tunnel_start` (mixed batches include their Telnet targets in the same review).
 - **What is reviewed**: exact targets, jump hops, commands, exact `stdin`, `exec_sudo`/`exec_su` execution `user`, SFTP operation/paths/flags, or `ssh -L <local>:<remote>` mapping. For `tunnel_start`, the local loopback port binds before review and releases immediately if rejected/cancelled.
 - **Behavior**: one review covers the whole call (including all hosts in a batch or files in a directory transfer). Waiting calls stay pending; tell the user to check the app (it may flash on the taskbar) and wait. Do not re-submit or open an editor to approve.
 - **Frozen queue & lifetime**: the dialog displays a frozen batch (later arrivals wait in the next batch; queue cap 16; 5-minute expiry). Decisions are single-use.

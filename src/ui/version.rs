@@ -9,6 +9,7 @@ use eframe::egui::{self, RichText};
 use semver::Version;
 use serde::Deserialize;
 
+use crate::binary::BinaryStamp;
 use crate::i18n::Catalog;
 
 const CURRENT_LABEL: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -133,6 +134,13 @@ fn latest_release() -> Option<Version> {
 #[derive(Default)]
 pub(super) struct VersionPopover {
     pub(super) open: bool,
+    executable: Option<PathBuf>,
+    running_sha256: Option<[u8; 32]>,
+    observed: Option<BinaryStamp>,
+    local_task: Option<mpsc::Receiver<Option<BinaryStamp>>>,
+    check_pending: bool,
+    local_update_ready: bool,
+    restart_requested: bool,
     latest: Option<Version>,
     task: Option<mpsc::Receiver<Option<Version>>>,
     last_check: Option<Instant>,
@@ -143,7 +151,73 @@ pub(super) struct VersionPopover {
 }
 
 impl VersionPopover {
+    pub(super) fn watch_executable(ctx: &egui::Context) -> Self {
+        let mut view = Self {
+            executable: crate::binary::watch_path().ok(),
+            ..Self::default()
+        };
+        // Keep a handle to the original file even if a rebuild renames it
+        // before the background thread has finished hashing.
+        if let Some(file) = view
+            .executable
+            .as_ref()
+            .and_then(|path| fs::File::open(path).ok())
+        {
+            view.scan(ctx, move || BinaryStamp::read(file).ok());
+        }
+        view
+    }
+
+    fn scan(
+        &mut self,
+        ctx: &egui::Context,
+        read: impl FnOnce() -> Option<BinaryStamp> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        let repaint = ctx.clone();
+        if std::thread::Builder::new()
+            .name("local-build".into())
+            .spawn(move || {
+                let _ = tx.send(read());
+                repaint.request_repaint();
+            })
+            .is_ok()
+        {
+            self.local_task = Some(rx);
+        }
+    }
+
+    pub(super) fn check_local_binary_update(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.executable.clone() else {
+            return;
+        };
+        if self.local_task.is_some() {
+            self.check_pending = true;
+            return;
+        }
+        let previous = self.observed;
+        self.scan(ctx, move || BinaryStamp::check(&path, previous).ok());
+    }
+
+    fn poll_local(&mut self, ctx: &egui::Context) {
+        let Some(task) = &self.local_task else { return };
+        match task.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Ok(Some(stamp)) => {
+                let running = self.running_sha256.get_or_insert(stamp.sha256);
+                self.local_update_ready = *running != stamp.sha256;
+                self.observed = Some(stamp);
+            }
+            _ => self.local_update_ready = false,
+        }
+        self.local_task = None;
+        if std::mem::take(&mut self.check_pending) {
+            self.check_local_binary_update(ctx);
+        }
+    }
+
     pub(super) fn poll(&mut self, ctx: &egui::Context, automatic: bool) {
+        self.poll_local(ctx);
         if let Some(task) = &self.task {
             let result = match task.try_recv() {
                 Ok(result) => result,
@@ -205,6 +279,13 @@ impl VersionPopover {
                     .frame_when_inactive(false),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if self.local_update_ready {
+            ui.painter().circle_filled(
+                button.rect.right_center() - egui::vec2(8.0, 0.0),
+                3.0,
+                ui.visuals().hyperlink_color,
+            );
+        }
         ui.painter().vline(
             button.rect.left(),
             button.rect.y_range(),
@@ -230,6 +311,7 @@ impl VersionPopover {
             return;
         }
         if !was_open {
+            self.check_local_binary_update(ui.ctx());
             self.skill = InstalledSkill::detect();
             self.requested |= self.last_check.is_none();
             ui.ctx().request_repaint();
@@ -303,6 +385,17 @@ impl VersionPopover {
             });
         });
         ui.separator();
+        if self.local_update_ready {
+            ui.colored_label(
+                ui.visuals().hyperlink_color,
+                catalog.text("version_local_ready"),
+            );
+            if ui.button(catalog.text("version_restart")).clicked() {
+                self.restart_requested = true;
+                self.open = false;
+            }
+            ui.separator();
+        }
         egui::Grid::new("version_details")
             .spacing([14.0, 5.0])
             .show(ui, |ui| {
@@ -359,10 +452,176 @@ impl VersionPopover {
     }
 }
 
+impl super::HostsApp {
+    pub(super) fn handle_local_restart(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.version.restart_requested)
+            || !self.version.local_update_ready
+            || self.launch.codex_edit
+            || self.exiting
+        {
+            return;
+        }
+        if self.has_blocking_modal()
+            || self.file_picker.is_some()
+            || self.onepassword.reading()
+            || self.approval_unlock.is_some()
+            || self
+                .temporary
+                .as_ref()
+                .is_some_and(crate::temporary_secrets::SecretsApp::blocks_restart)
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.saving || editor.has_unsaved_changes())
+            || self.vault_job.is_some()
+            || self.pending_vault_save.is_some()
+            || self.testing_all
+            || !self.tests_idle()
+            || self.tunnels_window.is_starting()
+            || self.tunnels.running_count() > 0
+            || self
+                .file_transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.is_running())
+        {
+            self.set_status(
+                super::StatusKind::Warning,
+                self.catalog.text("version_restart_blocked").to_owned(),
+            );
+            return;
+        }
+        let Some(path) = &self.version.executable else {
+            return;
+        };
+        let mut command = Command::new(path);
+        command
+            .arg("--wait-pid")
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
+        }
+        if command.spawn().is_err() {
+            self.set_status_key("version_restart_failed");
+            return;
+        }
+        self.exiting = true;
+        // Close the discovery IPC pipe and tray handle immediately so the
+        // replacement process never wakes this exiting window and quits.
+        self.temporary = None;
+        self.tray = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::tests::{click_events, find_text_rect};
+
+    #[test]
+    fn restart_preserves_a_pending_host_dialog_and_an_open_file_picker() {
+        let ctx = egui::Context::default();
+        let mut app = crate::ui::tests::metadata_test_app(&ctx, "en", Default::default());
+        app.version.local_update_ready = true;
+        app.delete_prompt = true;
+        app.version.restart_requested = true;
+        app.handle_local_restart(&ctx);
+        assert_eq!(app.status.text, app.catalog.text("version_restart_blocked"));
+        app.delete_prompt = false;
+        app.status.text.clear();
+        app.file_picker = Some(crate::ui::FilePicker {
+            result: mpsc::channel().1,
+            apply: Box::new(|_, _| {}),
+        });
+        app.version.restart_requested = true;
+        app.handle_local_restart(&ctx);
+        assert_eq!(app.status.text, app.catalog.text("version_restart_blocked"));
+        assert!(!app.exiting);
+    }
+
+    #[test]
+    fn local_build_checks_compare_to_the_running_hash_even_after_a_rollback() {
+        let path = env::temp_dir().join(format!("local-build-{}", uuid::Uuid::new_v4()));
+        fs::write(&path, b"original").unwrap();
+        let ctx = egui::Context::default();
+        let mut view = VersionPopover {
+            executable: Some(path.clone()),
+            ..Default::default()
+        };
+        let check = |view: &mut VersionPopover| {
+            view.check_local_binary_update(&ctx);
+            let start = Instant::now();
+            while view.local_task.is_some() {
+                view.poll_local(&ctx);
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            view.local_update_ready
+        };
+        assert!(!check(&mut view));
+        let original = view.running_sha256.unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(check(&mut view));
+        assert!(check(&mut view));
+        fs::write(&path, b"original").unwrap();
+        assert!(!check(&mut view));
+        assert_eq!(view.running_sha256, Some(original));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restart_is_visible_in_every_locale_and_refuses_to_discard_temporary_fields() {
+        for locale in ["en", "ja", "zh-CN", "zh-TW"] {
+            let ctx = egui::Context::default();
+            crate::ui::configure_fonts(&ctx, locale);
+            let mut app = crate::ui::tests::metadata_test_app(&ctx, locale, Default::default());
+            app.temporary = Some(crate::temporary_secrets::isolated_test_app());
+            app.version.local_update_ready = true;
+            app.version.open = true;
+            let frame = |app: &mut crate::ui::HostsApp, events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(820.0, 620.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.render(ui),
+                )
+            };
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+            let shown = frame(&mut app, vec![]);
+            assert!(
+                find_text_rect(&shown.shapes, app.catalog.text("version_local_ready")).is_some()
+            );
+            let button =
+                find_text_rect(&shown.shapes, app.catalog.text("version_restart")).unwrap();
+            frame(&mut app, click_events(button.center()));
+            assert_eq!(app.status.text, app.catalog.text("version_restart_blocked"));
+            assert!(!app.exiting);
+            assert!(app.temporary.as_ref().unwrap().has_fields());
+
+            // Unsaved host editor changes must also block local restart.
+            app.temporary = None;
+            app.status.text.clear();
+            app.editor.as_mut().unwrap().profile.address = "unsaved.invalid".into();
+            app.version.restart_requested = true;
+            app.handle_local_restart(&ctx);
+            assert_eq!(app.status.text, app.catalog.text("version_restart_blocked"));
+            assert!(!app.exiting);
+        }
+    }
 
     #[test]
     fn only_published_stable_tags_produce_a_version() {

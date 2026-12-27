@@ -208,6 +208,44 @@ if ((Test-Within $skillSource $installedSkill) -or (Test-Within $installedSkill 
     throw "Source and installation must be separate, non-nested paths: $skillSource / $installedSkill"
 }
 
+function Move-LockedExecutableAside([string]$ExePath) {
+    $dir = Split-Path -Parent $ExePath
+    $leaf = Split-Path -Leaf $ExePath
+    if (Test-Path -LiteralPath $dir -PathType Container) {
+        Get-ChildItem -LiteralPath $dir -Filter "$leaf.old-*" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.Name -notmatch '^codex-hosts\.exe\.old-\d{14}-[0-9a-f]{6}$') { return }
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop } catch {}
+        }
+    }
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $null }
+    try {
+        $stream = [IO.File]::Open($ExePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $stream.Dispose()
+        return $null
+    } catch {
+        $backup = Join-Path $dir ("$leaf.old-" + (Get-Date -Format 'yyyyMMddHHmmss') + '-' + ([Guid]::NewGuid().ToString('N').Substring(0, 6)))
+        Move-Item -LiteralPath $ExePath -Destination $backup -ErrorAction Stop
+        Write-Host "Running executable moved aside for hot rebuild: $backup"
+        return $backup
+    }
+}
+
+function Restore-MovedExecutable([string]$BackupPath, [string]$ExePath) {
+    if ($BackupPath -and (Test-Path -LiteralPath $BackupPath -PathType Leaf)) {
+        try {
+            if (Test-Path -LiteralPath $ExePath -PathType Leaf) {
+                $failed = "$ExePath.failed-$([Guid]::NewGuid().ToString('N'))"
+                Move-Item -LiteralPath $ExePath -Destination $failed -ErrorAction Stop
+                Write-Warning "Kept failed build output at $failed"
+            }
+            Move-Item -LiteralPath $BackupPath -Destination $ExePath -ErrorAction Stop
+            Write-Host "Restored previous executable after build failure: $ExePath"
+        } catch {
+            Write-Warning "Could not restore previous executable from $BackupPath to ${ExePath}: $($_.Exception.Message)"
+        }
+    }
+}
+
 Write-Host "[1/4] Check environment and package ($RepositoryRoot)"
 Write-Host "Windows / PowerShell $($PSVersionTable.PSVersion). Installation: $installedSkill"
 Assert-Skill $skillSource
@@ -222,10 +260,16 @@ if ($ReleasePackage) {
     if (-not $SkipBuild -and (Confirm-Step 'Start cargo build --locked --release now?' $Build.IsPresent)) {
         if (-not $ready) { throw 'Build environment is incomplete. Follow the instructions above, reopen the terminal, and rerun; or use a release ZIP.' }
         Push-Location $RepositoryRoot
+        $movedBackup = $null
         try {
+            $movedBackup = Move-LockedExecutableAside $releaseExecutable
             # Explicit target and directory avoid stale output from custom Cargo environment/config.
             & cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir (Join-Path $RepositoryRoot 'target')
             if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE). No installation was changed." }
+            Assert-Executable $releaseExecutable
+        } catch {
+            Restore-MovedExecutable $movedBackup $releaseExecutable
+            throw
         } finally { Pop-Location }
     } else {
         Write-Host 'Compilation skipped; only an existing executable can be installed.'

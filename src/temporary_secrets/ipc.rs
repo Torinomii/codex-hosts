@@ -1,16 +1,13 @@
 //! Same-user IPC for field references and SSH call reviews. Vault values never enter it.
 use std::io;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{Envelope, Request, Response};
@@ -24,13 +21,13 @@ fn pipe_name(session: Uuid) -> String {
 }
 
 pub(super) struct Server {
-    stop: Arc<AtomicBool>,
+    stop: watch::Sender<bool>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.stop.send(true);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -60,8 +57,7 @@ impl Server {
         inbox: mpsc::SyncSender<Envelope>,
         context: egui::Context,
     ) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let (stop, mut stop_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker = thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -86,21 +82,22 @@ impl Server {
                     return;
                 }
                 let permits = Arc::new(tokio::sync::Semaphore::new(8));
-                while !flag.load(Ordering::Relaxed) {
-                    let permit = match tokio::time::timeout(
-                        Duration::from_millis(100),
-                        permits.clone().acquire_owned(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(permit)) => permit,
-                        _ => continue,
+                loop {
+                    let permit = tokio::select! {
+                        biased;
+                        _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                        acquired = permits.clone().acquire_owned() => match acquired {
+                            Ok(permit) => permit,
+                            Err(_) => break,
+                        },
                     };
-                    match tokio::time::timeout(Duration::from_millis(100), listener.connect()).await
-                    {
-                        Err(_) => continue,
-                        Ok(Err(_)) => break,
-                        Ok(Ok(())) => {}
+                    let connected_result = tokio::select! {
+                        biased;
+                        _ = stop_rx.wait_for(|&stopped| stopped) => break,
+                        result = listener.connect() => result,
+                    };
+                    if connected_result.is_err() {
+                        break;
                     }
                     // Keep the connected handle alive while creating its replacement. No name gap.
                     let next = match create_private_pipe(&name, false) {
@@ -527,6 +524,22 @@ mod tests {
         });
         assert!(caller.join().unwrap().is_err());
     }
+    #[test]
+    fn shutdown_releases_the_pipe_even_with_an_unanswered_gui_request() {
+        let session = Uuid::new_v4();
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let server = Server::start(session, sender.clone(), egui::Context::default()).unwrap();
+        let caller = thread::spawn(move || call(session, Request::Status));
+        let pending = receiver.recv_timeout(IO_TIMEOUT).unwrap();
+        let start = std::time::Instant::now();
+        drop(server);
+        assert!(start.elapsed() < IO_TIMEOUT);
+        assert!(caller.join().unwrap().is_err());
+        assert!(pending.reply.is_closed());
+        let replacement = Server::start(session, sender, egui::Context::default()).unwrap();
+        drop(replacement);
+    }
+
     #[test]
     fn pipe_is_exclusive_and_session_expires_on_drop() {
         let session = Uuid::new_v4();

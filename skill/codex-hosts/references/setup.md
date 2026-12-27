@@ -20,6 +20,7 @@ tool_timeout_sec = 86400
 ```
 
 - `tool_timeout_sec` (seconds) includes user approval wait time; remote tool timeout parameters are in milliseconds.
-- To prompt in the client on read-only open-world calls, configure `approval_mode = "prompt"` for `probe`, `batch_probe`, `sftp_stat`, and `sftp_list`.
+- To prompt in the client on read-only open-world calls, configure `approval_mode = "prompt"` for `probe`, `batch_probe`, `sftp_stat`, `sftp_list`, `ssh_cli_help`, and `ssh_cli_trace_check`.
+- **Automatic hot reload**: `--mcp` runs a transparent stdio supervisor that reloads a newly replaced binary once idle (without active tunnels or background transfers), replaying initialization and emitting `notifications/tools/list_changed`. After local source edits, rebuild via `pwsh -NoProfile -File .\scripts\reload-local.ps1`; set `CODEX_HOSTS_NO_HOT_RELOAD=1` to disable.
 - **Version checks**: click the lower-right version in the app to compare **Installed app** with **Installed Skill** ([VERSION](../VERSION)), or run `bin\codex-hosts.exe --version | more` from the Skill folder.
 - **Schema mismatch**: treat the running server's `initialize` instructions and live tool schemas as authoritative. If they differ from this Skill, report the mismatch so the user can update or restart the server/session.

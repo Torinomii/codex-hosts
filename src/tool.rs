@@ -51,6 +51,8 @@ pub(crate) struct HostSummary {
     pub(crate) jump_host: Option<String>,
     pub(crate) verified: bool,
     pub(crate) auth_persistence: AuthPersistence,
+    pub(crate) network_device: bool,
+    pub(crate) allow_legacy_ssh: bool,
     pub(crate) require_call_approval: bool,
     pub(crate) max_channels: usize,
     pub(crate) remote_env: RemoteEnv,
@@ -123,6 +125,41 @@ impl BatchResult {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn failed_fixture() -> Self {
+        let results = ["BATCH_CANCELLED", "CONNECT_FAILED", "COMMAND_TIMEOUT"]
+            .map(|code| BatchItem::Failure(RemoteFailure::new(code, "Synthetic failure.")));
+        Self {
+            schema_version: SCHEMA_VERSION,
+            status: "completed_with_errors",
+            action: "batch_exec",
+            duration_ms: 1,
+            results: results.into(),
+            summary: BatchSummary {
+                requested: 3,
+                succeeded: 0,
+                remote_errors: 0,
+                failed: 2,
+                cancelled: 1,
+            },
+        }
+    }
+
+    pub(crate) fn first_error_code(&self) -> Option<&'static str> {
+        self.results
+            .iter()
+            .find_map(|item| match item {
+                BatchItem::Failure(error) if error.code != "BATCH_CANCELLED" => Some(error.code),
+                _ => None,
+            })
+            .or_else(|| {
+                self.results.iter().find_map(|item| match item {
+                    BatchItem::Failure(error) => Some(error.code),
+                    _ => None,
+                })
+            })
+    }
+
     pub(crate) fn activity_summary(&self) -> (&'static str, usize, usize) {
         (self.status, self.summary.succeeded, self.summary.requested)
     }
@@ -132,6 +169,7 @@ impl BatchResult {
 pub(crate) enum BatchAction {
     Probe,
     Exec(String),
+    CliQuery(ssh::CliQuery),
 }
 
 #[derive(Debug, Serialize)]
@@ -182,6 +220,7 @@ pub(crate) fn list_hosts(
             _ if host.is_vault_host() => true,
             _ => credentials::has(host.id, credentials::login_password_kind(host)).unwrap_or(false),
         };
+        let os_shell = host.protocol == Protocol::Ssh && !host.advanced.network_device;
         hosts.push(HostSummary {
             alias: host.alias.clone(),
             description: host.description.clone(),
@@ -202,19 +241,24 @@ pub(crate) fn list_hosts(
                 .map(|item| item.alias.clone()),
             verified: host.verified,
             auth_persistence: host.effective_auth_persistence(),
+            network_device: host.advanced.network_device,
+            allow_legacy_ssh: host.protocol == Protocol::Ssh && host.advanced.allow_legacy_ssh,
             require_call_approval: host.protocol == Protocol::Ssh
                 && host.advanced.require_call_approval,
             max_channels: host.advanced.max_channels(),
-            remote_env: host.advanced.remote_env,
-            sudo_enabled: host.protocol == Protocol::Ssh
-                && host.advanced.sudo.as_ref().is_some_and(|sudo| sudo.enabled),
-            sudo_login_password_available: crate::sudo::login_password_available(host),
-            su_enabled: host.protocol == Protocol::Ssh
-                && host.advanced.su.as_ref().is_some_and(|su| su.enabled),
+            remote_env: if host.advanced.network_device {
+                RemoteEnv::Auto
+            } else {
+                host.advanced.remote_env
+            },
+            sudo_enabled: os_shell && host.advanced.sudo.as_ref().is_some_and(|sudo| sudo.enabled),
+            sudo_login_password_available: os_shell && crate::sudo::login_password_available(host),
+            su_enabled: os_shell && host.advanced.su.as_ref().is_some_and(|su| su.enabled),
             sudo_credentials: host
                 .advanced
                 .sudo
                 .as_ref()
+                .filter(|_| !host.advanced.network_device)
                 .map(|sudo| {
                     sudo.credentials
                         .iter()
@@ -274,8 +318,13 @@ pub(crate) async fn execute_batch(
     let hosts = resolve_batch_hosts(&store, &aliases)?;
     let snapshot = Arc::new(store.hosts);
     let command = match &action {
-        BatchAction::Probe => "hostname",
+        BatchAction::Probe => connection::probe_review(&hosts),
+        BatchAction::Exec(command) if hosts.iter().any(|host| host.advanced.network_device) => {
+            ssh::device::validate(command, None)?;
+            command
+        }
         BatchAction::Exec(command) => command,
+        BatchAction::CliQuery(query) => query.command(),
     };
     let approved = activity
         .authorize(crate::approval::Review::new(
@@ -367,6 +416,17 @@ pub(crate) async fn execute_batch(
                             )
                             .await
                         }
+                        BatchAction::CliQuery(command) => {
+                            if host.protocol != Protocol::Ssh {
+                                Err(RemoteFailure::new(
+                                    "SSH_REQUIRED",
+                                    "The device CLI query mode requires an SSH host.",
+                                ))
+                            } else {
+                                ssh::execute_cli_query(&host, &snapshot, command, operation_limits)
+                                    .await
+                            }
+                        }
                     }
                 };
                 let work_result = match outcome {
@@ -455,7 +515,7 @@ pub(crate) async fn execute_batch(
         status,
         action: match action.as_ref() {
             BatchAction::Probe => "batch_probe",
-            BatchAction::Exec(_) => "batch_exec",
+            BatchAction::Exec(_) | BatchAction::CliQuery(_) => "batch_exec",
         },
         duration_ms: started_at.elapsed().as_millis(),
         results: values,
@@ -844,7 +904,7 @@ pub(crate) fn find_host_in<'a>(
     Ok(host)
 }
 
-fn validate_alias(alias: &str) -> Result<(), RemoteFailure> {
+pub(crate) fn validate_alias(alias: &str) -> Result<(), RemoteFailure> {
     if alias.trim().is_empty() || alias.len() > MAX_ALIAS_BYTES {
         return Err(RemoteFailure::new(
             "ALIAS_INVALID",
@@ -926,7 +986,9 @@ mod tests {
             username: "u".into(),
             ..Default::default()
         });
+        store.hosts[1].advanced.allow_legacy_ssh = true;
         let listed = list_hosts(&store, vec![]).unwrap();
+        assert!(listed.hosts[0].allow_legacy_ssh);
         assert_eq!(listed.hosts.len(), 1);
         assert_eq!(listed.hosts[0].alias, "open");
         assert_eq!(listed.hosts[0].max_channels, 8);
@@ -992,6 +1054,8 @@ mod tests {
     #[test]
     fn batch_output_budget_preserves_utf8_and_reports_truncation() {
         let mut result = crate::ssh::RemoteResult {
+            trace_warning: None,
+            log_filter_result: None,
             status: "ok",
             alias: "host-1".to_owned(),
             exit_code: 0,
@@ -1016,6 +1080,8 @@ mod tests {
     fn stopping_batches_stop_after_a_non_zero_exit_as_well_as_a_failure() {
         let result = |status, exit_code| {
             BatchItem::Success(crate::ssh::RemoteResult {
+                trace_warning: None,
+                log_filter_result: None,
                 status,
                 alias: "host-1".to_owned(),
                 exit_code,
@@ -1056,6 +1122,8 @@ mod tests {
     #[test]
     fn final_batch_json_including_escaping_stays_inside_budget() {
         let make_result = |alias: &str| crate::ssh::RemoteResult {
+            trace_warning: None,
+            log_filter_result: None,
             status: "ok",
             alias: alias.to_owned(),
             exit_code: 0,

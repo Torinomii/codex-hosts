@@ -44,6 +44,9 @@ pub(super) struct OpenHostEditorParams {
     /// Alias of a verified SSH host to use as the jump host.
     #[serde(default)]
     pub jump_host: Option<String>,
+    /// Prefill the opt-in for weaker SSH algorithms on this host only.
+    #[serde(default)]
+    pub allow_legacy_ssh: Option<bool>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -89,7 +92,7 @@ pub(super) async fn open_host_editor(
             "open_host_editor needs the alias to create or edit.",
         ));
     }
-    let exe = std::env::current_exe()
+    let exe = super::supervisor::gui_executable()
         .map_err(|error| RemoteFailure::new("EDITOR_LAUNCH_FAILED", error.to_string()))?;
     let result_path =
         std::env::temp_dir().join(format!("codex-hosts-editor-{}.json", uuid::Uuid::new_v4()));
@@ -155,6 +158,10 @@ fn push_args(command: &mut tokio::process::Command, params: &OpenHostEditorParam
     flag("--key-path", &params.key_path);
     flag("--agent-key-fingerprint", &params.agent_key_fingerprint);
     flag("--jump-host", &params.jump_host);
+    flag(
+        "--allow-legacy-ssh",
+        &params.allow_legacy_ssh.map(|enabled| enabled.to_string()),
+    );
     flag("--description", &params.description);
     flag("--observed-fingerprint", &params.observed_fingerprint);
     flag("--observed-algorithm", &params.observed_algorithm);
@@ -265,6 +272,7 @@ mod tests {
             key_path: None,
             agent_key_fingerprint: None,
             jump_host: None,
+            allow_legacy_ssh: Some(false),
             description: Some("a \"quoted\" note".into()),
             tags: Some(vec!["prod".into(), "web".into()]),
             sudo_enabled: None,
@@ -291,6 +299,8 @@ mod tests {
                 "2222",
                 "--protocol",
                 "ssh",
+                "--allow-legacy-ssh",
+                "false",
                 "--description",
                 "a \"quoted\" note",
                 "--observed-fingerprint",

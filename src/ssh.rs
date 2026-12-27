@@ -11,12 +11,13 @@ use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::{
     Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyBase64, load_secret_key,
 };
-use russh::{ChannelMsg, Disconnect};
+use russh::{AlgorithmKind, ChannelMsg, Disconnect, Preferred, cipher, kex, mac};
 use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
+use tokio_util::either::Either;
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
@@ -27,6 +28,16 @@ use crate::credentials::{self, CredentialKind};
 use crate::fido;
 use crate::model::{HostProfile, Retention, SshAuth, chain_retention, resolve_ssh_chain};
 use crate::vault_hosts;
+
+mod cli;
+pub(crate) use cli::Query as CliQuery;
+pub(crate) use cli::config as cli_config;
+pub(crate) use cli::device;
+pub(crate) use cli::help::HelpTopic;
+pub(crate) use cli::trace as cli_trace;
+#[cfg(test)]
+pub(crate) use cli::validate_query as validate_cli_query;
+pub(crate) use cli::vpn as cli_vpn;
 
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 #[cfg(test)]
@@ -41,6 +52,7 @@ const CONNECTION_REAPER_INTERVAL: Duration = Duration::from_secs(30);
 /// Retained sessions send keepalives so NAT and idle-cutting middleboxes keep the
 /// path open between calls; three misses count as a dead link.
 const RETAINED_KEEPALIVE_MAX: usize = 3;
+const LEGACY_SSH_RETRY_DELAY: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const WINDOWS_OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
@@ -66,6 +78,10 @@ pub const TOTAL_TIMEOUT_CODE: &str = "OPERATION_TIMEOUT";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) log_filter_result: Option<device::LogFilterResult>,
     pub status: &'static str,
     pub alias: String,
     pub exit_code: i32,
@@ -90,6 +106,8 @@ pub struct RemoteResult {
 pub struct RemoteCommandResult {
     pub index: usize,
     pub status: &'static str,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(crate) execution: Option<device::Execution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub stdout: String,
@@ -105,6 +123,10 @@ pub struct RemoteCommandResult {
 pub struct RemoteManyResult {
     pub status: &'static str,
     pub alias: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) failure: Option<device::StepFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) trace_warning: Option<&'static str>,
     pub results: Vec<RemoteCommandResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_fingerprint: Option<String>,
@@ -148,6 +170,18 @@ pub struct RemoteFailure {
     pub host_id: Option<uuid::Uuid>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub host_key: Option<Box<HostKeyFailure>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_ssh_needed: Option<Box<LegacySshNeeded>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cli_progress: Option<Box<cli_config::Progress>>,
+    #[serde(skip)]
+    pub(crate) cli_reconnect: Option<Box<CliReconnect>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CliReconnect {
+    ShellClosedBeforeQuery,
+    Retry { command_timeout: Option<Duration> },
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -160,9 +194,53 @@ pub struct HostKeyFailure {
     pub expected_algorithm: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_algorithm: Option<Box<str>>,
+    #[serde(skip)]
+    pub(crate) observed_endpoint: Option<(String, u16)>,
+    #[serde(skip)]
+    pub(crate) retry_not_before: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LegacySshNeeded {
+    pub(crate) alias: String,
+    pub(crate) address: String,
+    pub(crate) port: u16,
+    pub(crate) reason: &'static str,
+    pub(crate) is_jump: bool,
+    #[serde(skip)]
+    pub(crate) hop_host_id: uuid::Uuid,
+    #[serde(skip)]
+    pub(crate) retry_not_before: Option<Instant>,
 }
 
 impl RemoteFailure {
+    fn legacy_required(host: &HostProfile, reason: &'static str) -> Self {
+        let category = match reason {
+            "kex" => "KEX",
+            "host_key" => "host key",
+            "mac" => "MAC",
+            _ => "cipher",
+        };
+        let mut failure = Self::new(
+            "SSH_LEGACY_REQUIRED",
+            format!(
+                "The server requires legacy SSH algorithms ({category}), so enable Legacy SSH algorithms in the host's Advanced settings to connect."
+            ),
+        );
+        failure.host_alias = Some(host.alias.clone().into_boxed_str());
+        failure.host_id = Some(host.id);
+        failure.legacy_ssh_needed = Some(Box::new(LegacySshNeeded {
+            alias: host.alias.clone(),
+            address: host.address.clone(),
+            port: host.port,
+            reason,
+            is_jump: false,
+            hop_host_id: host.id,
+            retry_not_before: Some(Instant::now() + LEGACY_SSH_RETRY_DELAY),
+        }));
+        failure
+    }
+
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: "error",
@@ -171,10 +249,17 @@ impl RemoteFailure {
             host_alias: None,
             host_id: None,
             host_key: None,
+            legacy_ssh_needed: None,
+            cli_progress: None,
+            cli_reconnect: None,
         }
     }
 
-    fn host_key(host: &HostProfile, observed: ObservedHostKey) -> Self {
+    fn host_key(
+        host: &HostProfile,
+        observed: ObservedHostKey,
+        retry_not_before: Option<Instant>,
+    ) -> Self {
         let expected = host
             .host_fingerprint
             .clone()
@@ -200,7 +285,12 @@ impl RemoteFailure {
                 observed_fingerprint: Some(observed.fingerprint.into_boxed_str()),
                 expected_algorithm: host.host_key_algorithm.clone().map(String::into_boxed_str),
                 observed_algorithm: Some(observed.algorithm.into_boxed_str()),
+                observed_endpoint: Some((host.address.clone(), host.port)),
+                retry_not_before,
             })),
+            legacy_ssh_needed: None,
+            cli_progress: None,
+            cli_reconnect: None,
         }
     }
 }
@@ -248,6 +338,9 @@ struct SessionKey {
     probe_scope: Option<uuid::Uuid>,
     tunnel_scope: Option<uuid::Uuid>,
     host_id: uuid::Uuid,
+    network_device: bool,
+    allow_legacy_ssh: bool,
+    login_password_id: Option<uuid::Uuid>,
     address: String,
     port: u16,
     username: String,
@@ -285,6 +378,9 @@ impl SessionKey {
             probe_scope: vault_hosts::probe::scope(),
             tunnel_scope: None,
             host_id: host.id,
+            network_device: host.advanced.network_device,
+            allow_legacy_ssh: host.advanced.allow_legacy_ssh,
+            login_password_id: host.login_password_id,
             address: host.address.trim().to_owned(),
             port: host.port,
             username: host.username.trim().to_owned(),
@@ -301,6 +397,7 @@ impl SessionKey {
 
 struct PooledSession {
     key: SessionKey,
+    terminal: AsyncMutex<Option<cli::Shell>>,
     handle: Arc<client::Handle<ServerKeyObserver>>,
     parent: Option<Arc<PooledSession>>,
     verified_host_key: VerifiedHostKey,
@@ -424,6 +521,22 @@ impl SessionPool {
                 "The shared SSH connection was lost; this batch will not reconnect automatically.",
             ));
         }
+        // The editor and MCP server can be different processes. Retire a
+        // superseded device login before it occupies another VTY.
+        let obsolete = state.drain(|entry| {
+            let old = &entry.session.key;
+            old.host_id == key.host_id
+                && (old.network_device
+                    || key.network_device
+                    || old.allow_legacy_ssh != key.allow_legacy_ssh)
+                && old.probe_scope == key.probe_scope
+                && old.tunnel_scope == key.tunnel_scope
+                && entry.retention.is_some()
+                && (old != key
+                    || entry.retention != retention
+                    || entry.idle_expired(Instant::now()))
+        });
+        disconnect_sessions(obsolete);
         let closed = state
             .entries
             .get(key)
@@ -792,6 +905,7 @@ async fn acquire_cross_process_hardware_lock() -> Result<(), RemoteFailure> {
 }
 
 pub fn invalidate_profile(host_id: uuid::Uuid) {
+    crate::telnet::device::disconnect(Some(host_id));
     let sessions = session_pool().invalidate_host(host_id);
     for session in sessions {
         ssh_runtime().spawn(async move {
@@ -862,6 +976,60 @@ pub(crate) async fn execute_many_bounded(
     .await
 }
 
+pub(crate) async fn execute_cli_query(
+    profile: &HostProfile,
+    hosts: &[HostProfile],
+    command: &CliQuery,
+    limits: OperationLimits,
+) -> Result<RemoteResult, RemoteFailure> {
+    if profile.advanced.network_device {
+        return device::one(profile, hosts, device::Request::Query(command), limits).await;
+    }
+    run_with_optional_timeout(
+        limits.total_timeout,
+        TOTAL_TIMEOUT_CODE,
+        "The complete SSH CLI query exceeded its time limit.",
+        async {
+            let first = execute_operation_async(
+                profile,
+                hosts,
+                Command::CliQuery {
+                    command,
+                    reconnect: true,
+                },
+                limits,
+            )
+            .await;
+            let Some(CliReconnect::Retry { command_timeout }) = first
+                .as_ref()
+                .err()
+                .and_then(|error| error.cli_reconnect.as_deref())
+                .copied()
+            else {
+                return first;
+            };
+            let audit =
+                crate::logging::Span::new("ssh", "cli_shell_reconnect", Some(&profile.alias));
+            let result = execute_operation_async(
+                profile,
+                hosts,
+                Command::CliQuery {
+                    command,
+                    reconnect: false,
+                },
+                OperationLimits {
+                    command_timeout,
+                    ..limits
+                },
+            )
+            .await;
+            audit.finish(&result, || serde_json::json!({}));
+            result
+        },
+    )
+    .await
+}
+
 /// Disconnect every pooled session that no operation is using. MCP mode calls
 /// this after each tool call so a long-lived process still authenticates once
 /// per call unless a host opts into retention.
@@ -881,7 +1049,7 @@ pub(crate) fn disconnect_all() -> usize {
 /// disconnect never cuts a running command.
 pub(crate) fn disconnect_host(host_id: Option<uuid::Uuid>) -> usize {
     let (idle, in_use) = session_pool().release(host_id);
-    disconnect_sessions(idle) + in_use
+    disconnect_sessions(idle) + in_use + crate::telnet::device::disconnect(host_id)
 }
 
 fn disconnect_sessions(sessions: Vec<Arc<PooledSession>>) -> usize {
@@ -950,6 +1118,10 @@ enum Command<'a> {
         command: &'a str,
         stdin: Option<&'a str>,
     },
+    CliQuery {
+        command: &'a CliQuery,
+        reconnect: bool,
+    },
     Sudo(crate::sudo::Launch),
     Su(crate::sudo::Launch<crate::su::AuthProtocol>),
 }
@@ -1006,7 +1178,15 @@ async fn execute_operation_async(
     };
     let (sessions, verified_host_keys, auth_key_fingerprints) =
         connect_chain(profile, hosts, limits).await?;
+    let reconnect_on_close = matches!(
+        operation,
+        Command::CliQuery {
+            reconnect: true,
+            ..
+        }
+    );
     let capture_budget = CaptureBudget::new(limits.output_bytes.unwrap_or(MAX_CAPTURE_BYTES));
+    let command_started = Instant::now();
     let result = run_with_optional_timeout(
         limits.command_timeout,
         "COMMAND_TIMEOUT",
@@ -1018,6 +1198,9 @@ async fn execute_operation_async(
             match operation {
                 Command::Raw { command, stdin } => {
                     run_command(target.handle.as_ref(), command, stdin, &capture_budget).await
+                }
+                Command::CliQuery { command, .. } => {
+                    cli::query(target.handle.as_ref(), command, &capture_budget).await
                 }
                 Command::Sudo(launch) => {
                     run_sudo_with(
@@ -1051,15 +1234,36 @@ async fn execute_operation_async(
     .await;
     let command_result = match result {
         Ok(result) => result,
-        Err(error) => {
+        Err(mut error) => {
             if let Some(target) = sessions.last() {
                 session_pool().remove(target);
-                session_pool().block_reconnect(limits.batch_scope, &target.key);
+                let remaining = limits
+                    .command_timeout
+                    .map(|timeout| timeout.saturating_sub(command_started.elapsed()));
+                if reconnect_on_close
+                    && sessions.reused_target
+                    && matches!(
+                        error.cli_reconnect.as_deref(),
+                        Some(CliReconnect::ShellClosedBeforeQuery)
+                    )
+                    && remaining != Some(Duration::ZERO)
+                {
+                    // Retire only this pooled target. The command has yet to
+                    // be sent, so the next attempt can safely open a new shell.
+                    error.cli_reconnect = Some(Box::new(CliReconnect::Retry {
+                        command_timeout: remaining,
+                    }));
+                } else {
+                    error.cli_reconnect = None;
+                    session_pool().block_reconnect(limits.batch_scope, &target.key);
+                }
             }
             return Err(error);
         }
     };
     Ok(RemoteResult {
+        trace_warning: None,
+        log_filter_result: None,
         status: if command_result.exit_code == 0 {
             "ok"
         } else {
@@ -1099,6 +1303,7 @@ async fn execute_many_async(
     let mut results = (0..commands.len())
         .map(|index| RemoteCommandResult {
             index,
+            execution: None,
             status: "cancelled",
             exit_code: None,
             stdout: String::new(),
@@ -1135,6 +1340,7 @@ async fn execute_many_async(
         results[index] = match result {
             Ok(result) => RemoteCommandResult {
                 index,
+                execution: None,
                 status: if result.exit_code == 0 {
                     "ok"
                 } else {
@@ -1152,6 +1358,7 @@ async fn execute_many_async(
                 session_pool().block_reconnect(limits.batch_scope, &target_session.key);
                 RemoteCommandResult {
                     index,
+                    execution: None,
                     status: "error",
                     exit_code: None,
                     stdout: String::new(),
@@ -1171,6 +1378,8 @@ async fn execute_many_async(
         "completed_with_remote_errors"
     };
     Ok(RemoteManyResult {
+        failure: None,
+        trace_warning: None,
         status,
         alias: profile.alias.clone(),
         results,
@@ -1193,6 +1402,7 @@ async fn execute_many_async(
 struct ChainLease {
     hops: Vec<(Arc<PooledSession>, Option<Retention>)>,
     batch_scope: Option<uuid::Uuid>,
+    reused_target: bool,
     /// The login password the target's vault admission read for this call,
     /// so sudo/su answer with it instead of reading the vault again (which
     /// under "every call" would ask for the master password a second time).
@@ -1231,11 +1441,28 @@ impl Drop for ChainLease {
 /// Holds the target and all of its jump hops for the lifetime of a channel.
 pub(crate) struct ConnectedChain {
     target: Arc<PooledSession>,
-    _lease: ChainLease,
+    lease: ChainLease,
     verified_host_keys: Vec<VerifiedHostKey>,
 }
 
 impl ConnectedChain {
+    pub(crate) fn reused_target(&self) -> bool {
+        self.lease.reused_target
+    }
+
+    /// Dedicated DCFOS tools require a clean PTY, including after interactive help.
+    pub(crate) async fn close_device_terminal(&self) -> Result<(), RemoteFailure> {
+        let mut slot = self.target.terminal.lock().await;
+        if let Some(shell) = slot.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), shell.close()).await;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evict_target(&self) {
+        session_pool().remove(&self.target);
+    }
+
     pub(crate) fn target_handle(&self) -> &client::Handle<ServerKeyObserver> {
         &self.target.handle
     }
@@ -1259,7 +1486,7 @@ pub(crate) async fn open_chain(
     lease.target_vault_password = None;
     Ok(ConnectedChain {
         target,
-        _lease: lease,
+        lease,
         verified_host_keys,
     })
 }
@@ -1293,6 +1520,7 @@ async fn connect_chain(
     let mut sessions = ChainLease {
         hops: Vec::with_capacity(chain.len()),
         batch_scope: limits.batch_scope,
+        reused_target: false,
         target_vault_password: None,
     };
     let mut verified_host_keys = Vec::with_capacity(chain.len());
@@ -1323,17 +1551,22 @@ async fn connect_chain(
                 "pool_reused": timings.pool_reused, "hops": index + 1,
                 "auth_method": host.ssh_auth.stable_name(), "tcp_ms": timings.tcp,
                 "handshake_ms": timings.handshake, "auth_ms": timings.auth,
+                "legacy_ssh_fallback": timings.legacy_ssh_fallback,
             })
         });
         let (session, vault_password) = match outcome {
             Ok(connected) => connected,
-            Err(error) => {
+            Err(mut error) => {
+                if let Some(details) = &mut error.legacy_ssh_needed {
+                    details.is_jump = index + 1 < chain.len();
+                }
                 let outcome = Err(error);
                 audit.finish(&outcome, || audit_metrics(chain.len(), reused));
                 return outcome;
             }
         };
         sessions.target_vault_password = vault_password;
+        sessions.reused_target = timings.pool_reused;
         verified_host_keys.push(session.verified_host_key.clone());
         auth_key_fingerprints.push(session.auth_key_fingerprint.clone());
         sessions.hops.push((session, retention));
@@ -1438,6 +1671,7 @@ async fn pooled_connection(
 #[derive(Default)]
 struct HopTimings {
     pool_reused: bool,
+    legacy_ssh_fallback: Option<&'static str>,
     tcp: Option<u64>,
     handshake: Option<u64>,
     auth: Option<u64>,
@@ -1451,41 +1685,76 @@ fn stage_ms(start: Option<Instant>) -> Option<u64> {
     start.map(|start| crate::logging::ms(start.elapsed()))
 }
 
-async fn connect_one(
+const LEGACY_KEX: &[kex::Name] = &[
+    kex::ECDH_SHA2_NISTP256,
+    kex::ECDH_SHA2_NISTP384,
+    kex::ECDH_SHA2_NISTP521,
+    kex::DH_G14_SHA1,
+    kex::DH_GEX_SHA1,
+    kex::DH_G1_SHA1,
+];
+const LEGACY_HOST_KEYS: &[Algorithm] = &[Algorithm::Dsa];
+const LEGACY_CIPHERS: &[cipher::Name] = &[
+    cipher::AES_128_GCM,
+    cipher::AES_256_CBC,
+    cipher::AES_192_CBC,
+    cipher::AES_128_CBC,
+    cipher::TRIPLE_DES_CBC,
+];
+const LEGACY_MACS: &[mac::Name] = &[mac::HMAC_SHA1_ETM, mac::HMAC_SHA1];
+
+fn legacy_ssh_can_bridge(kind: &AlgorithmKind, offered: &[String]) -> Option<&'static str> {
+    fn overlaps(algorithms: &[impl AsRef<str>], offered: &[String]) -> bool {
+        algorithms
+            .iter()
+            .any(|algorithm| offered.iter().any(|name| name == algorithm.as_ref()))
+    }
+
+    let reason = match kind {
+        AlgorithmKind::Kex if overlaps(LEGACY_KEX, offered) => "kex",
+        AlgorithmKind::Key if overlaps(LEGACY_HOST_KEYS, offered) => "host_key",
+        AlgorithmKind::Cipher if overlaps(LEGACY_CIPHERS, offered) => "cipher",
+        AlgorithmKind::Mac if overlaps(LEGACY_MACS, offered) => "mac",
+        _ => return None,
+    };
+    Some(reason)
+}
+
+fn legacy_ssh_preferences_all() -> Preferred {
+    fn append<T: Clone + PartialEq>(list: &mut Vec<T>, extra: &[T]) {
+        for item in extra {
+            if !list.contains(item) {
+                list.push(item.clone());
+            }
+        }
+    }
+    let mut preferred = Preferred::default();
+    append(preferred.kex.to_mut(), LEGACY_KEX);
+    append(preferred.key.to_mut(), LEGACY_HOST_KEYS);
+    append(preferred.cipher.to_mut(), LEGACY_CIPHERS);
+    append(preferred.mac.to_mut(), LEGACY_MACS);
+    preferred
+}
+
+async fn handshake_hop(
     host: &HostProfile,
     parent: Option<&Arc<PooledSession>>,
-    key: SessionKey,
     limits: OperationLimits,
     retention: Option<Retention>,
-    vault_login: Option<vault_hosts::VaultLogin>,
     timings: &mut HopTimings,
-) -> Result<Arc<PooledSession>, RemoteFailure> {
+) -> Result<(client::Handle<ServerKeyObserver>, ObservedHostKey), RemoteFailure> {
     // A retained session must survive quiet stretches between calls, so the
     // link is watched with keepalives instead of the first call's command timeout.
-    let config = Arc::new(
-        if retention.is_some() || limits.batch_scope.is_some() || limits.keepalive {
-            client::Config {
-                inactivity_timeout: None,
-                keepalive_interval: Some(host.advanced.keepalive()),
-                keepalive_max: RETAINED_KEEPALIVE_MAX,
-                nodelay: true,
-                ..Default::default()
-            }
-        } else {
-            client::Config {
-                inactivity_timeout: limits.command_timeout,
-                nodelay: true,
-                ..Default::default()
-            }
-        },
-    );
-    let observed = Arc::new(Mutex::new(None));
-    let observer = ServerKeyObserver {
-        observed: Arc::clone(&observed),
+    let keepalive = retention.is_some() || limits.batch_scope.is_some() || limits.keepalive;
+    let preferred = if host.advanced.allow_legacy_ssh {
+        timings.legacy_ssh_fallback = Some("enabled");
+        legacy_ssh_preferences_all()
+    } else {
+        Preferred::default()
     };
-    let mut session = if let Some(parent) = parent {
-        let start = stage_start();
-        let channel = run_with_optional_timeout(
+    let start = Instant::now();
+    let stream = if let Some(parent) = parent {
+        run_with_optional_timeout(
             limits.connect_timeout,
             "CONNECT_TIMEOUT",
             "Opening the SSH jump-host channel timed out.",
@@ -1499,57 +1768,72 @@ async fn connect_one(
                         0,
                     )
                     .await
+                    .map(|channel| Either::Left(channel.into_stream()))
                     .map_err(|error| RemoteFailure::new("JUMP_CHANNEL_FAILED", error.to_string()))
             },
         )
-        .await;
-        timings.tcp = stage_ms(start);
-        let channel = channel?;
-        let start = stage_start();
-        let handshake = run_with_optional_timeout(
-            limits.connect_timeout,
-            "CONNECT_TIMEOUT",
-            "The SSH handshake through the jump host timed out.",
-            async {
-                client::connect_stream(Arc::clone(&config), channel.into_stream(), observer)
-                    .await
-                    .map_err(|error| RemoteFailure::new("HANDSHAKE_FAILED", error.to_string()))
-            },
-        )
-        .await;
-        timings.handshake = stage_ms(start);
-        handshake?
+        .await
     } else {
-        let start = stage_start();
-        let stream = run_with_optional_timeout(
+        run_with_optional_timeout(
             limits.connect_timeout,
             "CONNECT_TIMEOUT",
             "The TCP connection timed out.",
             async {
                 TcpStream::connect((host.address.as_str(), host.port))
                     .await
+                    .map(|stream| {
+                        let _ = stream.set_nodelay(true);
+                        Either::Right(stream)
+                    })
                     .map_err(|error| RemoteFailure::new("CONNECT_FAILED", error.to_string()))
             },
         )
-        .await;
-        timings.tcp = stage_ms(start);
-        let stream = stream?;
-        let _ = stream.set_nodelay(true);
-        let start = stage_start();
-        let handshake = run_with_optional_timeout(
-            limits.connect_timeout,
-            "CONNECT_TIMEOUT",
-            "The SSH handshake timed out.",
-            async {
-                client::connect_stream(Arc::clone(&config), stream, observer)
-                    .await
-                    .map_err(|error| RemoteFailure::new("HANDSHAKE_FAILED", error.to_string()))
-            },
-        )
-        .await;
-        timings.handshake = stage_ms(start);
-        handshake?
+        .await
     };
+    timings.tcp = Some(crate::logging::ms(start.elapsed()));
+    let stream = stream?;
+
+    let config = Arc::new(client::Config {
+        inactivity_timeout: if keepalive {
+            None
+        } else {
+            limits.command_timeout
+        },
+        keepalive_interval: keepalive.then(|| host.advanced.keepalive()),
+        keepalive_max: RETAINED_KEEPALIVE_MAX,
+        nodelay: true,
+        preferred,
+        ..Default::default()
+    });
+    let observed = Arc::new(Mutex::new(None));
+    let observer = ServerKeyObserver {
+        observed: Arc::clone(&observed),
+    };
+    let start = Instant::now();
+    let handshake = run_with_optional_timeout(
+        limits.connect_timeout,
+        "CONNECT_TIMEOUT",
+        if parent.is_some() {
+            "The SSH handshake through the jump host timed out."
+        } else {
+            "The SSH handshake timed out."
+        },
+        async { Ok(client::connect_stream(config, stream, observer).await) },
+    )
+    .await;
+    timings.handshake = Some(crate::logging::ms(start.elapsed()));
+    let session = handshake?.map_err(|error| {
+        if !host.advanced.allow_legacy_ssh
+            && let russh::Error::NoCommonAlgo { kind, theirs, .. } = &error
+            && let Some(reason) = legacy_ssh_can_bridge(kind, theirs)
+        {
+            return RemoteFailure::legacy_required(host, reason);
+        }
+        RemoteFailure::new(
+            "HANDSHAKE_FAILED",
+            format!("{error} (stage=handshake, fresh SSH transport, legacy_enabled={}). No command sent.", host.advanced.allow_legacy_ssh),
+        )
+    })?;
 
     let detected = observed
         .lock()
@@ -1558,11 +1842,27 @@ async fn connect_one(
         .ok_or_else(|| {
             RemoteFailure::new("HOSTKEY_MISSING", "The server did not provide a host key.")
         })?;
+    Ok((session, detected))
+}
+
+async fn connect_one(
+    host: &HostProfile,
+    parent: Option<&Arc<PooledSession>>,
+    key: SessionKey,
+    limits: OperationLimits,
+    retention: Option<Retention>,
+    vault_login: Option<vault_hosts::VaultLogin>,
+    timings: &mut HopTimings,
+) -> Result<Arc<PooledSession>, RemoteFailure> {
+    let (mut session, detected) = handshake_hop(host, parent, limits, retention, timings).await?;
     if host.host_fingerprint.as_deref() != Some(detected.fingerprint.as_str()) {
         let _ = session
             .disconnect(Disconnect::ByApplication, "host key rejected", "")
             .await;
-        return Err(RemoteFailure::host_key(host, detected));
+        let retry_not_before = timings
+            .legacy_ssh_fallback
+            .map(|_| Instant::now() + LEGACY_SSH_RETRY_DELAY);
+        return Err(RemoteFailure::host_key(host, detected, retry_not_before));
     }
 
     let start = stage_start();
@@ -1585,6 +1885,7 @@ async fn connect_one(
     chain_ids.push(host.id);
     Ok(Arc::new(PooledSession {
         key,
+        terminal: AsyncMutex::new(None),
         handle: Arc::new(session),
         parent: parent.cloned(),
         verified_host_key: VerifiedHostKey {
@@ -1958,8 +2259,12 @@ impl CaptureBudget {
         }
     }
 
+    fn remaining(&self) -> usize {
+        self.remaining.load(Ordering::Acquire)
+    }
+
     fn take(&self, requested: usize) -> usize {
-        let mut available = self.remaining.load(Ordering::Acquire);
+        let mut available = self.remaining();
         loop {
             let taken = available.min(requested);
             match self.remaining.compare_exchange_weak(
@@ -2318,6 +2623,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_downgrade_on_unrelated_or_unsupported_algorithm_lists() {
+        assert!(legacy_ssh_can_bridge(&AlgorithmKind::Mac, &["hmac-md5".into()]).is_none());
+        assert!(legacy_ssh_can_bridge(&AlgorithmKind::Cipher, &["none".into()]).is_none());
+        let fallback = legacy_ssh_preferences_all();
+        let reason = legacy_ssh_can_bridge(&AlgorithmKind::Mac, &["hmac-sha1".into()]).unwrap();
+        assert_eq!(reason, "mac");
+        let preferred = Preferred::default();
+        assert!(fallback.key.starts_with(&preferred.key));
+        assert!(fallback.key.contains(&Algorithm::Dsa));
+        assert!(fallback.mac.contains(&mac::HMAC_SHA1));
+        assert!(fallback.cipher.contains(&cipher::TRIPLE_DES_CBC));
+        assert!(fallback.kex.contains(&kex::DH_G1_SHA1));
+        let mut host = HostProfile::default();
+        let key = SessionKey::new(&host, None, None);
+        host.advanced.allow_legacy_ssh = true;
+        assert_ne!(key, SessionKey::new(&host, None, None));
+        assert!(fallback.mac.starts_with(&preferred.mac));
+        assert!(fallback.kex.starts_with(&preferred.kex));
+        assert!(fallback.cipher.starts_with(&preferred.cipher));
+    }
+
+    #[test]
     fn a_rekey_must_present_the_host_key_checked_at_connect() {
         use client::Handler as _;
         let first = PublicKey::from_openssh(
@@ -2366,6 +2693,41 @@ mod tests {
     }
 
     #[test]
+    fn legacy_failure_identifies_the_hop_without_serializing_internal_retry_state() {
+        let host = HostProfile {
+            alias: "router".into(),
+            address: "lab.invalid".into(),
+            port: 2222,
+            ..Default::default()
+        };
+        let failure = RemoteFailure::legacy_required(&host, "kex");
+        let value = serde_json::to_value(&failure).unwrap();
+        assert_eq!(value["code"], "SSH_LEGACY_REQUIRED");
+        assert_eq!(
+            value["legacy_ssh_needed"],
+            serde_json::json!({
+                "alias": "router", "address": "lab.invalid", "port": 2222,
+                "reason": "kex", "is_jump": false,
+            })
+        );
+        assert!(failure.message.contains("Advanced"));
+        assert!(
+            failure
+                .legacy_ssh_needed
+                .unwrap()
+                .retry_not_before
+                .is_some()
+        );
+        let ordinary = RemoteFailure::new("HANDSHAKE_FAILED", "Handshake failed.");
+        assert!(
+            serde_json::to_value(ordinary)
+                .unwrap()
+                .get("legacy_ssh_needed")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn host_key_error_keeps_the_flat_tool_protocol_fields() {
         let host = HostProfile {
             alias: "server".to_owned(),
@@ -2379,6 +2741,7 @@ mod tests {
                 fingerprint: "SHA256:observed".to_owned(),
                 algorithm: "ssh-rsa".to_owned(),
             },
+            Some(Instant::now() + LEGACY_SSH_RETRY_DELAY),
         ))
         .unwrap();
         assert_eq!(value["expected_fingerprint"], "SHA256:expected");
@@ -2386,6 +2749,7 @@ mod tests {
         assert_eq!(value["expected_algorithm"], "ssh-ed25519");
         assert_eq!(value["observed_algorithm"], "ssh-rsa");
         assert!(value.get("host_key").is_none());
+        assert!(value.get("retry_not_before").is_none());
         assert!(
             value.get("host_id").is_none(),
             "hop identity stays internal"

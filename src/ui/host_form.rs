@@ -409,6 +409,17 @@ fn connection_section(
                 }
             }
         });
+        form.row(
+            ui,
+            "network_device",
+            Some(catalog.text("network_device_hint").to_owned()),
+            |ui, _| {
+                let mut enabled = editor.profile.advanced.network_device;
+                if ui.checkbox(&mut enabled, "").changed() {
+                    editor.set_network_device(enabled);
+                }
+            },
+        );
         let address_missing = editor.show_required
             && (editor.profile.address.trim().is_empty() || editor.profile.port == 0);
         form.required_row(ui, "address", address_missing, None, |ui, width| {
@@ -652,34 +663,24 @@ fn auth_section(
     });
 }
 
-/// The mandatory three-way choice. Telnet has no session layer yet, so its
-/// profiles show the choice greyed out at "every operation".
+/// Ordinary Telnet shells always authenticate per call.
 fn persistence_rows(
     ui: &mut egui::Ui,
     form: &mut Form<'_>,
     editor: &mut HostEditor,
     catalog: &Catalog,
 ) {
-    let telnet = editor.profile.protocol == Protocol::Telnet;
-    let hint = telnet.then(|| catalog.text("persistence_telnet_note").to_owned());
+    let fixed = !editor.profile.supports_retention();
+    let hint = fixed.then(|| catalog.text("persistence_telnet_note").to_owned());
     form.required_row(ui, "auth_persistence", false, hint, |ui, width| {
         ui.set_max_width(width);
-        let current = if telnet {
-            AuthPersistence::PerCall
-        } else {
-            editor.profile.auth_persistence
-        };
-        // Telnet always re-authenticates, so the fixed option shows as chosen.
-        let mut selection = Some(if telnet {
-            AuthPersistence::PerCall
-        } else {
-            current
-        });
+        let current = editor.profile.effective_auth_persistence();
+        let mut selection = Some(current);
         let idle_minutes = match current {
             AuthPersistence::Idle { minutes } => minutes,
             _ => 15,
         };
-        ui.add_enabled_ui(!telnet, |ui| {
+        ui.add_enabled_ui(!fixed, |ui| {
             ui.vertical(|ui| {
                 let options = [
                     (AuthPersistence::PerCall, "persistence_per_call"),
@@ -697,6 +698,7 @@ fn persistence_rows(
                     });
                     if ui.radio(selected, catalog.text(key)).clicked() {
                         selection = Some(option);
+                        editor.network_device_forced_session = false;
                     }
                 }
             });
@@ -705,7 +707,7 @@ fn persistence_rows(
             editor.profile.auth_persistence = choice;
         }
         if let AuthPersistence::Idle { minutes } = &mut editor.profile.auth_persistence
-            && !telnet
+            && !fixed
         {
             ui.horizontal(|ui| {
                 ui.add(
@@ -716,7 +718,10 @@ fn persistence_rows(
             });
         }
     });
-    if !telnet && editor.profile.auth_persistence != AuthPersistence::PerCall {
+    if !fixed
+        && editor.profile.protocol == Protocol::Ssh
+        && editor.profile.auth_persistence != AuthPersistence::PerCall
+    {
         warning_callout(ui, catalog.text("persistence_warning_ssh"));
     }
 }
@@ -764,8 +769,13 @@ fn advanced_section(
 fn advanced_summary(profile: &HostProfile, catalog: &Catalog) -> String {
     let advanced = &profile.advanced;
     let mut parts = Vec::new();
-    if let Some(value) = advanced.max_channels {
+    if advanced.network_device {
+        parts.push(catalog.text("network_device").to_owned());
+    } else if let Some(value) = advanced.max_channels {
         parts.push(format!("{} {value}", catalog.text("max_channels")));
+    }
+    if profile.protocol == Protocol::Ssh && advanced.allow_legacy_ssh {
+        parts.push(catalog.text("allow_legacy_ssh").to_owned());
     }
     if let Some(value) = advanced.connect_timeout_s {
         parts.push(format!(
@@ -782,7 +792,7 @@ fn advanced_summary(profile: &HostProfile, catalog: &Catalog) -> String {
     if let Some(value) = advanced.keepalive_s {
         parts.push(format!("{} {value}s", catalog.text("keepalive_interval")));
     }
-    if advanced.remote_env != RemoteEnv::Auto {
+    if !advanced.network_device && advanced.remote_env != RemoteEnv::Auto {
         parts.push(catalog.text(remote_env_key(advanced.remote_env)).to_owned());
     }
     if advanced.codex_hidden {
@@ -794,17 +804,19 @@ fn advanced_summary(profile: &HostProfile, catalog: &Catalog) -> String {
     if advanced.telnet_prompts.is_some() {
         parts.push(catalog.text("telnet_prompts").to_owned());
     }
-    if advanced
-        .sudo
-        .as_ref()
-        .is_some_and(|settings| settings.enabled)
+    if !advanced.network_device
+        && advanced
+            .sudo
+            .as_ref()
+            .is_some_and(|settings| settings.enabled)
     {
         parts.push("sudo".into());
     }
-    if advanced
-        .su
-        .as_ref()
-        .is_some_and(|settings| settings.enabled)
+    if !advanced.network_device
+        && advanced
+            .su
+            .as_ref()
+            .is_some_and(|settings| settings.enabled)
     {
         parts.push("su".into());
     }
@@ -812,7 +824,7 @@ fn advanced_summary(profile: &HostProfile, catalog: &Catalog) -> String {
         .sudo
         .as_ref()
         .map_or(0, |settings| settings.credentials.len());
-    if count != 0 {
+    if !advanced.network_device && count != 0 {
         parts.push(catalog.format("privilege_user_count", &[("count", &count.to_string())]));
     }
     if parts.is_empty() {
@@ -828,7 +840,7 @@ fn sudo_rows(
     catalog: &Catalog,
     _action: &mut Option<EditorAction>,
 ) {
-    if editor.profile.protocol != Protocol::Ssh {
+    if editor.profile.protocol != Protocol::Ssh || editor.profile.advanced.network_device {
         return;
     }
     let mut form = Form::new(ui, catalog);
@@ -1213,11 +1225,25 @@ fn advanced_rows(ui: &mut egui::Ui, editor: &mut HostEditor, catalog: &Catalog) 
     let telnet = editor.profile.protocol == Protocol::Telnet;
     let retained = !telnet && editor.profile.auth_persistence != AuthPersistence::PerCall;
     let advanced = &mut editor.profile.advanced;
+    if !telnet {
+        form.row(
+            ui,
+            "allow_legacy_ssh",
+            Some(catalog.text("allow_legacy_ssh_hint").to_owned()),
+            |ui, _| {
+                ui.checkbox(&mut advanced.allow_legacy_ssh, "");
+            },
+        );
+    }
     form.row(
         ui,
         "max_channels",
-        Some(catalog.text("max_channels_hint").to_owned()),
+        (!advanced.network_device).then(|| catalog.text("max_channels_hint").to_owned()),
         |ui, _| {
+            if advanced.network_device {
+                ui.label("1");
+                return;
+            }
             optional_number(
                 ui,
                 catalog,
@@ -1273,8 +1299,12 @@ fn advanced_rows(ui: &mut egui::Ui, editor: &mut HostEditor, catalog: &Catalog) 
     form.row(
         ui,
         "remote_env",
-        Some(catalog.text("remote_env_hint").to_owned()),
+        (!advanced.network_device).then(|| catalog.text("remote_env_hint").to_owned()),
         |ui, width| {
+            if advanced.network_device {
+                ui.label(catalog.text("network_device"));
+                return;
+            }
             egui::ComboBox::from_id_salt("remote_env")
                 .selected_text(catalog.text(remote_env_key(advanced.remote_env)))
                 .width(width.min(240.0))
@@ -2069,6 +2099,64 @@ mod tests {
             find_text_rect(&output.shapes, app.catalog.text("persistence_per_call")).is_some(),
             "the fixed per-call option is listed"
         );
+        app.editor.as_mut().unwrap().set_network_device(true);
+        let output = run_form(&mut app, &context, 760.0);
+        assert!(find_text_rect(&output.shapes, app.catalog.text("persistence_session")).is_some());
+        assert!(
+            find_text_rect(&output.shapes, app.catalog.text("persistence_warning_ssh")).is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_algorithms_and_confirmation_are_localized_and_ssh_only() {
+        for locale in ["en", "ja", "zh-CN", "zh-TW"] {
+            let context = egui::Context::default();
+            theme::configure_fonts(&context, locale);
+            let mut app = metadata_test_app(&context, locale, metadata_profile());
+            for protocol in [Protocol::Ssh, Protocol::Telnet] {
+                let editor = app.editor.as_mut().unwrap();
+                editor.profile.protocol = protocol;
+                let output = context.run_ui(egui::RawInput::default(), |ui| {
+                    advanced_rows(ui, editor, &app.catalog);
+                });
+                let label = app.catalog.text("allow_legacy_ssh");
+                assert_eq!(
+                    find_text_rect(&output.shapes, label).is_some(),
+                    protocol == Protocol::Ssh
+                );
+            }
+            let id = app.store.hosts[0].id;
+            let mut error =
+                crate::ssh::RemoteFailure::new("SSH_LEGACY_REQUIRED", "Legacy SSH required.");
+            error.legacy_ssh_needed = Some(Box::new(crate::ssh::LegacySshNeeded {
+                alias: "lab".into(),
+                address: "2001:db8::1".into(),
+                port: 2222,
+                reason: "host_key",
+                is_jump: true,
+                hop_host_id: uuid::Uuid::new_v4(),
+                retry_not_before: None,
+            }));
+            app.finish_test(id, Err(error));
+            assert!(app.has_blocking_modal() && app.shortcuts_blocked());
+            let mut frame =
+                || context.run_ui(egui::RawInput::default(), |_| app.show_dialogs(&context));
+            let _ = frame();
+            let output = frame();
+            for label in [
+                app.catalog.text("legacy_ssh_dialog_title"),
+                "[2001:db8::1]:2222",
+                app.catalog.text("legacy_ssh_enable_retry"),
+                app.catalog.text("cancel"),
+            ] {
+                assert!(
+                    find_text_rect(&output.shapes, label).is_some(),
+                    "{locale} {label}"
+                );
+            }
+            app.apply_legacy_ssh_choice(false);
+            assert!(!app.has_blocking_modal());
+        }
     }
 
     #[test]
@@ -2112,6 +2200,7 @@ mod tests {
             let legend = rect(app.catalog.text("required_legend"));
             assert!(legend.bottom() <= alias.top(), "legend sits above the form");
             rect(app.catalog.text("auth_persistence"));
+            rect(app.catalog.text("network_device"));
             rect(app.catalog.text("persistence_per_call"));
             rect(app.catalog.text("persistence_session"));
             rect(app.catalog.text("persistence_idle"));

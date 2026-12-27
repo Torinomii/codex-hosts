@@ -36,6 +36,12 @@ pub fn validate(
     args: &[String],
     user: Option<&str>,
 ) -> Result<String, RemoteFailure> {
+    if profile.advanced.network_device {
+        return Err(RemoteFailure::new(
+            "CLI_UNSUPPORTED",
+            "sudo requires an operating system shell.",
+        ));
+    }
     if profile.protocol != Protocol::Ssh {
         return Err(RemoteFailure::new(
             "SSH_REQUIRED",

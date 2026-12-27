@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily};
@@ -437,14 +438,104 @@ pub(super) fn font_candidates(locale: &str) -> Vec<(&'static str, &'static str)>
     std::iter::once(SEGOE).chain(regional).collect()
 }
 
+#[cfg(windows)]
+fn map_readonly_font_static(path: &Path) -> Option<&'static [u8]> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, GetFileSizeEx,
+        OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+    };
+
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    // SAFETY: `wide` is null-terminated UTF-16 and all out-pointers are valid.
+    // Omitting `FILE_SHARE_WRITE` and keeping `file` open for the process
+    // lifetime prevents in-place modification or truncation while the returned
+    // `&'static [u8]` view stays mapped, while `FILE_SHARE_DELETE` still lets
+    // Windows Servicing rename/replace system fonts atomically.
+    unsafe {
+        let file = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if file == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut size = 0i64;
+        if GetFileSizeEx(file, &mut size) == 0 || size <= 0 {
+            CloseHandle(file);
+            return None;
+        }
+        let Ok(len) = usize::try_from(size) else {
+            CloseHandle(file);
+            return None;
+        };
+        let mapping = CreateFileMappingW(file, ptr::null(), PAGE_READONLY, 0, 0, ptr::null());
+        if mapping.is_null() {
+            CloseHandle(file);
+            return None;
+        }
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        // The mapped view keeps its section reference alive; keep `file` open
+        // to hold the `FILE_SHARE_READ` lock for the `'static` slice lifetime.
+        CloseHandle(mapping);
+        if view.Value.is_null() {
+            CloseHandle(file);
+            return None;
+        }
+        Some(std::slice::from_raw_parts(view.Value.cast::<u8>(), len))
+    }
+}
+
+fn load_system_font(path: &str) -> Option<&'static [u8]> {
+    #[cfg(windows)]
+    if let Some(mapped) = map_readonly_font_static(Path::new(path)) {
+        return Some(mapped);
+    }
+    let bytes = fs::read(Path::new(path)).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(Box::leak(bytes.into_boxed_slice()))
+}
+
+fn cached_system_font(name: &str, path: &str) -> Option<&'static [u8]> {
+    static SEGOE_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+    static YAHEI_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+    static JHENGHEI_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+    static MEIRYO_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+
+    let slot = match name {
+        "segoe" => &SEGOE_BYTES,
+        "yahei" => &YAHEI_BYTES,
+        "jhenghei" => &JHENGHEI_BYTES,
+        "meiryo" => &MEIRYO_BYTES,
+        _ => return load_system_font(path),
+    };
+    *slot.get_or_init(|| load_system_font(path))
+}
+
 pub(crate) fn configure_fonts(context: &egui::Context, locale: &str) {
     let mut fonts = FontDefinitions::default();
     let mut installed = Vec::new();
     for (name, path) in font_candidates(locale) {
-        if let Ok(bytes) = fs::read(Path::new(path)) {
+        if let Some(bytes) = cached_system_font(name, path) {
             fonts
                 .font_data
-                .insert(name.to_owned(), FontData::from_owned(bytes).into());
+                .insert(name.to_owned(), FontData::from_static(bytes).into());
             installed.push(name.to_owned());
         }
     }
@@ -626,5 +717,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_fonts_are_cached_as_borrowed_static_slices() {
+        let first = cached_system_font("segoe", r"C:\Windows\Fonts\segoeui.ttf")
+            .expect("Windows system font segoeui.ttf is readable");
+        let second = cached_system_font("segoe", r"C:\Windows\Fonts\segoeui.ttf")
+            .expect("cached segoeui.ttf remains readable");
+        assert!(std::ptr::eq(first.as_ptr(), second.as_ptr()));
+        assert_eq!(first.len(), second.len());
+        assert!(matches!(
+            first.get(..4),
+            Some(b"\x00\x01\x00\x00" | b"OTTO" | b"ttcf")
+        ));
+        assert!(matches!(
+            FontData::from_static(first).font,
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

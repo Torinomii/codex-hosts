@@ -3,7 +3,7 @@
 <p align="center">保存したホストへ。資格情報は手元に。作業は Codex に。</p>
 
 <p align="center">
-  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.5-2563eb" alt="v0.4.5" /></a>
+  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.6-2563eb" alt="v0.4.6" /></a>
   <a href="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml"><img src="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml/badge.svg" alt="Build release" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-D22128.svg" alt="Apache 2.0 ライセンス" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white" alt="Windows 10 以降" />
@@ -28,20 +28,20 @@ Codex 向けの Windows SSH / Telnet ホスト管理ツール兼 MCP サーバ�
 
 | 機能 | できること |
 | --- | --- |
-| ホスト管理 | 説明・タグ付きの SSH / Telnet ホストを保存し、検索、絞り込み、インポート／エクスポート、一括管理。 |
+| ホスト管理 | 説明・タグ付きの SSH / Telnet ホスト（ネットワーク機器を含む）を保存し、検索、絞り込み、インポート／エクスポート、一括管理。 |
 | 資格情報の保存先 | ログイン情報を Windows 資格情報マネージャー、Bitwarden のフォルダー、1Password の保管庫に保存。 |
 | 認証方式 | パスワード、OpenSSH 秘密鍵、FIDO / YubiKey、Windows OpenSSH Agent、Pageant。 |
 | リモートコマンド | コマンド実行、`stdin` の正確な送信、ユーザーを明示した `sudo` / `su`、並行・複数ホスト実行。 |
 | ファイル転送（SFTP） | ネイティブ SFTP で任意サイズのファイル／ディレクトリツリーを転送。アトミック更新、再開、バックグラウンド実行、SHA-256 検証に対応。 |
 | ポート転送 | 保存済みホストや踏み台チェーン経由でループバック専用の SSH ローカル転送を開始し、リモートサービスへローカルから接続。 |
-| 接続と承認 | ホスト鍵検証、踏み台チェーン、セッション保持設定、呼び出し前の任意 GUI 承認、既定オフの監査ログ。 |
+| 接続と承認 | ホスト鍵検証、踏み台チェーン、任意の旧 SSH アルゴリズム対応、セッション保持設定、呼び出し前の任意 GUI 承認、既定オフの監査ログ。 |
 | 一時シークレット | API Key や Token をプロセスメモリのみに保持し、ローカルプログラムの環境変数へ注入。 |
 
-## 0.4.5 の主な変更点
+## 0.4.6 の主な変更点
 
-- **ネイティブ SFTP ファイル・ディレクトリ転送**：任意サイズのファイルおよび再帰ディレクトリ転送に対応。アトミックアップロード、再開（レジューム）、バックグラウンド転送管理、SHA-256 検証を備えます。
-- **SSH ローカルポート転送**：保存済み SSH ホストと踏み台チェーン経由でループバック専用の TCP ポート転送を開始でき、MCP ツールとデスクトップの「ポート転送」ウィンドウの両方から操作できます。
-- **統合履歴と任意監査ログ**：ホスト呼び出しと一時シークレット実行をまとめて確認できる「履歴イベント」パネル、および資格情報や入出力を一切記録しない既定オフの JSONL 監査／デバッグログを追加しました。
+- **ネットワーク機器モード**：スイッチ・ルーター・ファイアウォール向けに任意のシリアル SSH / Telnet CLI モードを追加。セッション再利用、自動ページ送り、行数上限付きログ取得、オフラインプレビュー対応の DCFOS 診断・設定補助に対応します。
+- **旧 SSH アルゴリズムのオプトイン**：詳細設定にホスト単位の**旧 SSH アルゴリズム**スイッチを追加。古い機器が既定の最新アルゴリズムを拒否した際、アプリ内で確認ダイアログを表示します。
+- **MCP 自動ホットリロードと省メモリ化**：`--mcp` がアイドル時に新しくビルドされたバイナリへ自動リロード（デスクトップ画面には再起動ボタンを表示）するほか、フォントのメモリマップ読み込み、GPU 負荷軽減、トレイ収納時のワーキングセット自動削減に対応しました。
 
 ## インストール
 
@@ -164,7 +164,8 @@ Skill がホストを検索・検証・認証し、構造化された結果を�
 <summary><strong>資格情報キャッシュとセッション保持</strong></summary>
 
 - **保管庫キャッシュ**：Bitwarden と 1Password のホスト情報およびログインパスワードは既定で 60 分間アイドルキャッシュされます（**資格情報サービス › ログイン情報のキャッシュ**で `0–1440` 分に設定または即時消去可能、`0` で無効）。Bitwarden が「毎回」設定の場合はログインパスワードをキャッシュしません。
-- **SSH セッション保持**：ホストごとに**操作ごとに再認証する**（既存・インポート時の既定）、**Codex セッション中は保持する**（新規作成時の提案、終了・切断・`disconnect` で閉じる）、**アイドル後に切断する**から選べます。Telnet は常に再認証します。
+- **SSH セッション保持**：ホストごとに**操作ごとに再認証する**（既存・インポート時の既定）、**Codex セッション中は保持する**（新規作成時の提案、終了・切断・`disconnect` で閉じる）、**アイドル後に切断する**から選べます。通常の Telnet ホストは毎回再認証します。
+- **ネットワーク機器**：接続設定で**ネットワーク機器**を有効にすると、シリアル SSH / Telnet CLI モードに切り替わります（セッション保持を提案し、踏み台チェーンの最も厳しい設定が適用されます。解放は `disconnect` を使用）。コマンドは順次実行され既知のページ送りに対応し、自動昇格・保存・再送は行いません。`exec_stdin`、`exec_sudo`、`exec_su` は通常のシェルホスト専用です（詳細は [`tool-protocol.md`](../../skill/codex-hosts/references/tool-protocol.md)）。
 
 </details>
 
@@ -178,6 +179,15 @@ Skill がホストを検索・検証・認証し、構造化された結果を�
 </details>
 
 ## リリース履歴
+
+<details>
+<summary><strong>0.4.5 · ネイティブ SFTP、SSH ポート転送、任意監査ログ</strong></summary>
+
+- **ネイティブ SFTP ファイル・ディレクトリ転送**：任意サイズのファイルおよび再帰ディレクトリ転送に対応。アトミックアップロード、再開（レジューム）、バックグラウンド転送管理、SHA-256 検証を備えます。
+- **SSH ローカルポート転送**：保存済み SSH ホストと踏み台チェーン経由でループバック専用の TCP ポート転送を開始でき、MCP ツールとデスクトップの「ポート転送」ウィンドウの両方から操作できます。
+- **統合履歴と任意監査ログ**：ホスト呼び出しと一時シークレット実行をまとめて確認できる「履歴イベント」パネル、および資格情報や入出力を一切記録しない既定オフの JSONL 監査／デバッグログを追加しました。
+
+</details>
 
 <details>
 <summary><strong>0.4.4 · 複数ホストの保存先移行と再利用可能な一時シークレット</strong></summary>
@@ -248,7 +258,7 @@ Skill がホストを検索・検証・認証し、構造化された結果を�
 ## 技術リファレンス
 
 <details>
-<summary><strong>MCP ツール（全 27 ツール）</strong></summary>
+<summary><strong>MCP ツール（全 31 ツール）</strong></summary>
 
 すべてのツールは `structuredContent` とテキストの両方で同一の JSON を返し、読み取り専用・冪等・コード実行／書き込みを区別する MCP リスク注釈を備えます。
 
@@ -256,14 +266,16 @@ Skill がホストを検索・検証・認証し、構造化された結果を�
 | --- | --- |
 | `list_hosts` | 保存済みホストの非機密メタデータ、信頼状態、`credential_source`、`auth_persistence`、`require_call_approval`、sudo/su 権限の一覧 |
 | `agent_identities`、`fido_identities` | 読み込み済み SSH Agent 鍵とローカル FIDO `*_sk` Handle の公開情報 |
-| `probe`、`batch_probe` | 認証して `hostname` を実行し、疎通確認および未知／変更ホスト鍵を報告 |
+| `probe`、`batch_probe` | ネットワーク機器はプロンプトを確認し、通常のホストは `hostname` を実行。SSH ホスト鍵も確認 |
 | `exec`、`exec_stdin`、`exec_many`、`batch_exec` | 単一コマンド、標準入力付き実行、同一接続の複数コマンド、明示ホスト一覧への一括実行 |
+| `exec_cli_config`、`ssh_cli_help`、`exec_cli_clear` | DCFOS NAT、VPN ヘルプ、単一対象のクリアをオフラインでプレビュー。実行時は接続先と踏み台の承認設定に従い、自動保存や再送は行わない |
+| `ssh_cli_trace_check` | 単一の IPv4 と UDP のフィルターをオフラインで検証。任意の読み取りはデバッグとフィルター状態の確認のみで、パケット取得やトレース変更は行わない |
 | `exec_sudo`、`exec_su` | 呼び出しごとに明示した `user` として絶対パスプログラムを正確な引数で実行 |
 | `sftp_stat`、`sftp_list` | 読み取り専用のリモート SFTP メタデータ取得とディレクトリ一覧 |
 | `upload_file`、`download_file`、`upload_dir`、`download_dir` | ネイティブ SFTP ストリーミング転送（アトミック更新、再開、除外パターン、`background:true` 対応） |
 | `transfer_status`、`transfer_cancel` | バックグラウンド SFTP 転送の状態確認、完了待機（`wait_ms`）、キャンセル |
 | `tunnel_start`、`tunnel_list`、`tunnel_stop` | ループバック専用（`127.0.0.1` / `::1`）の SSH ローカル TCP ポート転送を管理 |
-| `disconnect` | 保持中の SSH セッションを切断し、関連するアクティブなトンネルを停止（バックグラウンド SFTP 転送は維持） |
+| `disconnect` | 保持中の SSH およびネットワーク機器 Telnet セッションを切断し、関連するアクティブなトンネルを停止（バックグラウンド SFTP 転送は維持） |
 | `open_host_editor` | 非機密情報を入力済みのエディターを開く、または報告されたホスト鍵を確認 |
 | `temporary_secrets_open`、`_status`、`_run` | メモリ限定シークレットの宣言、準備状態の確認、信頼済みローカルプログラムの実行 |
 
@@ -274,11 +286,11 @@ Skill がホストを検索・検証・認証し、構造化された結果を�
 <details>
 <summary><strong>制限、タイムアウト、クライアント確認</strong></summary>
 
-- **コマンド出力**：`exec`／`exec_stdin` 1 回あたり合計 **1 MiB**、`exec_many` およびバッチ全体で **8 MiB**（バッチは 1 台最大 **2 MiB**、JSON 全体 **8 MiB**）。切り捨ては `output_truncated` で確認でき、Telnet は **1 MiB** で `OUTPUT_LIMIT` を返します。
+- **コマンド出力**：`exec`／`exec_stdin` 1 回あたり合計 **1 MiB**、`exec_many` およびバッチ全体で **8 MiB**（バッチは 1 台最大 **2 MiB**、JSON 全体 **8 MiB**）。切り捨ては `output_truncated` で確認でき、通常の Telnet は **1 MiB** で `OUTPUT_LIMIT` を返します。
 - **タイムアウト**：既定は接続 **120 秒**・コマンド **10 分**（またはホスト詳細設定の値）、上限 24 時間。SFTP アイドルタイムアウトは **60 秒**。リモートコマンドは自動再試行しません。
 - **並行数と上限**：MCP サーバー 1 インスタンスあたりフォアグラウンド同時実行 4 件、アクティブトンネル 16 本（各最大 64 ストリーム）、バックグラウンド SFTP 転送 16 件。踏み台は検証済み SSH 最大 8 Hop、Agent 転送は常に無効です。
 - **長時間の作業**：数分を超えるジョブはリモート側の `tmux` / `screen` を使用してください（[`long-running.md`](../../skill/codex-hosts/references/long-running.md)）。
-- **読み取り専用・外部接続ツールの確認設定**：`probe`、`batch_probe`、`sftp_stat`、`sftp_list` も認証を行うためハードウェアキーのタッチが発生し得ます。Codex 側でも確認したい場合：
+- **読み取り専用・外部接続ツールの確認設定**：`probe`、`batch_probe`、`sftp_stat`、`sftp_list`、`ssh_cli_help`、`ssh_cli_trace_check` も認証を行うためハードウェアキーのタッチが発生し得ます。Codex 側でも確認したい場合：
 
 ```toml
 [mcp_servers.codex-hosts.tools.probe]
@@ -291,6 +303,12 @@ approval_mode = "prompt"
 approval_mode = "prompt"
 
 [mcp_servers.codex-hosts.tools.sftp_list]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.ssh_cli_help]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.ssh_cli_trace_check]
 approval_mode = "prompt"
 ```
 

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -18,6 +18,7 @@ pub(crate) struct Limits {
     pub(crate) credentials: Duration,
     pub(crate) interactive: Duration,
     pub(crate) concurrency: usize,
+    pub(crate) not_before: Option<Instant>,
 }
 
 impl Default for Limits {
@@ -27,6 +28,7 @@ impl Default for Limits {
             credentials: Duration::from_secs(120),
             interactive: Duration::from_secs(60),
             concurrency: 8,
+            not_before: None,
         }
     }
 }
@@ -119,6 +121,9 @@ pub(crate) fn start(
                 let refreshed = context.refreshes(&chain);
                 let run = async {
                     prepared?;
+                    if let Some(not_before) = limits.not_before {
+                        tokio::time::sleep_until(not_before.into()).await;
+                    }
                     // Reserve a whole route before connecting, so concurrent
                     // deep chains cannot exhaust the SSH pool halfway through.
                     let _capacity = connection_capacity().acquire_many(chain.len() as u32).await

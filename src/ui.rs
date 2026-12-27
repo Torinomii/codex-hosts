@@ -72,6 +72,7 @@ struct PendingCallback {
 }
 
 struct HostEditor {
+    network_device_forced_session: bool,
     sudo: SudoDraft,
     tag_input: String,
     profile: HostProfile,
@@ -242,6 +243,7 @@ impl HostEditor {
             key_passphrase_read_error,
             show_required: false,
             focus_first_missing: false,
+            network_device_forced_session: false,
             first_save: false,
             confirmed_persistence: None,
             draft: false,
@@ -261,13 +263,32 @@ impl HostEditor {
         editor
     }
 
+    fn set_network_device(&mut self, enabled: bool) {
+        if self.profile.advanced.network_device == enabled {
+            return;
+        }
+        self.profile.advanced.network_device = enabled;
+        if enabled {
+            self.network_device_forced_session =
+                self.profile.auth_persistence == AuthPersistence::PerCall;
+            if self.network_device_forced_session {
+                self.profile.auth_persistence = AuthPersistence::Session;
+            }
+        } else if std::mem::take(&mut self.network_device_forced_session)
+            && self.profile.auth_persistence == AuthPersistence::Session
+        {
+            self.profile.auth_persistence = AuthPersistence::PerCall;
+        }
+        self.confirmed_persistence = None;
+    }
+
     /// Authentication persistence is the one relaxation of the per-call
     /// guarantee, so it is confirmed before anything is written: once on a
     /// host's first save, and again whenever a saved host's value changes, in
     /// either direction. Returns the stored value (none on a first save) and
     /// the value to confirm.
     fn persistence_change(&self) -> Option<(Option<AuthPersistence>, AuthPersistence)> {
-        if self.profile.protocol != Protocol::Ssh {
+        if !self.profile.supports_retention() {
             return None;
         }
         let to = self.profile.auth_persistence;
@@ -277,7 +298,7 @@ impl HostEditor {
         if self.first_save {
             return Some((None, to));
         }
-        let from = self.original.auth_persistence;
+        let from = self.original.effective_auth_persistence();
         (from != to).then_some((Some(from), to))
     }
 
@@ -544,8 +565,15 @@ struct FingerprintPrompt {
     observed: String,
     expected_algorithm: Option<String>,
     observed_algorithm: Option<String>,
+    observed_endpoint: Option<(String, u16)>,
     retry_test: Option<Uuid>,
+    retry_not_before: Option<Instant>,
     close_after_choice: bool,
+}
+
+struct LegacySshPrompt {
+    details: Box<crate::ssh::LegacySshNeeded>,
+    retry_test: Uuid,
 }
 
 struct ImportCleanupPrompt {
@@ -626,6 +654,7 @@ pub struct HostsApp {
     testing_all: bool,
     repaint_context: egui::Context,
     fingerprint_prompt: Option<FingerprintPrompt>,
+    legacy_ssh_prompt: Option<LegacySshPrompt>,
     delete_prompt: bool,
     persistence_prompt: Option<PersistencePrompt>,
     import_window_open: bool,
@@ -764,7 +793,9 @@ impl HostsApp {
                 observed: observed.clone(),
                 expected_algorithm: editor.profile.host_key_algorithm.clone(),
                 observed_algorithm: launch.observed_algorithm.clone(),
+                observed_endpoint: Some((editor.profile.address.clone(), editor.profile.port)),
                 retry_test: None,
+                retry_not_before: None,
                 close_after_choice: true,
             })
         });
@@ -822,7 +853,11 @@ impl HostsApp {
             selected,
             editor,
             status,
-            version: version::VersionPopover::default(),
+            version: if launch.codex_edit {
+                version::VersionPopover::default()
+            } else {
+                version::VersionPopover::watch_executable(&context.egui_ctx)
+            },
             activity: activity::ActivityPopover::default(),
             logging_panel: logging::LoggingPanel::default(),
             test_operations: HashMap::new(),
@@ -833,6 +868,7 @@ impl HostsApp {
             testing_all: false,
             repaint_context: context.egui_ctx.clone(),
             fingerprint_prompt,
+            legacy_ssh_prompt: None,
             delete_prompt: false,
             persistence_prompt: None,
             import_window_open: false,
@@ -998,6 +1034,7 @@ impl HostsApp {
             .retain(|id| self.store.served_hosts().any(|host| host.id == *id));
         self.test_states.clear();
         self.fingerprint_prompt = None;
+        self.legacy_ssh_prompt = None;
         self.delete_prompt = false;
         self.persistence_prompt = None;
         self.batch_delete_prompt = false;
@@ -1176,9 +1213,7 @@ impl HostsApp {
             profile.verified = false;
         }
         if profile.protocol == Protocol::Telnet {
-            // Telnet never keeps sessions; store the strict value so a later
-            // switch to SSH starts from per-call rather than a hidden default.
-            profile.auth_persistence = AuthPersistence::PerCall;
+            profile.auth_persistence = profile.effective_auth_persistence();
             profile.jump_host = None;
             profile.host_fingerprint = None;
             profile.host_key_algorithm = None;
@@ -1358,6 +1393,7 @@ impl HostsApp {
         editor.original = profile;
         editor.sudo = SudoDraft::load(&editor.profile);
         editor.first_save = false;
+        editor.network_device_forced_session = false;
         editor.confirmed_persistence = None;
         editor.tag_input.clear();
         editor.draft = false;
@@ -1699,6 +1735,10 @@ impl HostsApp {
     }
 
     fn start_test_host(&mut self, id: Uuid) {
+        self.start_test_host_after(id, None);
+    }
+
+    fn start_test_host_after(&mut self, id: Uuid, not_before: Option<Instant>) {
         if self.testing_all
             || self.host_test_running(id)
             || !self
@@ -1709,14 +1749,15 @@ impl HostsApp {
         {
             return;
         }
-        self.start_test_worker(id, Arc::new(self.store.hosts.clone()));
+        self.start_test_workers(vec![id], Arc::new(self.store.hosts.clone()), not_before);
     }
 
-    fn start_test_worker(&mut self, id: Uuid, hosts: Arc<Vec<HostProfile>>) {
-        self.start_test_workers(vec![id], hosts);
-    }
-
-    fn start_test_workers(&mut self, ids: Vec<Uuid>, hosts: Arc<Vec<HostProfile>>) {
+    fn start_test_workers(
+        &mut self,
+        ids: Vec<Uuid>,
+        hosts: Arc<Vec<HostProfile>>,
+        not_before: Option<Instant>,
+    ) {
         let mut senders = HashMap::new();
         let mut receivers = Vec::new();
         for id in ids {
@@ -1731,7 +1772,10 @@ impl HostsApp {
         let worker = connection::probes::start(
             Arc::clone(&hosts),
             ids,
-            Default::default(),
+            connection::probes::Limits {
+                not_before,
+                ..Default::default()
+            },
             move |id, outcome| {
                 if let Some(sender) = senders.get(&id)
                     && sender.send(outcome).is_ok()
@@ -1798,7 +1842,7 @@ impl HostsApp {
         self.test_states
             .extend(ids.iter().copied().map(|id| (id, HostTestState::Testing)));
         self.testing_all = true;
-        self.start_test_workers(ids, hosts);
+        self.start_test_workers(ids, hosts, None);
         self.set_status_key("testing_all");
     }
 
@@ -1924,6 +1968,20 @@ impl HostsApp {
                     self.set_status_format("status_test_ok", &[("identity", identity.as_str())]);
                 }
             }
+            Err(error) if error.code == "SSH_LEGACY_REQUIRED" => {
+                if !self.testing_all
+                    && self.selected == Some(id)
+                    && let Some(details) = error.legacy_ssh_needed
+                {
+                    self.test_states.insert(id, HostTestState::Testing);
+                    self.legacy_ssh_prompt = Some(LegacySshPrompt {
+                        details,
+                        retry_test: id,
+                    });
+                } else {
+                    self.test_states.insert(id, HostTestState::Failed);
+                }
+            }
             Err(error)
                 if matches!(error.code, "HOSTKEY_UNKNOWN" | "HOSTKEY_MISMATCH")
                     && error
@@ -1931,9 +1989,9 @@ impl HostsApp {
                         .as_ref()
                         .is_some_and(|details| details.observed_fingerprint.is_some()) =>
             {
-                self.test_states.insert(id, HostTestState::Failed);
                 if !self.testing_all && self.selected == Some(id) {
                     let details = error.host_key.unwrap_or_default();
+                    self.test_states.insert(id, HostTestState::Testing);
                     self.fingerprint_prompt = Some(FingerprintPrompt {
                         host_id: error.host_id.unwrap_or(id),
                         alias: error
@@ -1953,9 +2011,13 @@ impl HostsApp {
                         observed_algorithm: details
                             .observed_algorithm
                             .map(|value| value.into_string()),
+                        observed_endpoint: details.observed_endpoint,
                         retry_test: Some(id),
+                        retry_not_before: details.retry_not_before,
                         close_after_choice: false,
                     });
+                } else {
+                    self.test_states.insert(id, HostTestState::Failed);
                 }
             }
             Err(error) => {
@@ -1990,11 +2052,70 @@ impl HostsApp {
         }
     }
 
+    fn apply_legacy_ssh_choice(&mut self, enable: bool) {
+        let Some(prompt) = self.legacy_ssh_prompt.take() else {
+            return;
+        };
+        let target = prompt.retry_test;
+        if !enable {
+            self.test_states.insert(target, HostTestState::Failed);
+            self.set_status_key("status_cancelled");
+            return;
+        }
+        let details = &prompt.details;
+        let id = details.hop_host_id;
+        let previous = self.store.hosts.iter().find(|host| host.id == id).cloned();
+        let conflict = self.catalog.text("host_changed").to_owned();
+        if let Err(error) = self.mutate_store(|store| {
+            let route_matches = probe_uses_hop(store, target, id);
+            let host = store
+                .hosts
+                .iter_mut()
+                .find(|host| host.id == id)
+                .ok_or_else(|| conflict.clone())?;
+            if !route_matches
+                || host.protocol != Protocol::Ssh
+                || host.alias != details.alias
+                || host.address != details.address
+                || host.port != details.port
+                || !previous.as_ref().is_some_and(|old| {
+                    host.connection_details_equal(old)
+                        && host.vault == old.vault
+                        && host.host_fingerprint == old.host_fingerprint
+                })
+            {
+                return Err(conflict);
+            }
+            host.advanced.allow_legacy_ssh = true;
+            host.verified = false;
+            Ok(())
+        }) {
+            self.set_status_format("storage_error", &[("error", &error)]);
+            self.legacy_ssh_prompt = Some(prompt);
+            return;
+        }
+        if let Some(editor) = &mut self.editor
+            && editor.profile.id == id
+        {
+            for profile in [&mut editor.original, &mut editor.profile] {
+                profile.advanced.allow_legacy_ssh = true;
+                profile.verified = false;
+            }
+        }
+        crate::ssh::invalidate_profile(id);
+        self.test_states.remove(&id);
+        self.start_test_host_after(target, details.retry_not_before);
+        self.set_status_key("testing");
+    }
+
     fn apply_fingerprint_choice(&mut self, trust: bool, context: &egui::Context) {
         let Some(prompt) = self.fingerprint_prompt.take() else {
             return;
         };
         if !trust {
+            if let Some(target) = prompt.retry_test {
+                self.test_states.insert(target, HostTestState::Failed);
+            }
             self.set_status_key("status_cancelled");
             if prompt.close_after_choice {
                 match self.write_callback("cancelled", Some(&prompt.alias)) {
@@ -2016,16 +2137,30 @@ impl HostsApp {
             .cloned();
         let conflict = self.catalog.text("host_changed").to_owned();
         if let Err(error) = self.mutate_store(|store| {
+            if prompt
+                .retry_test
+                .is_some_and(|target| !probe_uses_hop(store, target, prompt.host_id))
+            {
+                return Err(conflict);
+            }
             let host = store
                 .hosts
                 .iter_mut()
                 .find(|host| host.id == prompt.host_id)
                 .ok_or_else(|| "HOST_NOT_FOUND".to_owned())?;
             if !previous.as_ref().is_some_and(|previous| {
-                host.connection_details_equal(previous)
-                    && host.vault_provider() == previous.vault_provider()
+                host.protocol == Protocol::Ssh
+                    && host.alias == prompt.alias
+                    && prompt
+                        .observed_endpoint
+                        .as_ref()
+                        .is_none_or(|(address, port)| {
+                            host.address == *address && host.port == *port
+                        })
+                    && host.connection_details_equal(previous)
+                    && host.vault == previous.vault
                     && host.host_fingerprint == prompt.expected
-                    && host.host_key_algorithm == previous.host_key_algorithm
+                    && host.host_key_algorithm == prompt.expected_algorithm
             }) {
                 return Err(conflict);
             }
@@ -2063,7 +2198,7 @@ impl HostsApp {
                 }
             }
         } else if let Some(target) = prompt.retry_test {
-            self.start_test_host(target);
+            self.start_test_host_after(target, prompt.retry_not_before);
             if self.selected == Some(target) {
                 self.set_status_key("testing");
             }
@@ -2653,6 +2788,7 @@ impl eframe::App for HostsApp {
                     }
                     crate::tray::Event::Exit => {
                         self.exiting = true;
+                        self.temporary = None;
                         context.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     crate::tray::Event::Unavailable => {
@@ -2671,8 +2807,12 @@ impl eframe::App for HostsApp {
             restore |= requested;
         }
         if restore && !self.exiting {
+            self.version.check_local_binary_update(context);
             self.host_refresh_pending = true;
             self.hidden = false;
+            if let Some(tray) = &self.tray {
+                tray.cancel_trim();
+            }
             context.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             context.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             context.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2701,6 +2841,9 @@ impl eframe::App for HostsApp {
             if self.tray_available {
                 self.hidden = true;
                 context.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                if let Some(tray) = &self.tray {
+                    tray.schedule_trim();
+                }
             } else {
                 self.set_status_key("tray_unavailable");
             }
@@ -2708,6 +2851,9 @@ impl eframe::App for HostsApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.hidden {
+            return;
+        }
         self.render(ui);
     }
 }
@@ -2838,6 +2984,7 @@ impl HostsApp {
             )
             .frame(egui::Frame::new().fill(panel_fill))
             .show(ui, |ui| self.status_bar(ui));
+        self.handle_local_restart(&context);
         let window_width = ui.available_width();
         let sidebar_max = (window_width * 0.36).clamp(240.0, 440.0);
         let sidebar_width = self
@@ -2917,6 +3064,14 @@ impl Drop for HostsApp {
             let _ = self.write_callback("cancelled", alias.as_deref());
         }
     }
+}
+
+fn probe_uses_hop(store: &HostStore, target: Uuid, hop: Uuid) -> bool {
+    store
+        .served_hosts()
+        .find(|host| host.id == target)
+        .and_then(|host| crate::model::resolve_ssh_chain(host, &store.hosts).ok())
+        .is_some_and(|chain| chain.iter().any(|host| host.id == hop))
 }
 
 fn reconcile_host_editor(
@@ -3596,6 +3751,7 @@ mod tests {
             key_passphrase_read_error: None,
             show_required: false,
             focus_first_missing: false,
+            network_device_forced_session: false,
             first_save: false,
             confirmed_persistence: None,
             draft: false,
@@ -3626,6 +3782,7 @@ mod tests {
             testing_all: false,
             repaint_context: context.clone(),
             fingerprint_prompt: None,
+            legacy_ssh_prompt: None,
             delete_prompt: false,
             persistence_prompt: None,
             import_window_open: false,
@@ -4594,6 +4751,7 @@ mod tests {
             key_passphrase_read_error: None,
             show_required: false,
             focus_first_missing: false,
+            network_device_forced_session: false,
             first_save: false,
             confirmed_persistence: None,
             draft: false,
@@ -5144,6 +5302,61 @@ pub(super) fn format_unix_utc(stamp: u64) -> String {
 #[cfg(test)]
 mod persistence_confirmation_tests {
     use super::*;
+
+    #[test]
+    fn toggling_device_mode_keeps_default_and_manual_session_choices() {
+        let _lock = credentials::test_lock();
+        let fresh = HostEditor::fresh(HostProfile::default());
+        let mut manual = HostEditor::load(HostProfile::default());
+        manual.profile.auth_persistence = AuthPersistence::Session;
+        for mut editor in [fresh, manual] {
+            editor.set_network_device(true);
+            assert!(!editor.network_device_forced_session);
+            editor.set_network_device(false);
+            assert_eq!(editor.profile.auth_persistence, AuthPersistence::Session);
+        }
+    }
+
+    #[test]
+    fn network_device_proposes_retention_without_overwriting_user_limits() {
+        for protocol in [Protocol::Ssh, Protocol::Telnet] {
+            let mut profile = HostProfile {
+                protocol,
+                ..Default::default()
+            };
+            profile.advanced.max_channels = Some(6);
+            let mut editor = HostEditor::load(profile);
+            assert!(!editor.profile.advanced.network_device);
+            editor.set_network_device(true);
+            assert_eq!(editor.profile.advanced.max_channels(), 1);
+            assert_eq!(
+                editor.persistence_change(),
+                Some((Some(AuthPersistence::PerCall), AuthPersistence::Session))
+            );
+            assert!(editor.test_result_is_stale());
+            let saved: HostProfile =
+                serde_json::from_value(serde_json::to_value(&editor.profile).unwrap()).unwrap();
+            assert!(saved.advanced.network_device);
+            assert_eq!(saved.effective_auth_persistence(), AuthPersistence::Session);
+            editor.set_network_device(false);
+            assert_eq!(editor.profile.advanced.max_channels(), 6);
+            assert_eq!(
+                editor.profile.effective_auth_persistence(),
+                AuthPersistence::PerCall
+            );
+            assert_eq!(editor.persistence_change(), None);
+        }
+        let mut editor = HostEditor::load(HostProfile {
+            auth_persistence: AuthPersistence::Idle { minutes: 7 },
+            ..Default::default()
+        });
+        editor.set_network_device(true);
+        assert_eq!(editor.persistence_change(), None);
+        assert_eq!(
+            editor.profile.effective_auth_persistence(),
+            AuthPersistence::Idle { minutes: 7 }
+        );
+    }
 
     #[test]
     fn persistence_is_confirmed_on_first_save_and_on_every_change() {

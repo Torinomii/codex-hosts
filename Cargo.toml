@@ -1,6 +1,6 @@
 [package]
 name = "codex-hosts"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -45,7 +45,7 @@ raw-window-handle = "0.6"
 keyring = "4.1.6"
 rfd = "0.17.2"
 rmcp = { version = "3.4", default-features = false, features = ["server", "macros", "schemars", "transport-io"] }
-russh = "0.62.5"
+russh = { version = "0.62.5", features = ["des", "dsa"] }
 schemars = { version = "1", features = ["uuid1"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
@@ -61,7 +61,7 @@ zeroize = "1"
 [target.'cfg(windows)'.dependencies]
 ciborium = "0.2"
 p256 = { version = "0.14", features = ["ecdsa"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_Networking_WindowsWebServices", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_System_Registry", "Win32_Security", "Win32_Security_Authorization", "Win32_Networking_WindowsWebServices", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 serde = { version = "1", features = ["derive"] }

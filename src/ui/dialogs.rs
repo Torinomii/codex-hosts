@@ -151,6 +151,7 @@ fn choice_dialog<T: Copy>(
 impl HostsApp {
     pub(super) fn show_dialogs(&mut self, context: &egui::Context) {
         self.fingerprint_dialog(context);
+        self.legacy_ssh_dialog(context);
         self.fido_setup_dialog(context);
         self.import_dialog(context);
         self.import_cleanup_dialog(context);
@@ -185,6 +186,7 @@ impl HostsApp {
 
     fn host_dialog_open(&self) -> bool {
         self.fingerprint_prompt.is_some()
+            || self.legacy_ssh_prompt.is_some()
             || self.fido_setup_prompt.is_some()
             || self.import_window_open
             || self.import_cleanup_prompt.is_some()
@@ -341,6 +343,56 @@ impl HostsApp {
             if let Some(action) = action {
                 self.start_fido_setup_operation(action);
             }
+        }
+    }
+
+    fn legacy_ssh_dialog(&mut self, context: &egui::Context) {
+        let Some(prompt) = &self.legacy_ssh_prompt else {
+            return;
+        };
+        let host = &prompt.details;
+        let catalog = &self.catalog;
+        let role = if host.is_jump {
+            "legacy_ssh_jump"
+        } else {
+            "legacy_ssh_target"
+        };
+        let category = catalog.text(match host.reason {
+            "kex" => "legacy_ssh_kex",
+            "host_key" => "legacy_ssh_host_key",
+            "mac" => "legacy_ssh_mac",
+            _ => "legacy_ssh_cipher",
+        });
+        let endpoint = if host.address.contains(':') {
+            format!("[{}]:{}", host.address, host.port)
+        } else {
+            format!("{}:{}", host.address, host.port)
+        };
+        let choice = dialog_shell(
+            context,
+            "legacy_ssh_confirmation",
+            520.0,
+            catalog.text("legacy_ssh_dialog_title"),
+            |ui| {
+                ui.label(RichText::new(catalog.format(role, &[("alias", &host.alias)])).strong());
+                ui.add(egui::Label::new(RichText::new(endpoint).monospace()).wrap());
+                ui.add_space(10.0);
+                ui.add(
+                    egui::Label::new(
+                        catalog.format("legacy_ssh_dialog_body", &[("category", category)]),
+                    )
+                    .wrap(),
+                );
+                dialog_button_row(
+                    ui,
+                    catalog.text("legacy_ssh_enable_retry"),
+                    true,
+                    catalog.text("cancel"),
+                )
+            },
+        );
+        if let Some(enable) = choice {
+            self.apply_legacy_ssh_choice(enable);
         }
     }
 
@@ -603,7 +655,11 @@ impl HostsApp {
             catalog.text(title),
             |ui| {
                 ui.add(egui::Label::new(message).wrap());
-                if relaxing {
+                if relaxing
+                    && self.editor.as_ref().is_some_and(|editor| {
+                        editor.profile.protocol == crate::model::Protocol::Ssh
+                    })
+                {
                     ui.add_space(10.0);
                     ui.add(egui::Label::new(catalog.text("persistence_warning_ssh")).wrap());
                 }

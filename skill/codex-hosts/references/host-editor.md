@@ -1,5 +1,7 @@
 # Host editor and host-key confirmation
 
+Under Connection, **Network device** enables serial CLI mode on SSH or Telnet. The editor proposes keeping one terminal for the session unless a custom idle interval is already set. Confirm changes to authentication retention in the app. Regular Telnet hosts always authenticate per call. See [device command behavior](tool-protocol.md).
+
 Use `open_host_editor` to create/edit a host profile or confirm an unknown/changed SSH host key. The tool opens a desktop window and waits up to 1 hour (`EDITOR_TIMEOUT` leaves the window open).
 
 ## Create or edit a host
@@ -12,6 +14,7 @@ Use `open_host_editor` to create/edit a host profile or confirm an unknown/chang
 - **Exact alias**: existing alias opens that profile with given fields prefilled into the draft; unknown local alias creates and saves a prefilled profile immediately when the window opens. For an alias absent from `list_hosts`, try the requested host operation first so Bitwarden/1Password discovery can run before offering local creation.
 - **`auth`**: `password`, `private-key` (covers both key files and FIDO `*_sk` handles; alias `fido-handle`), or `ssh-agent` (SSH Agent / Pageant only—not the general hardware-key route).
 - **`jump_host`**: must be an existing verified SSH alias. An empty or unknown value clears the draft's jump host—omit it to keep the saved chain.
+- **`allow_legacy_ssh`**: prefills the Advanced **Legacy SSH algorithms** switch on SSH hosts (off by default); only offer on `SSH_LEGACY_REQUIRED` after explaining the weaker algorithms.
 - **`description` / `tags`**: omit to keep saved values; `description:""` clears notes; `tags:[""]` clears tags (trimmed, case-insensitively deduplicated).
 - **Policy switches**: `require_call_approval` and `auth_persistence` have no tool parameters—the user sets them in the app (do not suggest an auth-persistence option).
 - **Sudo/su settings**: `sudo_enabled` and `su_enabled` independently control saved-password supply (`user` in the editor is always the SSH/Telnet login user—there are no saved execution targets). `sudo_users` replaces the shared account-password record list (`[]` clears records; matching names keep saved passwords)—omit `sudo_users` unless intentionally editing that list. See [sudo.md](sudo.md) and [su.md](su.md).

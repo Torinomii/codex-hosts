@@ -246,6 +246,10 @@ impl PortForwardRule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AdvancedSettings {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub network_device: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_legacy_ssh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_channels: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,6 +291,9 @@ impl AdvancedSettings {
     }
 
     pub fn max_channels(&self) -> usize {
+        if self.network_device {
+            return 1;
+        }
         usize::from(self.max_channels.unwrap_or(DEFAULT_CHANNELS_PER_HOST))
     }
 
@@ -720,11 +727,15 @@ impl HostProfile {
         })
     }
 
-    /// Telnet has no session layer yet, so its profiles always authenticate per call.
+    pub fn supports_retention(&self) -> bool {
+        self.protocol == Protocol::Ssh || self.advanced.network_device
+    }
+
     pub fn effective_auth_persistence(&self) -> AuthPersistence {
-        match self.protocol {
-            Protocol::Ssh => self.auth_persistence,
-            Protocol::Telnet => AuthPersistence::PerCall,
+        if self.supports_retention() {
+            self.auth_persistence
+        } else {
+            AuthPersistence::PerCall
         }
     }
 
@@ -734,6 +745,8 @@ impl HostProfile {
             && self.username.trim() == other.username.trim()
             && self.login_password_id == other.login_password_id
             && self.protocol == other.protocol
+            && self.advanced.network_device == other.advanced.network_device
+            && self.advanced.allow_legacy_ssh == other.advanced.allow_legacy_ssh
             && self.ssh_auth == other.ssh_auth
             && self.private_key_path.trim() == other.private_key_path.trim()
             && self.agent_key_fingerprint.trim() == other.agent_key_fingerprint.trim()
@@ -764,6 +777,9 @@ impl HostProfile {
             if prefill.port.is_none() {
                 self.port = protocol.default_port();
             }
+        }
+        if let Some(enabled) = prefill.allow_legacy_ssh {
+            self.advanced.allow_legacy_ssh = enabled;
         }
         if let Some(ssh_auth) = prefill.ssh_auth {
             self.ssh_auth = ssh_auth;
@@ -865,6 +881,7 @@ pub struct Prefill {
     pub private_key_path: Option<String>,
     pub agent_key_fingerprint: Option<String>,
     pub jump_alias: Option<String>,
+    pub allow_legacy_ssh: Option<bool>,
     pub sudo_enabled: Option<bool>,
     pub sudo_users: Option<Vec<String>>,
     pub su_enabled: Option<bool>,
@@ -1223,6 +1240,29 @@ mod tests {
             username: "tester".to_owned(),
             verified: true,
             ..HostProfile::default()
+        }
+    }
+
+    #[test]
+    fn legacy_algorithms_are_opt_in_and_change_connection_identity() {
+        let mut host = HostProfile::default();
+        let original = host.clone();
+        assert!(
+            !serde_json::to_string(&host)
+                .unwrap()
+                .contains("allow_legacy_ssh")
+        );
+        for enabled in [true, false] {
+            host.apply_prefill(&Prefill {
+                allow_legacy_ssh: Some(enabled),
+                ..Default::default()
+            });
+            host.apply_prefill(&Prefill::default());
+            let saved = serde_json::to_string(&host).unwrap();
+            assert_eq!(saved.contains("allow_legacy_ssh"), enabled);
+            let loaded: HostProfile = serde_json::from_str(&saved).unwrap();
+            assert_eq!(loaded.advanced.allow_legacy_ssh, enabled);
+            assert_eq!(original.connection_details_equal(&loaded), !enabled);
         }
     }
 

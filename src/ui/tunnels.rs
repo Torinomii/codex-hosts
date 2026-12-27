@@ -288,6 +288,10 @@ fn ssh_hosts(store: &HostStore) -> impl Iterator<Item = &HostProfile> {
 }
 
 impl TunnelsWindow {
+    pub(super) fn is_starting(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub(super) fn cancel_start(&self) {
         if let Some(pending) = &self.pending {
             pending.cancel.cancel();

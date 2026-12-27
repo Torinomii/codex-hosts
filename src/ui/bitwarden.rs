@@ -338,21 +338,26 @@ impl HostsApp {
     /// window's own copies are dropped. Other processes check at their next
     /// use.
     fn enforce_vault_policy(&mut self) {
-        if self.launch.codex_edit
-            || self
-                .vault_policy_checked
-                .is_some_and(|at| at.elapsed() < POLICY_CHECK_INTERVAL)
+        if self.launch.codex_edit {
+            return;
+        }
+        let settings = &self.store.bitwarden;
+        let Some(profile) = settings.profile.as_ref() else {
+            return;
+        };
+        if !matches!(profile.policy, ReauthPolicy::Idle { .. }) {
+            return;
+        }
+        if self
+            .vault_policy_checked
+            .is_some_and(|at| at.elapsed() < POLICY_CHECK_INTERVAL)
         {
             return;
         }
         self.vault_policy_checked = Some(std::time::Instant::now());
         self.repaint_context
             .request_repaint_after(POLICY_CHECK_INTERVAL);
-        let settings = &self.store.bitwarden;
-        let Some(profile) = settings.profile.as_ref() else {
-            return;
-        };
-        if !matches!(profile.policy, ReauthPolicy::Idle { .. }) || self.vault_job.is_some() {
+        if self.vault_job.is_some() {
             return;
         }
         if let Ok(Some(key)) = session::take_expired(profile) {
@@ -3657,6 +3662,39 @@ mod tests {
                 .as_ref()
                 .is_some_and(|manager| manager.session.is_none()),
             "the dialog drops its copy too"
+        );
+    }
+
+    #[test]
+    fn enforce_vault_policy_does_not_schedule_repaints_without_idle_policy() {
+        let context = egui::Context::default();
+        let mut app = super::super::tests::metadata_test_app(
+            &context,
+            "en",
+            crate::model::HostProfile::new("local".into()),
+        );
+        app.enforce_vault_policy();
+        assert!(
+            app.vault_policy_checked.is_none(),
+            "no idle timer is armed when Bitwarden is unconfigured"
+        );
+
+        app.store.bitwarden.profile = Some(BitwardenProfile {
+            email: "me@example.com".into(),
+            policy: ReauthPolicy::Permanent,
+            ..BitwardenProfile::default()
+        });
+        app.enforce_vault_policy();
+        assert!(
+            app.vault_policy_checked.is_none(),
+            "non-idle Bitwarden policy does not arm periodic repaints"
+        );
+
+        app.store.bitwarden.profile.as_mut().unwrap().policy = ReauthPolicy::Idle { minutes: 5 };
+        app.enforce_vault_policy();
+        assert!(
+            app.vault_policy_checked.is_some(),
+            "idle Bitwarden policy arms periodic policy checks"
         );
     }
 }

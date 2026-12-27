@@ -3,7 +3,7 @@
 <p align="center">保存主机，掌握凭据，让 Codex 完成远程任务。</p>
 
 <p align="center">
-  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.5-2563eb" alt="v0.4.5" /></a>
+  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.6-2563eb" alt="v0.4.6" /></a>
   <a href="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml"><img src="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml/badge.svg" alt="Build release" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-D22128.svg" alt="Apache 2.0 许可证" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white" alt="Windows 10 或更高版本" />
@@ -28,20 +28,20 @@
 
 | 能力 | 可以做什么 |
 | --- | --- |
-| 主机管理 | 保存带备注和标签的 SSH / Telnet 主机，支持搜索、筛选、导入导出与批量管理。 |
+| 主机管理 | 保存带备注和标签的 SSH / Telnet 主机（含网络设备），支持搜索、筛选、导入导出与批量管理。 |
 | 凭据存放 | 登录凭据可保存在 Windows 凭据管理器、Bitwarden 文件夹或 1Password 保险库。 |
 | 多种认证 | 密码、OpenSSH 私钥、FIDO / YubiKey、Windows OpenSSH Agent 和 Pageant。 |
 | 远程命令 | 执行命令、传入精确 `stdin`、以明确指定的用户运行 `sudo` / `su`，或并发/批量执行。 |
 | 文件传输（SFTP） | 原生 SFTP 流式传输任意大小文件与目录树，支持原子上传、断点续传、后台任务与 SHA-256 校验。 |
 | 端口转发 | 通过已保存主机与跳板链开启仅监听回环地址的 SSH 本地端口转发，方便本机访问远端服务。 |
-| 连接与审批 | 主机指纹校验、跳板链、可选会话保持、按主机开启调用前审批，以及默认关闭的审计日志。 |
+| 连接与审批 | 主机指纹校验、跳板链、可选旧算法 SSH 兼容、可选会话保持、按主机开启调用前审批，以及默认关闭的审计日志。 |
 | 临时密码 | 将 API Key、Token 仅保存在进程内存中，并按字段名注入本地程序的环境变量。 |
 
-## 0.4.5 更新亮点
+## 0.4.6 更新亮点
 
-- **原生 SFTP 文件与目录传输**：支持任意大小文件与递归目录流式传输，提供原子发布、断点校验续传、后台传输池管理与全文件 SHA-256 校验。
-- **SSH 本地端口转发**：通过已保存 SSH 主机与跳板链将远端服务安全转发到本机回环地址，同时支持 MCP 工具与桌面端「端口转发」窗口。
-- **统一历史与可选审计日志**：主界面新增统一「历史事件」面板集中查看主机调用与临时密码执行，并新增默认关闭的 JSONL 审计/调试日志（不记录任何凭据或命令输入输出）。
+- **网络设备模式**：为交换机、路由器和防火墙新增可选的串行 SSH / Telnet 命令行模式，支持会话复用、自动分页、受限日志采样，以及默认离线预览的 DCFOS 诊断与配置辅助。
+- **旧版 SSH 算法开关**：在高级设置中新增按主机开启的**旧版 SSH 算法**选项；当远端旧设备拒绝现代默认算法时，应用会弹窗提示风险并由用户确认是否开启。
+- **MCP 自动热重载与低资源占用**：`--mcp` 在空闲时自动热重载新编译版本（桌面窗口同步提示一键重启加载新版本），同时通过只读内存映射字体、更低 GPU 占用与托盘自动收缩内存大幅降低常驻占用。
 
 ## 安装
 
@@ -164,7 +164,8 @@ Skill 会自动查找主机、验证指纹、完成认证并返回结构化结�
 <summary><strong>凭据缓存与会话保持</strong></summary>
 
 - **保管库缓存**：Bitwarden 与 1Password 的主机信息和登录密码默认在内存中缓存 60 分钟闲置时间（可在**凭据服务 › 登录信息缓存**按服务设置 `0–1440` 分钟或手动清除，设为 `0` 禁用）。Bitwarden 在“每次调取”策略下不缓存登录密码。
-- **SSH 会话保持**：每台主机可在**每次操作重新认证**（旧版与导入主机默认）、**Codex 会话期间保持**（新建主机建议，退出/断线/`disconnect` 时关闭）或**空闲后断开**之间选择。Telnet 始终每次重新认证。
+- **SSH 会话保持**：每台主机可在**每次操作重新认证**（旧版与导入主机默认）、**Codex 会话期间保持**（新建主机建议，退出/断线/`disconnect` 时关闭）或**空闲后断开**之间选择。普通 Telnet 主机每次重新认证。
+- **网络设备**：在「连接」中开启**网络设备**后，主机切换为串行 SSH / Telnet 命令行模式（默认建议会话期间保持，跳板链仍遵循最严格策略，可用 `disconnect` 释放）。命令按顺序执行并自动处理常见分页，绝不自动提权、保存或重放；`exec_stdin`、`exec_sudo`、`exec_su` 仍仅支持普通 Shell 主机（详见 [`tool-protocol.md`](../../skill/codex-hosts/references/tool-protocol.md)）。
 
 </details>
 
@@ -178,6 +179,15 @@ Skill 会自动查找主机、验证指纹、完成认证并返回结构化结�
 </details>
 
 ## 版本记录
+
+<details>
+<summary><strong>0.4.5 · 原生 SFTP、SSH 端口转发与可选审计日志</strong></summary>
+
+- **原生 SFTP 文件与目录传输**：支持任意大小文件与递归目录流式传输，提供原子发布、断点校验续传、后台传输池管理与全文件 SHA-256 校验。
+- **SSH 本地端口转发**：通过已保存 SSH 主机与跳板链将远端服务安全转发到本机回环地址，同时支持 MCP 工具与桌面端「端口转发」窗口。
+- **统一历史与可选审计日志**：主界面新增统一「历史事件」面板集中查看主机调用与临时密码执行，并新增默认关闭的 JSONL 审计/调试日志（不记录任何凭据或命令输入输出）。
+
+</details>
 
 <details>
 <summary><strong>0.4.4 · 多主机跨库迁移与可复用临时密码</strong></summary>
@@ -248,7 +258,7 @@ Skill 会自动查找主机、验证指纹、完成认证并返回结构化结�
 ## 技术参考
 
 <details>
-<summary><strong>MCP 工具（共 27 个）</strong></summary>
+<summary><strong>MCP 工具（共 31 个）</strong></summary>
 
 每个工具均以 `structuredContent` 与文本返回相同的 JSON，并带有区分只读、幂等与执行/写入类操作的 MCP 风险注解。
 
@@ -256,14 +266,16 @@ Skill 会自动查找主机、验证指纹、完成认证并返回结构化结�
 | --- | --- |
 | `list_hosts` | 列出已保存主机的非敏感元数据、信任状态、`credential_source`、`auth_persistence`、`require_call_approval` 及 sudo/su 权限 |
 | `agent_identities`、`fido_identities` | 查看已加载 SSH Agent 密钥及本机 FIDO `*_sk` Handle 的公开信息 |
-| `probe`、`batch_probe` | 认证并执行 `hostname`，用于连通性测试与发现未知/变更的主机指纹 |
+| `probe`、`batch_probe` | 网络设备检查提示符，普通主机执行 `hostname`，同时检查 SSH 主机指纹 |
 | `exec`、`exec_stdin`、`exec_many`、`batch_exec` | 执行单条、带精确 stdin、同连接多命令或显式多主机命令 |
+| `exec_cli_config`、`ssh_cli_help`、`exec_cli_clear` | 默认离线预览 DCFOS NAT、VPN 帮助或单目标清理；执行时遵循主机和跳板的调用审批设置，不自动保存或重放 |
+| `ssh_cli_trace_check` | 离线校验单一 IPv4 和 UDP 过滤条件；可选只读核验调试及过滤器状态，不抓包或更改跟踪设置 |
 | `exec_sudo`、`exec_su` | 以每次调用显式指定的 `user` 运行绝对路径程序与原样参数 |
 | `sftp_stat`、`sftp_list` | 只读查询远端 SFTP 文件元信息与目录列表 |
 | `upload_file`、`download_file`、`upload_dir`、`download_dir` | 原生 SFTP 流式文件/目录传输，支持原子发布、续传、排除规则与 `background:true` |
 | `transfer_status`、`transfer_cancel` | 查询、长轮询等待（`wait_ms`）或取消后台 SFTP 传输 |
 | `tunnel_start`、`tunnel_list`、`tunnel_stop` | 管理仅监听回环地址（`127.0.0.1` / `::1`）的 SSH 本地端口转发 |
-| `disconnect` | 断开保持的 SSH 会话并停止匹配的活动隧道（不取消后台 SFTP 传输） |
+| `disconnect` | 断开保持的 SSH 与网络设备 Telnet 会话，并停止匹配的活动隧道（不取消后台 SFTP 传输） |
 | `open_host_editor` | 打开预填非敏感字段的主机编辑器，或确认报告的主机指纹 |
 | `temporary_secrets_open`、`_status`、`_run` | 声明、检查并使用内存级临时密码运行受信任的本地程序 |
 
@@ -274,11 +286,11 @@ Skill 会自动查找主机、验证指纹、完成认证并返回结构化结�
 <details>
 <summary><strong>限制、超时与客户端确认</strong></summary>
 
-- **命令输出**：单次 `exec`/`exec_stdin` 合计最多捕获 **1 MiB**；`exec_many` 或批量调用共享 **8 MiB**（批量单机上限 **2 MiB**、整包 JSON 上限 **8 MiB**），可通过 `output_truncated` 判断是否截断；Telnet 达 **1 MiB** 返回 `OUTPUT_LIMIT`。
+- **命令输出**：单次 `exec`/`exec_stdin` 合计最多捕获 **1 MiB**；`exec_many` 或批量调用共享 **8 MiB**（批量单机上限 **2 MiB**、整包 JSON 上限 **8 MiB**），可通过 `output_truncated` 判断是否截断；普通 Telnet 达 **1 MiB** 返回 `OUTPUT_LIMIT`。
 - **超时**：默认连接 **120 秒**、命令 **10 分钟**（或采用主机高级默认值），单次上限 24 小时；SFTP 空闲超时 **60 秒**。远程命令从不自动重试。
 - **并发与容量**：单 MCP 进程最多 4 个前台并发调用、16 条活动隧道（每条最多 64 并发连接）、16 个后台 SFTP 传输。跳板链最多 8 跳且始终禁用 Agent 转发。
 - **长时间任务**：数分钟以上的构建或迁移应放进远端 `tmux` / `screen`，见 [`long-running.md`](../../skill/codex-hosts/references/long-running.md)。
-- **只读联网工具的客户端确认**：`probe`、`batch_probe`、`sftp_stat` 与 `sftp_list` 仍会建立连接并认证（可能触发硬件密钥触碰），如需 Codex 端也弹确认：
+- **只读联网工具的客户端确认**：`probe`、`batch_probe`、`sftp_stat`、`sftp_list`、`ssh_cli_help` 与 `ssh_cli_trace_check` 仍会建立连接并认证（可能触发硬件密钥触碰），如需 Codex 端也弹确认：
 
 ```toml
 [mcp_servers.codex-hosts.tools.probe]
@@ -291,6 +303,12 @@ approval_mode = "prompt"
 approval_mode = "prompt"
 
 [mcp_servers.codex-hosts.tools.sftp_list]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.ssh_cli_help]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.ssh_cli_trace_check]
 approval_mode = "prompt"
 ```
 

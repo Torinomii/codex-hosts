@@ -4,9 +4,13 @@
 //! the connection pool. Tool handlers must stay on the async path: calling a
 //! `block_on` wrapper from here would panic inside the runtime.
 
+mod cli_config;
+mod cli_trace;
+mod cli_vpn;
 mod editor;
 mod secrets;
 mod sftp_tools;
+pub(crate) mod supervisor;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -109,7 +113,7 @@ pub(crate) struct CallGates {
     hosts: Mutex<HashMap<uuid::Uuid, Weak<AsyncMutex<()>>>>,
     /// Channels open on a retained host across concurrent calls, sized by the
     /// profile's `max_channels`.
-    channels: Mutex<HashMap<uuid::Uuid, Weak<Semaphore>>>,
+    channels: Mutex<HashMap<uuid::Uuid, (Weak<Semaphore>, u32)>>,
 }
 
 pub(crate) struct CallGuard {
@@ -135,17 +139,29 @@ impl CallGates {
         }
     }
 
-    fn channel_budget(&self, host: &HostProfile) -> Arc<Semaphore> {
+    fn channel_budget(&self, host: &HostProfile, requested: u32) -> (Arc<Semaphore>, u32) {
         let mut budgets = self
             .channels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(budget) = budgets.get(&host.id).and_then(Weak::upgrade) {
-            return budget;
+        let limit = host.advanced.max_channels().max(1) as u32;
+        let requested = requested.clamp(1, limit);
+        if let Some((weak, capacity)) = budgets.get(&host.id)
+            && let Some(budget) = weak.upgrade()
+        {
+            // A profile can change while calls still hold the old semaphore.
+            // Serialize across that boundary. Waiting for the new (larger)
+            // limit on the old semaphore would never complete.
+            let permits = if *capacity == limit {
+                requested
+            } else {
+                *capacity
+            };
+            return (budget, permits);
         }
-        let budget = Arc::new(Semaphore::new(host.advanced.max_channels()));
-        budgets.insert(host.id, Arc::downgrade(&budget));
-        budget
+        let budget = Arc::new(Semaphore::new(limit as usize));
+        budgets.insert(host.id, (Arc::downgrade(&budget), limit));
+        (budget, requested)
     }
 
     fn host_lock(&self, host_id: uuid::Uuid) -> Arc<AsyncMutex<()>> {
@@ -174,7 +190,10 @@ impl CallGates {
             .map(|chain| chain.into_iter().cloned().collect::<Vec<_>>())
             .unwrap_or_else(|_| vec![target.clone()])
             .into_iter()
-            .filter(|host| host.effective_auth_persistence() == AuthPersistence::PerCall)
+            .filter(|host| {
+                host.advanced.network_device
+                    || host.effective_auth_persistence() == AuthPersistence::PerCall
+            })
             .map(|host| host.id)
             .collect::<Vec<_>>();
         per_call.sort_unstable();
@@ -183,9 +202,8 @@ impl CallGates {
         for host_id in per_call {
             guards.push(self.host_lock(host_id).lock_owned().await);
         }
-        let channels = channels.min(target.advanced.max_channels() as u32).max(1);
-        let channel_permit = self
-            .channel_budget(target)
+        let (budget, channels) = self.channel_budget(target, channels);
+        let channel_permit = budget
             .acquire_many_owned(channels)
             .await
             .expect("channel budget is never closed");
@@ -234,7 +252,7 @@ struct ProbeParams {
     /// SSH connection and authentication phases, or TCP connection only for Telnet.
     #[serde(default)]
     connect_timeout_ms: Option<u64>,
-    /// Bounds the remote `hostname` command and, for Telnet, the login dialogue.
+    /// Bounds the remote probe (device prompt or `hostname`) and, for Telnet, the login dialogue.
     #[serde(default)]
     command_timeout_ms: Option<u64>,
 }
@@ -242,7 +260,7 @@ struct ProbeParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DisconnectParams {
-    /// Alias whose retained SSH connections and active tunnels (including jump chains through it) to close; omit to close all.
+    /// Alias whose retained connections and active tunnels (including jump chains through it) to close; omit to close all.
     #[serde(default)]
     alias: Option<String>,
 }
@@ -358,9 +376,9 @@ struct TunnelsStopped {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ExecManyParams {
-    /// Saved SSH host alias.
+    /// Saved SSH host alias, or a Telnet host with network_device enabled.
     alias: String,
-    /// 1 to 64 independent short commands, run concurrently over one authenticated connection.
+    /// 1 to 64 commands. Network devices execute one CLI line at a time in order.
     commands: Vec<String>,
     /// Concurrent command channels on this host (1-16, default 8), capped by its max_channels.
     #[serde(default)]
@@ -384,7 +402,7 @@ struct BatchProbeParams {
     /// Bounds SSH connection and authentication phases, or just the TCP connection for Telnet.
     #[serde(default)]
     connect_timeout_ms: Option<u64>,
-    /// Bounds each host's remote `hostname` and, for Telnet, its login dialogue.
+    /// Bounds each host's probe (device prompt or `hostname`) and, for Telnet, its login dialogue.
     #[serde(default)]
     command_timeout_ms: Option<u64>,
     /// Optional shared execution deadline. Starts after batch admission and any required approval.
@@ -402,6 +420,13 @@ struct BatchExecParams {
     aliases: Vec<String>,
     /// The same command line, sent exactly as given to every listed host.
     command: String,
+    /// Open an SSH PTY shell and run a single device CLI show/display query. The default uses normal SSH exec.
+    #[serde(default)]
+    ssh_cli: bool,
+    /// Only with ssh_cli:true and show log/logging. Stop after 1–500 nonblank output
+    /// lines per host, including headers. A capped sample sets output_truncated:true.
+    #[serde(default)]
+    ssh_cli_max_lines: Option<usize>,
     /// Concurrent host workers (1-16, default 8), capped by the number of requested hosts.
     #[serde(default)]
     max_concurrency: Option<usize>,
@@ -436,7 +461,7 @@ impl Server {
 
     #[tool(
         name = "disconnect",
-        description = "Drop retained SSH sessions and stop active tunnels targeting or jumping through one alias (or all when omitted). Returns `disconnected` for retained SSH sessions only (stopping tunnels on a per-call host still reports 0). Does not cancel background SFTP transfers. Safe to repeat.",
+        description = "Drop retained SSH and network-device Telnet sessions and stop active tunnels targeting or jumping through one alias (or all when omitted). Returns `disconnected` for retained sessions only (stopping tunnels on a per-call host still reports 0). Does not cancel background SFTP transfers. Safe to repeat.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -499,7 +524,7 @@ impl Server {
 
     #[tool(
         name = "probe",
-        description = "Connect to one saved host, authenticate, and run `hostname` to test connectivity, surface unknown/changed SSH host keys, or pre-authenticate a retained session. Updates local `verified` metadata on success.",
+        description = "Authenticate and check the CLI prompt for a network device or run `hostname` on a regular host. Surfaces unknown/changed SSH host keys. Updates local `verified` metadata on success.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -512,14 +537,14 @@ impl Server {
         Parameters(params): Parameters<ProbeParams>,
         ct: CancellationToken,
     ) -> CallToolResult {
-        let activity = CallActivity::new("probe", [params.alias.as_str()], "hostname");
+        let activity = CallActivity::new("probe", [params.alias.as_str()], "probe");
         let outcome = cancellable(ct, probe_host(&self.gates, params, &activity)).await;
         activity.finish(outcome)
     }
 
     #[tool(
         name = "exec",
-        description = "Run one command on a saved SSH or Telnet host and return its exit code and captured output (up to 1 MiB). The command is sent exactly as given. On Telnet, exit_code is the status the remote shell prints, or 0 when it prints none, so also judge from the output. Never retry automatically: the command may not be idempotent.",
+        description = "Run one command on a saved SSH or Telnet host and return its exit code and captured output (up to 1 MiB). The command is sent exactly as given. For network_device:true, send one CLI line. Check the output for device errors. On regular Telnet, exit_code is the status the remote shell prints, or 0 when it prints none, so also judge from the output. Never retry automatically: the command may not be idempotent.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -869,8 +894,86 @@ impl Server {
     }
 
     #[tool(
+        name = "ssh_cli_help",
+        description = "Preview fixed DCFOS help offline. With request:true, open an isolated SSH PTY. Debug, undebug and DP help stay in execution mode. VPN topics enter global configuration mode. Send the fixed prefix and ? without Enter, then close. No debugging, free-form input, pager or confirmation replies.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn ssh_cli_help(
+        &self,
+        Parameters(params): Parameters<cli_vpn::HelpParams>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        let activity = CallActivity::new("ssh_cli_help", [params.alias.as_str()], "help");
+        let outcome = cancellable(ct, cli_vpn::help(&self.gates, params, &activity)).await;
+        activity.finish(outcome)
+    }
+
+    #[tool(
+        name = "ssh_cli_trace_check",
+        description = "Preview one IPv4 source, destination and UDP destination port 500 or 4500 offline. With verify:true read only complete show debug and show dp filter status. Never start tracing, change filters, read logs or return status bodies. An empty baseline alone is insufficient to enable tracing.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn ssh_cli_trace_check(
+        &self,
+        Parameters(params): Parameters<cli_trace::Params>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        let activity = CallActivity::new("ssh_cli_trace_check", [params.alias.as_str()], "check");
+        let outcome = cancellable(ct, cli_trace::check(&self.gates, params, &activity)).await;
+        activity.finish(outcome)
+    }
+
+    #[tool(
+        name = "exec_cli_clear",
+        description = "Preview a candidate DCFOS clear for exactly one IPv4 IKE peer, IPsec SA ID or session ID. Applying requires verified syntax, apply:true and matching live help. A fresh PTY may reconnect once before sending. Follows SSH call approval settings. Never replay or auto-confirm. Verify state read-only after interruption.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn exec_cli_clear(
+        &self,
+        Parameters(params): Parameters<cli_vpn::ClearParams>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        let activity = CallActivity::new("exec_cli_clear", [params.alias.as_str()], "clear");
+        let outcome = cancellable(ct, cli_vpn::clear(&self.gates, params, &activity)).await;
+        activity.finish(outcome)
+    }
+
+    #[tool(
+        name = "exec_cli_config",
+        description = "Preview one saved SSH device's ordered DCFOS NAT commands offline. With apply:true, follow the saved target and jump hosts' call approval settings and run one isolated PTY, checking every echo and mode prompt. Stops on unexpected responses. Never save, auto-confirm, retry or replay. Verify state read-only after any interruption.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn exec_cli_config(
+        &self,
+        Parameters(params): Parameters<cli_config::Params>,
+        ct: CancellationToken,
+    ) -> CallToolResult {
+        let activity = CallActivity::new("exec_cli_config", [params.alias.as_str()], "configure");
+        let outcome = cancellable(ct, cli_config::execute(&self.gates, params, &activity)).await;
+        activity.finish(outcome)
+    }
+
+    #[tool(
         name = "exec_many",
-        description = "Run 1 to 64 independent short commands concurrently on one saved SSH host over a single authenticated connection (one hardware touch for the whole set). Results keep input order. Use it to bundle status checks instead of separate calls.",
+        description = "Run 1 to 64 commands. Network devices use one terminal in order. Return to the login prompt. Inspect failure.step (1-based), error_code, error_message and may_have_applied even when isError=false. For supported date-filtered logs, log_filter_result=no_match confirms empty output only. Unknown, truncated or incomplete output cannot establish absence. Stop and verify uncertain steps read-only. Never replay. No timed trace shutdown or cleanup guarantee. Regular SSH runs independent commands concurrently. Results keep input order.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -976,7 +1079,7 @@ impl Server {
         let activity = CallActivity::new(
             "batch_probe",
             params.aliases.iter().map(String::as_str),
-            "hostname",
+            "probe",
         );
         let report = &activity;
         let outcome = cancellable(ct, async move {
@@ -1005,7 +1108,7 @@ impl Server {
 
     #[tool(
         name = "batch_exec",
-        description = "Run the same command on an explicit list of 1–256 saved hosts in input order (partition heterogeneous hosts by shell). Inspect per-host results before any retry; never replay completed hosts.",
+        description = "Run the same command on an explicit list of 1–256 saved hosts in input order. Network devices use the CLI automatically. ssh_cli:true restricts SSH to one show/display query. Inspect per-host results before any retry; never replay completed hosts.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1024,11 +1127,24 @@ impl Server {
         );
         let report = &activity;
         let outcome = cancellable(ct, async move {
+            let action = if params.ssh_cli {
+                BatchAction::CliQuery(ssh::CliQuery::new(
+                    params.command,
+                    params.ssh_cli_max_lines,
+                )?)
+            } else if params.ssh_cli_max_lines.is_some() {
+                return Err(RemoteFailure::new(
+                    "INVALID_CLI_LIMIT",
+                    "ssh_cli_max_lines requires ssh_cli:true.",
+                ));
+            } else {
+                BatchAction::Exec(params.command)
+            };
             let store = tool::load_store_for_aliases(&params.aliases).await?;
             tool::execute_batch(
                 store,
                 params.aliases,
-                BatchAction::Exec(params.command),
+                action,
                 BatchOptions {
                     max_concurrency: params.max_concurrency,
                     timeouts: Arc::new(batch_timeouts(
@@ -1101,10 +1217,17 @@ impl ServerHandler for Server {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tool_list_changed()
+            .build();
+        ServerConfig::new(capabilities)
             .with_server_info(
-                Implementation::new("codex-hosts", env!("CARGO_PKG_VERSION"))
-                    .with_title("Codex Hosts"),
+                Implementation::new("codex-hosts", env!("CARGO_PKG_VERSION")).with_title(concat!(
+                    "Codex Hosts · ",
+                    env!("CARGO_PKG_VERSION"),
+                    " · device-cli/2"
+                )),
             )
             .with_instructions(instructions())
     }
@@ -1121,7 +1244,7 @@ async fn probe_host(
         .authorize(crate::approval::Review::new(
             std::slice::from_ref(&host),
             &store.hosts,
-            vec!["hostname".into()],
+            vec![connection::probe_review(std::slice::from_ref(&host)).into()],
             None,
             None,
         )?)
@@ -1224,6 +1347,9 @@ async fn exec_host(
     let (store, host) = tool::load_host(&params.alias).await?;
     tool::validate_profile(&host)?;
     ssh::validate_stdin(stdin.as_deref())?;
+    if host.advanced.network_device {
+        ssh::device::validate(&params.command, stdin.as_deref())?;
+    }
     let approved = activity
         .authorize(crate::approval::Review::new(
             std::slice::from_ref(&host),
@@ -1258,6 +1384,11 @@ async fn exec_many_host(
     tool::validate_commands(&params.commands)?;
     let (store, host) = tool::load_host(&params.alias).await?;
     tool::validate_profile(&host)?;
+    if host.advanced.network_device {
+        for command in &params.commands {
+            ssh::device::validate(command, None)?;
+        }
+    }
     let approved = activity
         .authorize(crate::approval::Review::new(
             std::slice::from_ref(&host),
@@ -1689,6 +1820,22 @@ impl ActivityResult for ssh::RemoteManyResult {
             .filter(|result| result.status == "ok")
             .count();
         record_group(event, self.status, succeeded, self.results.len());
+        if event.status == "failed" {
+            event.error_code = self
+                .results
+                .iter()
+                .find(|item| item.status == "error")
+                .and_then(|item| item.error_code)
+                .map(str::to_owned);
+        }
+        if let Some(failure) = &self.failure {
+            event.error_code = Some(failure.error_code.to_owned());
+            // The short activity detail must not carry commands or device text.
+            event.detail = Some(format!(
+                "step {} · {} · {} · {}",
+                failure.step, failure.error_code, failure.execution.execution_state, failure.action
+            ));
+        }
     }
 }
 
@@ -1700,6 +1847,9 @@ impl ActivityResult for tool::BatchResult {
     fn record_activity(&self, event: &mut NormalCallEvent) {
         let (status, succeeded, requested) = self.activity_summary();
         record_group(event, status, succeeded, requested);
+        if event.status == "failed" {
+            event.error_code = self.first_error_code().map(str::to_owned);
+        }
     }
 }
 
@@ -1711,6 +1861,32 @@ fn record_group(event: &mut NormalCallEvent, status: &str, succeeded: usize, req
     }
     .into();
     event.detail = Some(format!("{succeeded}/{requested}"));
+}
+
+#[cfg(test)]
+pub(crate) async fn device_trace_fixture(alias: &str) -> serde_json::Value {
+    let params = serde_json::from_value(serde_json::json!({
+        "alias": alias, "src_ip": "192.0.2.1", "dst_ip": "192.0.2.2",
+        "proto": "udp", "dst_port": 500, "verify": true
+    }))
+    .unwrap();
+    Server::new()
+        .ssh_cli_trace_check(Parameters(params), CancellationToken::new())
+        .await
+        .structured_content
+        .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) async fn device_help_fixture(alias: &str) -> Result<(), RemoteFailure> {
+    let params = serde_json::from_value(serde_json::json!({
+        "alias": alias, "topic": "show_debug", "request": true,
+    }))
+    .unwrap();
+    let activity = CallActivity::new("ssh_cli_help", [alias], "help");
+    cli_vpn::help(&CallGates::new(), params, &activity)
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1730,6 +1906,8 @@ fn mcp_audit_records_only_executable_basename_and_output_lengths() {
         "/private-home/do-work --token argument-sentinel",
     );
     let result = ssh::RemoteResult {
+        trace_warning: None,
+        log_filter_result: None,
         status: "remote_error",
         alias: "test-host".into(),
         exit_code: 7,
@@ -1752,8 +1930,45 @@ fn mcp_audit_records_only_executable_basename_and_output_lengths() {
         "SFTP_FAILED",
         "server-message-sentinel",
     )));
+    let mut batch = CallActivity::new("batch_exec", ["one", "two", "three"], "test");
+    batch.prepare_terminal_event(&Ok(tool::BatchResult::failed_fixture()));
+    let rows = ["CHANNEL_OPEN_FAILED", "COMMAND_TIMEOUT"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, code)| ssh::RemoteCommandResult {
+            index,
+            status: "error",
+            execution: None,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            output_truncated: false,
+            error_code: Some(code),
+            error_message: Some("synthetic-sentinel".into()),
+        })
+        .collect();
+    let mut many = CallActivity::new("exec_many", ["test-host"], "test");
+    many.prepare_terminal_event(&Ok(ssh::RemoteManyResult {
+        status: "completed_with_errors",
+        alias: "test-host".into(),
+        results: rows,
+        failure: None,
+        trace_warning: None,
+        host_fingerprint: None,
+        host_key_algorithm: None,
+        auth_key_fingerprint: None,
+        verified_host_keys: vec![],
+    }));
     logging::shutdown(0);
     let lines = logging::read_recent(10);
+    for (tool, code) in [
+        ("batch_exec", "CONNECT_FAILED"),
+        ("exec_many", "CHANNEL_OPEN_FAILED"),
+    ] {
+        let entry = lines.iter().find(|entry| entry.event == tool).unwrap();
+        assert_eq!(entry.status.as_deref(), Some("failed"));
+        assert_eq!(entry.error_code.as_deref(), Some(code));
+    }
     let command = lines
         .iter()
         .find(|entry| entry.event == "exec_stdin")
@@ -1907,24 +2122,43 @@ fn tool_result<T: Serialize>(value: &T, is_error: bool) -> CallToolResult {
     result
 }
 
+pub(crate) fn device_capabilities() -> serde_json::Value {
+    serde_json::json!({
+        "name":"codex-hosts",
+        "version":env!("CARGO_PKG_VERSION"),
+        "device_cli":"device-cli/2",
+        "schema_version":SCHEMA_VERSION,
+        "network_device":true,
+        "step_outcomes":true,
+        "close_diagnostics":true,
+        "log_date_include_no_match":true,
+        "automatic_replay":false,
+        "trace":"help_and_readback_only",
+        "timed_trace":false
+    })
+}
+
 fn instructions() -> String {
     format!(
-        "codex-hosts provides MCP access to saved SSH/Telnet hosts and memory-only local project secrets without exposing credentials. \
+        "codex-hosts manages SSH/Telnet and memory-only secrets. \
 Secrets stay in app windows or vault prompts and never appear in parameters or results. \
 Results use schema_version {schema} (`ok`, `remote_error` for non-zero exit with isError:false, or `error` with `code`). \
-Inspect per-host results in batches even when overall status is completed_with_errors; on APPROVAL_TARGET_CHANGED, keep completed hosts out of retries and re-verify affected targets. \
-After cancellation, disconnect, or timeout, inspect remote state read-only before retrying. \
-Timeouts (ms, cap {max_timeout} ms): omitted connect_timeout_ms/command_timeout_ms use the host profile's defaults, else {connect} and {command} ms (SSH applies connect timeout per phase; Telnet applies it to TCP only and includes login in command timeout). \
-batch_timeout_ms starts after admission and approval (no default). \
-Batches accept up to {max_hosts} hosts, {max_out} bytes output, max_concurrency {default_conc} (1–{max_conc}); exec_many accepts up to {max_many} commands capped by max_channels. \
+Inspect each host. On APPROVAL_TARGET_CHANGED, re-verify affected targets. Never replay completed hosts. \
+After cancellation, disconnect or timeout, verify state read-only before retrying. \
+Timeouts (ms, cap {max_timeout}) use the host profile's defaults, else {connect} connect and {command} command. SSH bounds each connect phase. Telnet login uses command timeout. \
+batch_timeout_ms starts after approval (no default). \
+Batches allow {max_hosts} hosts, {max_out} bytes, concurrency {default_conc} (1–{max_conc}). exec_many allows {max_many} commands capped by max_channels. \
+device-cli/2: network_device:true uses serial SSH/Telnet CLI for exec/exec_many/batch_exec (return to login prompt in exec_many; inspect failure/results even on isError:false; never replay; no guaranteed trace cleanup; no stdin/sudo/su/prompt answers). ssh_cli:true runs one SSH show/display query; for show log/logging, ssh_cli_max_lines (1–500) caps first nonblank lines (output_truncated:true). \
+exec_cli_config, ssh_cli_help, ssh_cli_trace_check (readback only) and exec_cli_clear (requires syntax_verified:true with apply:true) preview offline and honor SSH approvals; never replay. \
 SFTP (SSH only): sftp_stat (missing returns exists:false), sftp_list, upload_file and download_file (absolute local_path, nonempty NUL-free remote_path; overwrite:false and create_parents:false by default; atomic upload by default unless resume:true), upload_dir and download_dir (skip symlinks, exclude globs, skip_existing, max_files cap 10000). \
 SFTP idle timeout is 60000 ms; optional timeout_ms caps at 86400000 ms. \
 Use background:true for a transfer_id, transfer_status (wait_ms up to 60000 requires transfer_id; transfer_id conflicts with alias), transfer_cancel. \
 SFTP errors: UNSUPPORTED_PROTOCOL, LOCAL_FILE_ERROR, SFTP_INVALID_PATH, SFTP_UNAVAILABLE (fallback: exec_stdin up to 1 MiB UTF-8), SFTP_NOT_FOUND, SFTP_PERMISSION_DENIED, SFTP_ALREADY_EXISTS, SFTP_IS_DIRECTORY, SFTP_RESUME_MISMATCH, SFTP_INVALID_OPTIONS, SFTP_LIMIT, SFTP_TIMEOUT, SFTP_FAILED, TRANSFER_LIMIT (16 slots), TRANSFER_NOT_FOUND. \
 Tunnels (SSH only): tunnel_start, tunnel_list, tunnel_stop (local_bind (loopback-only, ::1 supported) and remote_host default to 127.0.0.1; local_port defaults to 0; remote_port 1–65535; limit {max_tunnels} tunnels per manager and {max_streams} streams per tunnel). \
-Tunnels end on tunnel_stop, disconnect, SSH drop, or server exit; disconnect stops matching tunnels while `disconnected` counts retained SSH sessions only. \
+Tunnels end on tunnel_stop, disconnect, SSH drop, or server exit; disconnect stops matching tunnels and counts retained sessions. \
 Tunnel errors: TUNNEL_INVALID_SPEC, TUNNEL_BIND_FAILED, TUNNEL_LIMIT, TUNNEL_NOT_FOUND, TUNNEL_DISCONNECTED, TUNNEL_FAILED. \
 Approvals & trust: require_call_approval reviews the whole SSH/SFTP/tunnel call before connecting (single-use; never carries over). \
+For SSH_LEGACY_REQUIRED, explain the weaker algorithms and offer open_host_editor for the reported hop with allow_legacy_ssh=true only if requested. \
 Try unlisted aliases with the requested host operation first for vault discovery; use open_host_editor for ALIAS_NOT_FOUND (if creating locally), PROFILE_INVALID, CREDENTIAL_MISSING, or HOSTKEY_UNKNOWN/HOSTKEY_MISMATCH (with reported hop and observed key). \
 Only saved/trusted confirms editor actions; CREDENTIAL_READ_FAILED requires checking Windows Credential Manager access. \
 Vault hosts (`credential_source` bitwarden or onepassword): never ask for vault credentials or run bw/op; process-memory login cache defaults to {cache_minutes} idle minutes (0 disables). \
@@ -1998,6 +2232,120 @@ mod tests {
     }
 
     #[test]
+    fn device_step_failure_is_visible_even_in_a_successful_mcp_envelope() {
+        let execution = ssh::device::Execution {
+            log_filter_result: None,
+            execution_state: "possibly_executed",
+            may_have_applied: true,
+        };
+        let mut rows = Vec::new();
+        for (index, status) in ["ok", "ok", "error", "cancelled"].into_iter().enumerate() {
+            rows.push(ssh::RemoteCommandResult {
+                index,
+                status,
+                execution: Some(execution),
+                exit_code: (status == "ok").then_some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                output_truncated: false,
+                error_code: (status == "error").then_some("CLI_INCOMPLETE"),
+                error_message: (status == "error").then(|| "synthetic detail".into()),
+            });
+        }
+        let report = ssh::RemoteManyResult {
+            alias: "fixture".into(),
+            status: "completed_with_errors",
+            failure: ssh::device::StepFailure::first(&rows),
+            trace_warning: None,
+            results: rows,
+            host_fingerprint: None,
+            host_key_algorithm: None,
+            auth_key_fingerprint: None,
+            verified_host_keys: Vec::new(),
+        };
+        let result = tool_result(&report, false);
+        assert_eq!(result.is_error, Some(false));
+        let wire = result.structured_content.unwrap();
+        assert_eq!(wire["failure"]["step"], 3);
+        assert_eq!(wire["failure"]["may_have_applied"], true);
+        assert_eq!(wire["failure"]["error_code"], "CLI_INCOMPLETE");
+        assert_eq!(
+            wire["failure"]["error_message"],
+            wire["results"][2]["error_message"]
+        );
+        assert_eq!(wire["results"][2]["execution_state"], "possibly_executed");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result.content[0].as_text().unwrap().text)
+                .unwrap(),
+            wire
+        );
+        let mut event = NormalCallEvent::new(Uuid::new_v4(), "exec_many", ["fixture"], "test");
+        report.record_activity(&mut event);
+        assert_eq!(event.error_code.as_deref(), Some("CLI_INCOMPLETE"));
+        let detail = event.detail.unwrap();
+        assert!(detail.contains("step 3") && !detail.contains("synthetic detail"));
+    }
+
+    #[test]
+    fn date_filter_outcomes_are_discoverable_and_identical_in_both_mcp_formats() {
+        use ssh::device::{Execution, LogFilterResult};
+        assert_eq!(device_capabilities()["log_date_include_no_match"], true);
+        let tool = Server::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "exec_many")
+            .unwrap();
+        assert!(
+            tool.description
+                .as_deref()
+                .unwrap()
+                .contains("log_filter_result=no_match")
+        );
+        for (outcome, state, label) in [
+            (LogFilterResult::NoMatch, "confirmed", "no_match"),
+            (LogFilterResult::Unknown, "possibly_executed", "unknown"),
+        ] {
+            let unknown = outcome == LogFilterResult::Unknown;
+            let row = ssh::RemoteCommandResult {
+                index: 0,
+                status: if unknown { "error" } else { "ok" },
+                execution: Some(Execution {
+                    execution_state: state,
+                    may_have_applied: true,
+                    log_filter_result: Some(outcome),
+                }),
+                exit_code: (!unknown).then_some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                output_truncated: false,
+                error_code: unknown.then_some("CLI_INCOMPLETE"),
+                error_message: unknown.then(|| "synthetic EOF".into()),
+            };
+            let failure = ssh::device::StepFailure::first(std::slice::from_ref(&row));
+            let response = tool_result(&row, false);
+            let wire = response.structured_content.unwrap();
+            assert_eq!(wire["log_filter_result"], label);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(
+                    &response.content[0].as_text().unwrap().text
+                )
+                .unwrap(),
+                wire
+            );
+            if unknown {
+                let failure = failure.unwrap();
+                assert!(failure.action.contains("Do not infer zero matches"));
+                assert_eq!(
+                    serde_json::to_value(failure).unwrap()["log_filter_result"],
+                    label
+                );
+            } else {
+                assert!(failure.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn call_activity_classifies_results_without_copying_error_messages() {
         let mut event = NormalCallEvent::new(Uuid::new_v4(), "batch_exec", ["host"], "uname");
         for (status, expected) in [
@@ -2040,6 +2388,8 @@ mod tests {
                 "download_dir",
                 "download_file",
                 "exec",
+                "exec_cli_clear",
+                "exec_cli_config",
                 "exec_many",
                 "exec_stdin",
                 "exec_su",
@@ -2050,6 +2400,8 @@ mod tests {
                 "probe",
                 "sftp_list",
                 "sftp_stat",
+                "ssh_cli_help",
+                "ssh_cli_trace_check",
                 "temporary_secrets_open",
                 "temporary_secrets_run",
                 "temporary_secrets_status",
@@ -2090,7 +2442,13 @@ mod tests {
                 || transfers
                 || matches!(
                     name,
-                    "probe" | "batch_probe" | "tunnel_start" | "sftp_stat" | "sftp_list"
+                    "probe"
+                        | "batch_probe"
+                        | "tunnel_start"
+                        | "sftp_stat"
+                        | "sftp_list"
+                        | "ssh_cli_help"
+                        | "ssh_cli_trace_check"
                 );
             let read_only = matches!(
                 name,
@@ -2099,6 +2457,8 @@ mod tests {
                     | "list_hosts"
                     | "probe"
                     | "batch_probe"
+                    | "ssh_cli_help"
+                    | "ssh_cli_trace_check"
                     | "temporary_secrets_status"
                     | "tunnel_list"
                     | "sftp_stat"
@@ -2323,6 +2683,68 @@ mod tests {
             for task in queued {
                 task.await.unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn changing_channel_capacity_waits_for_old_users_and_cannot_deadlock() {
+        ssh::runtime().block_on(async {
+            for (before, after) in [(1, 4), (4, 1)] {
+                let gates = CallGates::new();
+                let mut host = HostProfile::new("lab".into());
+                host.auth_persistence = AuthPersistence::Session;
+                host.advanced.max_channels = Some(before);
+                let first = gates
+                    .single_host(&host, std::slice::from_ref(&host), 1)
+                    .await;
+                host.advanced.max_channels = Some(after);
+                let next = gates.single_host(&host, std::slice::from_ref(&host), u32::from(after));
+                tokio::pin!(next);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(25), &mut next)
+                        .await
+                        .is_err()
+                );
+                drop(first);
+                let guard = tokio::time::timeout(Duration::from_secs(1), next)
+                    .await
+                    .unwrap();
+                drop(guard);
+            }
+        });
+    }
+
+    #[test]
+    fn network_device_serializes_its_own_calls_only() {
+        let mut target = HostProfile {
+            alias: "device".into(),
+            auth_persistence: AuthPersistence::Session,
+            ..Default::default()
+        };
+        target.advanced.network_device = true;
+        target.advanced.max_channels = Some(16);
+        let other = HostProfile::new("other".into());
+        let hosts = [target.clone(), other.clone()];
+        ssh::runtime().block_on(async {
+            let gates = CallGates::new();
+            let first = gates.single_host(&target, &hosts, 16).await;
+            let wait = Duration::from_millis(75);
+            assert!(
+                tokio::time::timeout(wait, gates.single_host(&target, &hosts, 1))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                tokio::time::timeout(wait, gates.single_host(&other, &hosts, 1))
+                    .await
+                    .is_ok()
+            );
+            drop(first);
+            assert!(
+                tokio::time::timeout(wait, gates.single_host(&target, &hosts, 1))
+                    .await
+                    .is_ok()
+            );
         });
     }
 

@@ -3,7 +3,7 @@
 <p align="center">儲存主機，掌握憑據，讓 Codex 完成遠端任務。</p>
 
 <p align="center">
-  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.5-2563eb" alt="v0.4.5" /></a>
+  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.6-2563eb" alt="v0.4.6" /></a>
   <a href="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml"><img src="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml/badge.svg" alt="Build release" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-D22128.svg" alt="Apache 2.0 授權條款" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white" alt="Windows 10 或更新版本" />
@@ -28,20 +28,20 @@
 
 | 能力 | 可以做什麼 |
 | --- | --- |
-| 主機管理 | 儲存帶備註與標籤的 SSH / Telnet 主機，支援搜尋、篩選、匯入匯出與批次管理。 |
+| 主機管理 | 儲存帶備註與標籤的 SSH / Telnet 主機（含網路裝置），支援搜尋、篩選、匯入匯出與批次管理。 |
 | 憑據存放 | 登入憑據可儲存在 Windows 認證管理員、Bitwarden 資料夾或 1Password 保管庫。 |
 | 多種驗證 | 密碼、OpenSSH 私鑰、FIDO / YubiKey、Windows OpenSSH Agent 與 Pageant。 |
 | 遠端命令 | 執行命令、傳入精確 `stdin`、以明確指定的使用者執行 `sudo` / `su`，或並行/批次執行。 |
 | 檔案傳輸（SFTP） | 原生 SFTP 串流傳輸任意大小檔案與目錄樹，支援原子上傳、斷點續傳、背景任務與 SHA-256 驗證。 |
 | 連接埠轉發 | 透過已儲存主機與跳板鏈開啟僅監聽回送位址的 SSH 本機連接埠轉發，方便本機存取遠端服務。 |
-| 連線與審批 | 主機指紋驗證、跳板鏈、選用工作階段保持、依主機開啟呼叫前審批，以及預設關閉的稽核日誌。 |
+| 連線與審批 | 主機指紋驗證、跳板鏈、選用舊演算法 SSH 相容、選用工作階段保持、依主機開啟呼叫前審批，以及預設關閉的稽核日誌。 |
 | 臨時密碼 | 將 API Key、Token 僅保存在行程記憶體中，並依欄位名稱注入本機程式的環境變數。 |
 
-## 0.4.5 更新亮點
+## 0.4.6 更新亮點
 
-- **原生 SFTP 檔案與目錄傳輸**：支援任意大小檔案與遞迴目錄串流傳輸，提供原子發布、斷點驗證續傳、背景傳輸池管理與全檔 SHA-256 驗證。
-- **SSH 本機連接埠轉發**：透過已儲存 SSH 主機與跳板鏈將遠端服務安全轉發到本機回送位址，同時支援 MCP 工具與桌面端「連接埠轉發」視窗。
-- **統一歷史與選用稽核日誌**：主視窗新增統一「歷史事件」面板集中檢視主機呼叫與臨時密碼執行，並新增預設關閉的 JSONL 稽核/除錯日誌（不記錄任何憑據或命令輸入輸出）。
+- **網路裝置模式**：為交換器、路由器與防火牆新增選用的序列 SSH / Telnet 命令列模式，支援工作階段重複使用、自動分頁、受限日誌取樣，以及預設離線預覽的 DCFOS 診斷與設定輔助。
+- **舊版 SSH 演算法開關**：在進階設定中新增依主機啟用的**舊版 SSH 演算法**選項；當遠端舊裝置拒絕現代預設演算法時，應用程式會彈窗提示風險並由使用者確認是否開啟。
+- **MCP 自動熱重載與低資源佔用**：`--mcp` 在閒置時自動熱重載新編譯版本（桌面視窗同步提示一鍵重新啟動載入新版本），同時透過唯讀記憶體對應字型、較低 GPU 佔用與系統匣自動收縮記憶體大幅降低常駐佔用。
 
 ## 安裝
 
@@ -164,7 +164,8 @@ Skill 會自動查詢主機、驗證指紋、完成驗證並回傳結構化結�
 <summary><strong>憑據快取與工作階段保持</strong></summary>
 
 - **保管庫快取**：Bitwarden 與 1Password 的主機資訊與登入密碼預設在記憶體中快取 60 分鐘閒置時間（可在**憑據服務 › 登入資訊快取**依服務設定 `0–1440` 分鐘或手動清除，設為 `0` 停用）。Bitwarden 在「每次調取」策略下不快取登入密碼。
-- **SSH 工作階段保持**：每台主機可在**每次操作重新認證**（舊版與匯入主機預設）、**Codex 工作階段期間保持**（新建主機建議，退出/斷線/`disconnect` 時關閉）或**閒置後斷開**之間選擇。Telnet 一律重新認證。
+- **SSH 工作階段保持**：每台主機可在**每次操作重新認證**（舊版與匯入主機預設）、**Codex 工作階段期間保持**（新建主機建議，退出/斷線/`disconnect` 時關閉）或**閒置後斷開**之間選擇。一般 Telnet 主機每次重新認證。
+- **網路裝置**：在「連線」中開啟**網路裝置**後，主機切換為序列 SSH / Telnet 命令列模式（預設建議工作階段期間保持，跳板鏈仍遵循最嚴格策略，可用 `disconnect` 釋放）。命令依序執行並自動處理常見分頁，絕不自動提升權限、儲存或重送；`exec_stdin`、`exec_sudo`、`exec_su` 仍僅支援一般 Shell 主機（詳見 [`tool-protocol.md`](../../skill/codex-hosts/references/tool-protocol.md)）。
 
 </details>
 
@@ -178,6 +179,15 @@ Skill 會自動查詢主機、驗證指紋、完成驗證並回傳結構化結�
 </details>
 
 ## 版本記錄
+
+<details>
+<summary><strong>0.4.5 · 原生 SFTP、SSH 連接埠轉發與選用稽核日誌</strong></summary>
+
+- **原生 SFTP 檔案與目錄傳輸**：支援任意大小檔案與遞迴目錄串流傳輸，提供原子發布、斷點驗證續傳、背景傳輸池管理與全檔 SHA-256 驗證。
+- **SSH 本機連接埠轉發**：透過已儲存 SSH 主機與跳板鏈將遠端服務安全轉發到本機回送位址，同時支援 MCP 工具與桌面端「連接埠轉發」視窗。
+- **統一歷史與選用稽核日誌**：主視窗新增統一「歷史事件」面板集中檢視主機呼叫與臨時密碼執行，並新增預設關閉的 JSONL 稽核/除錯日誌（不記錄任何憑據或命令輸入輸出）。
+
+</details>
 
 <details>
 <summary><strong>0.4.4 · 多主機跨庫遷移與可重複使用的臨時密碼</strong></summary>
@@ -248,7 +258,7 @@ Skill 會自動查詢主機、驗證指紋、完成驗證並回傳結構化結�
 ## 技術參考
 
 <details>
-<summary><strong>MCP 工具（共 27 個）</strong></summary>
+<summary><strong>MCP 工具（共 31 個）</strong></summary>
 
 每個工具皆以 `structuredContent` 與文字回傳相同的 JSON，並帶有區分唯讀、冪等與執行/寫入操作的 MCP 風險註解。
 
@@ -256,14 +266,16 @@ Skill 會自動查詢主機、驗證指紋、完成驗證並回傳結構化結�
 | --- | --- |
 | `list_hosts` | 列出已儲存主機的非敏感中繼資料、信任狀態、`credential_source`、`auth_persistence`、`require_call_approval` 及 sudo/su 權限 |
 | `agent_identities`、`fido_identities` | 檢視已載入 SSH Agent 金鑰及本機 FIDO `*_sk` Handle 的公開資訊 |
-| `probe`、`batch_probe` | 驗證並執行 `hostname`，用於連通性測試與回報未知/變更的主機指紋 |
+| `probe`、`batch_probe` | 網路裝置檢查提示字元，一般主機執行 `hostname`，並檢查 SSH 主機指紋 |
 | `exec`、`exec_stdin`、`exec_many`、`batch_exec` | 執行單條、帶精確 stdin、同連線多命令或明確多主機命令 |
+| `exec_cli_config`、`ssh_cli_help`、`exec_cli_clear` | 預設離線預覽 DCFOS NAT、VPN 說明或單一目標清理；執行時遵循主機及跳板的呼叫審批設定，不會自動儲存或重送 |
+| `ssh_cli_trace_check` | 離線檢查單一 IPv4 和 UDP 篩選條件；可選唯讀核對除錯及篩選器狀態，不擷取封包或更改追蹤設定 |
 | `exec_sudo`、`exec_su` | 以每次呼叫明確指定的 `user` 執行絕對路徑程式與原樣參數 |
 | `sftp_stat`、`sftp_list` | 唯讀查詢遠端 SFTP 檔案中繼資料與目錄清單 |
 | `upload_file`、`download_file`、`upload_dir`、`download_dir` | 原生 SFTP 串流檔案/目錄傳輸，支援原子發布、續傳、排除規則與 `background:true` |
 | `transfer_status`、`transfer_cancel` | 查詢、長輪詢等待（`wait_ms`）或取消背景 SFTP 傳輸 |
 | `tunnel_start`、`tunnel_list`、`tunnel_stop` | 管理僅監聽回送位址（`127.0.0.1` / `::1`）的 SSH 本機連接埠轉發 |
-| `disconnect` | 斷開保持的 SSH 工作階段並停止符合的活動通道（不取消背景 SFTP 傳輸） |
+| `disconnect` | 斷開保持的 SSH 與網路裝置 Telnet 工作階段，並停止符合的活動通道（不取消背景 SFTP 傳輸） |
 | `open_host_editor` | 開啟預填非敏感欄位的主機編輯器，或確認回報的主機指紋 |
 | `temporary_secrets_open`、`_status`、`_run` | 宣告、檢查並使用記憶體層級的臨時密碼執行受信任的本機程式 |
 
@@ -274,11 +286,11 @@ Skill 會自動查詢主機、驗證指紋、完成驗證並回傳結構化結�
 <details>
 <summary><strong>限制、逾時與用戶端確認</strong></summary>
 
-- **命令輸出**：單次 `exec`/`exec_stdin` 合計最多擷取 **1 MiB**；`exec_many` 或批次呼叫共用 **8 MiB**（批次單機上限 **2 MiB**、整包 JSON 上限 **8 MiB**），可透過 `output_truncated` 判斷是否截斷；Telnet 達 **1 MiB** 回傳 `OUTPUT_LIMIT`。
+- **命令輸出**：單次 `exec`/`exec_stdin` 合計最多擷取 **1 MiB**；`exec_many` 或批次呼叫共用 **8 MiB**（批次單機上限 **2 MiB**、整包 JSON 上限 **8 MiB**），可透過 `output_truncated` 判斷是否截斷；一般 Telnet 達 **1 MiB** 回傳 `OUTPUT_LIMIT`。
 - **逾時**：預設連線 **120 秒**、命令 **10 分鐘**（或採用主機進階預設值），單次上限 24 小時；SFTP 閒置逾時 **60 秒**。遠端命令從不自動重試。
 - **並行與容量**：單 MCP 行程最多 4 個前景並行呼叫、16 條活動通道（每條最多 64 並行連線）、16 個背景 SFTP 傳輸。跳板鏈最多 8 跳且始終停用 Agent 轉送。
 - **長時間任務**：數分鐘以上的建置或遷移應放進遠端 `tmux` / `screen`，見 [`long-running.md`](../../skill/codex-hosts/references/long-running.md)。
-- **唯讀連網工具的用戶端確認**：`probe`、`batch_probe`、`sftp_stat` 與 `sftp_list` 仍會建立連線並驗證（可能觸發硬體金鑰觸碰），如需 Codex 端也彈出確認：
+- **唯讀連網工具的用戶端確認**：`probe`、`batch_probe`、`sftp_stat`、`sftp_list`、`ssh_cli_help` 與 `ssh_cli_trace_check` 仍會建立連線並驗證（可能觸發硬體金鑰觸碰），如需 Codex 端也彈出確認：
 
 ```toml
 [mcp_servers.codex-hosts.tools.probe]
@@ -291,6 +303,12 @@ approval_mode = "prompt"
 approval_mode = "prompt"
 
 [mcp_servers.codex-hosts.tools.sftp_list]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.ssh_cli_help]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.ssh_cli_trace_check]
 approval_mode = "prompt"
 ```
 

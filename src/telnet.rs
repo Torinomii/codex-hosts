@@ -8,6 +8,8 @@ use crate::credentials;
 use crate::model::{HostProfile, Protocol};
 use crate::ssh::{OperationLimits, RemoteFailure, RemoteResult, TOTAL_TIMEOUT_CODE};
 
+pub(crate) mod device;
+
 const IAC: u8 = 255;
 const DONT: u8 = 254;
 const DO: u8 = 253;
@@ -15,6 +17,7 @@ const WONT: u8 = 252;
 const WILL: u8 = 251;
 const SB: u8 = 250;
 const SE: u8 = 240;
+const NAWS: u8 = 31;
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 
 /// The markers that frame one call's output. The random tag keeps output that
@@ -46,8 +49,12 @@ impl Markers {
 
 /// Text a login program prints when it rejects the credentials; `login`
 /// delays it by a few seconds, so it can arrive after the command was sent.
-const LOGIN_FAILURE_TEXTS: [&str; 3] =
-    ["login incorrect", "authentication failed", "access denied"];
+const LOGIN_FAILURE_TEXTS: [&str; 4] = [
+    "login incorrect",
+    "authentication failed",
+    "access denied",
+    "% bad passwords",
+];
 
 /// After the password, `login` discards typed-ahead input, so the command is
 /// sent only once the server has gone quiet (or stayed silent) for this long.
@@ -68,17 +75,23 @@ pub(crate) async fn execute_bounded(
     .await
 }
 
-async fn execute_async(
+struct Login<'a> {
+    profile: std::borrow::Cow<'a, HostProfile>,
+    admission: Option<crate::vault_hosts::Admission>,
+    password: zeroize::Zeroizing<String>,
+}
+
+async fn prepare(
     profile: &HostProfile,
-    command: &str,
     limits: OperationLimits,
-) -> Result<RemoteResult, RemoteFailure> {
+) -> Result<Login<'_>, RemoteFailure> {
     // A vault-backed host is admitted first, like SSH: the item is read afresh,
     // so the password goes only to the endpoint the item holds now.
-    let refreshed;
-    let (profile, password) = if profile.is_vault_host() {
+    if profile.is_vault_host() {
         let crate::vault_hosts::AdmittedLogin {
-            host, mut login, ..
+            host,
+            mut login,
+            admission,
         } = crate::vault_hosts::admit(profile).await?;
         crate::vault_hosts::keep_approved_target(profile, &host, limits.approved)?;
         if host.protocol != Protocol::Telnet {
@@ -90,12 +103,15 @@ async fn execute_async(
                 ),
             ));
         }
-        refreshed = host;
         let password = match login.take_password() {
             Some(password) => password,
-            None => crate::vault_hosts::resolve_login_password(&refreshed, Some(login)).await?,
+            None => crate::vault_hosts::resolve_login_password(&host, Some(login)).await?,
         };
-        (&refreshed, password)
+        Ok(Login {
+            profile: std::borrow::Cow::Owned(host),
+            admission: Some(admission),
+            password,
+        })
     } else {
         let password =
         credentials::load(profile.id, credentials::login_password_kind(profile))
@@ -109,9 +125,19 @@ async fn execute_async(
                     ),
                 )
             })?;
-        (profile, password)
-    };
-    let mut stream = bounded(
+        Ok(Login {
+            profile: std::borrow::Cow::Borrowed(profile),
+            admission: None,
+            password,
+        })
+    }
+}
+
+async fn connect(
+    profile: &HostProfile,
+    limits: OperationLimits,
+) -> Result<TcpStream, RemoteFailure> {
+    let stream = bounded(
         limits.connect_timeout,
         "CONNECT_TIMEOUT",
         "The Telnet TCP connection timed out.",
@@ -123,7 +149,18 @@ async fn execute_async(
     )
     .await?;
     let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
 
+async fn execute_async(
+    profile: &HostProfile,
+    command: &str,
+    limits: OperationLimits,
+) -> Result<RemoteResult, RemoteFailure> {
+    device::disconnect(Some(profile.id));
+    let login = prepare(profile, limits).await?;
+    let profile = login.profile.as_ref();
+    let mut stream = connect(profile, limits).await?;
     let (output, exit_status) = bounded(
         limits.command_timeout,
         "COMMAND_TIMEOUT",
@@ -131,7 +168,7 @@ async fn execute_async(
         run_session(
             &mut stream,
             &profile.username,
-            password.as_str(),
+            login.password.as_str(),
             command,
             &login_prompts(profile),
         ),
@@ -140,6 +177,8 @@ async fn execute_async(
     // A shell that prints no status after the end marker keeps the old 0.
     let exit_code = exit_status.unwrap_or(0);
     Ok(RemoteResult {
+        trace_warning: None,
+        log_filter_result: None,
         status: if exit_code == 0 { "ok" } else { "remote_error" },
         alias: profile.alias.clone(),
         exit_code,
@@ -183,14 +222,13 @@ fn login_prompts(profile: &HostProfile) -> LoginPrompts {
     }
 }
 
-async fn run_session(
+async fn authenticate(
     stream: &mut TcpStream,
     username: &str,
     password: &str,
-    command: &str,
     prompts: &LoginPrompts,
-) -> Result<(String, Option<i32>), RemoteFailure> {
-    let mut parser = TelnetParser::default();
+    mut parser: TelnetParser,
+) -> Result<TelnetParser, RemoteFailure> {
     let mut transcript = Vec::new();
     let login = prompts.login.iter().map(String::as_str).collect::<Vec<_>>();
     read_until(stream, &mut parser, &mut transcript, &login).await?;
@@ -206,10 +244,26 @@ async fn run_session(
         .collect::<Vec<_>>();
     read_until(stream, &mut parser, &mut transcript, &password_prompts).await?;
     stream
-        .write_all(format!("{password}\r\n").as_bytes())
+        .write_all(password.as_bytes())
         .await
         .map_err(|error| RemoteFailure::new("TELNET_WRITE_FAILED", error.to_string()))?;
-    transcript.clear();
+    stream
+        .write_all(b"\r\n")
+        .await
+        .map_err(|error| RemoteFailure::new("TELNET_WRITE_FAILED", error.to_string()))?;
+    Ok(parser)
+}
+
+async fn run_session(
+    stream: &mut TcpStream,
+    username: &str,
+    password: &str,
+    command: &str,
+    prompts: &LoginPrompts,
+) -> Result<(String, Option<i32>), RemoteFailure> {
+    let mut parser =
+        authenticate(stream, username, password, prompts, TelnetParser::default()).await?;
+    let mut transcript = Vec::new();
     wait_for_shell(stream, &mut parser, &mut transcript).await?;
 
     let markers = Markers::new();
@@ -335,6 +389,9 @@ fn check_login_failure(transcript: &[u8]) -> Result<(), RemoteFailure> {
     if LOGIN_FAILURE_TEXTS
         .iter()
         .any(|text| lowercase.contains(text))
+        || lowercase
+            .lines()
+            .any(|line| matches!(line.trim(), "password:" | "username:" | "login:"))
     {
         return Err(RemoteFailure::new(
             "AUTH_FAILED",
@@ -465,6 +522,8 @@ async fn read_until(
 #[derive(Default)]
 struct TelnetParser {
     state: ParserState,
+    naws: Option<(u16, u16)>,
+    naws_enabled: bool,
 }
 
 #[derive(Default)]
@@ -483,6 +542,14 @@ struct ParsedChunk {
 }
 
 impl TelnetParser {
+    fn device() -> Self {
+        Self {
+            state: ParserState::Data,
+            naws: Some((2048, 512)),
+            naws_enabled: false,
+        }
+    }
+
     fn consume(&mut self, bytes: &[u8]) -> ParsedChunk {
         let mut data = Vec::with_capacity(bytes.len());
         let mut replies = Vec::new();
@@ -503,12 +570,35 @@ impl TelnetParser {
                 ParserState::Command if byte == SB => ParserState::Subnegotiation,
                 ParserState::Command => ParserState::Data,
                 ParserState::Option(command) => {
-                    let refusal = if matches!(command, DO | DONT) {
-                        WONT
-                    } else {
-                        DONT
-                    };
-                    replies.extend_from_slice(&[IAC, refusal, byte]);
+                    // Repeated requests for the current state need no reply.
+                    // In particular, never acknowledge a refusal with another refusal.
+                    if command == DO && byte == NAWS && self.naws_enabled {
+                        // The advertised dimensions are fixed for this terminal.
+                    } else if command == DO
+                        && byte == NAWS
+                        && let Some((cols, rows)) = self.naws
+                    {
+                        self.naws_enabled = true;
+                        replies.extend_from_slice(&[IAC, WILL, NAWS, IAC, SB, NAWS]);
+                        for part in [cols.to_be_bytes(), rows.to_be_bytes()] {
+                            for value in part {
+                                replies.push(value);
+                                if value == IAC {
+                                    replies.push(IAC);
+                                }
+                            }
+                        }
+                        replies.extend_from_slice(&[IAC, SE]);
+                    } else if command == DONT && byte == NAWS && self.naws_enabled {
+                        self.naws_enabled = false;
+                        replies.extend_from_slice(&[IAC, WONT, NAWS]);
+                    } else if matches!(command, DO | WILL) {
+                        replies.extend_from_slice(&[
+                            IAC,
+                            if command == DO { WONT } else { DONT },
+                            byte,
+                        ]);
+                    }
                     ParserState::Data
                 }
                 ParserState::Subnegotiation if byte == IAC => ParserState::SubnegotiationCommand,
@@ -542,6 +632,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_reprompts_and_bad_passwords_are_login_failures() {
+        for response in [
+            "% Bad passwords",
+            "Password: ",
+            "\r\nUsername:\r\n",
+            "login:",
+        ] {
+            assert_eq!(
+                check_login_failure(response.as_bytes()).unwrap_err().code,
+                "AUTH_FAILED"
+            );
+        }
+        assert!(check_login_failure(b"Last login: yesterday\r\nRouter#").is_ok());
+    }
 
     #[test]
     fn login_failure_is_only_recognised_before_the_request_echo() {
@@ -673,5 +779,43 @@ mod tests {
         let mut parser = TelnetParser::default();
         assert!(parser.consume(&[IAC, DO]).data.is_empty());
         assert_eq!(parser.consume(&[3]).replies, [IAC, WONT, 3]);
+    }
+
+    #[test]
+    fn telnet_negotiation_is_idempotent_across_packets_and_can_reenable_naws() {
+        let mut parser = TelnetParser::device();
+        let enable = parser.consume(&[IAC, DO, NAWS]).replies;
+        assert!(!enable.is_empty());
+        assert!(parser.consume(&[IAC, DO]).replies.is_empty());
+        assert!(parser.consume(&[NAWS, IAC, WONT, 1]).replies.is_empty());
+        assert_eq!(
+            parser.consume(&[IAC, DONT, NAWS]).replies,
+            [IAC, WONT, NAWS]
+        );
+        assert!(parser.consume(&[IAC, DONT, NAWS]).replies.is_empty());
+        assert_eq!(parser.consume(&[IAC, DO, NAWS]).replies, enable);
+        let mut plain = TelnetParser::default();
+        assert_eq!(plain.consume(&[IAC, DO, NAWS]).replies, [IAC, WONT, NAWS]);
+        assert!(
+            plain
+                .consume(&[IAC, DONT, NAWS, IAC, WONT, NAWS])
+                .replies
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn device_telnet_parser_negotiates_wide_naws_and_refuses_other_options() {
+        let mut parser = TelnetParser::device();
+        let naws = parser.consume(&[IAC, DO, NAWS]);
+        assert!(naws.data.is_empty());
+        assert_eq!(
+            naws.replies,
+            [
+                IAC, WILL, NAWS, IAC, SB, NAWS, 0x08, 0x00, 0x02, 0x00, IAC, SE
+            ]
+        );
+        let other = parser.consume(&[IAC, DO, 3]);
+        assert_eq!(other.replies, [IAC, WONT, 3]);
     }
 }

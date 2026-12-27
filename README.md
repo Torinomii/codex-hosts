@@ -3,7 +3,7 @@
 <p align="center">Your saved hosts. Your credentials. Codex at work.</p>
 
 <p align="center">
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.5-2563eb" alt="v0.4.5" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.6-2563eb" alt="v0.4.6" /></a>
   <a href="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml"><img src="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml/badge.svg" alt="Build release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-D22128.svg" alt="Apache 2.0 License" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white" alt="Windows 10 or newer" />
@@ -28,20 +28,20 @@ A Windows SSH / Telnet host manager and MCP server for Codex. Save hosts once—
 
 | Capability | What you can do |
 | --- | --- |
-| Host management | Save SSH / Telnet hosts with notes and tags; search, filter, import, export, and batch-manage them. |
+| Host management | Save SSH / Telnet hosts (including network devices) with notes and tags; search, filter, import, export, and batch-manage them. |
 | Credential stores | Keep logins in Windows Credential Manager, a Bitwarden folder, or a 1Password vault. |
 | Authentication | Passwords, OpenSSH private keys, FIDO / YubiKey handles, Windows OpenSSH Agent, or Pageant. |
 | Remote commands | Run commands, pipe exact `stdin`, switch users explicitly with `sudo` / `su`, or run commands in parallel across hosts. |
 | File transfer (SFTP) | Stream files and directory trees of any size over native SFTP with atomic uploads, resume, background jobs, and SHA-256 checksums. |
 | Port forwarding | Open loopback-only SSH local tunnels (through saved jump chains) to reach remote services locally. |
-| Connections & approval | Verified host keys, jump chains, configurable session retention, optional per-call GUI approval, and default-off audit logging. |
+| Connections & approval | Verified host keys, jump chains, optional legacy SSH algorithms, configurable session retention, optional per-call GUI approval, and default-off audit logging. |
 | Temporary secrets | Hold API keys and tokens in process memory only and inject them into a local program's environment. |
 
-## What's new in 0.4.5
+## What's new in 0.4.6
 
-- **Native SFTP transfers:** stream files and recursive directory trees of any size over SSH, with atomic staging, verified resume, background transfer management, and full-file SHA-256 verification.
-- **SSH port forwarding:** loopback-only local TCP forwarding through saved SSH hosts and jump chains, available both as MCP tools and in the desktop **Port forwarding** window.
-- **Activity history & optional audit logs:** unified History Events panel for host calls and temporary-secret runs, plus default-off JSONL audit/debug logging that never records credentials or command output.
+- **Network device mode:** opt-in serial SSH / Telnet CLI support for switches, routers, and firewalls with session reuse, automatic paging, bounded log reads, and offline-previewed DCFOS diagnostic and configuration helpers.
+- **Legacy SSH algorithms opt-in:** explicit per-host **Legacy SSH algorithms** switch under Advanced settings for older devices, with an interactive confirmation prompt when modern defaults are rejected.
+- **Automatic MCP hot-reload & lower footprint:** `--mcp` automatically loads newly built binaries once idle (with an in-app restart prompt for the desktop window), alongside memory-mapped fonts, lower GPU usage, and automatic tray working-set trimming.
 
 ## Installation
 
@@ -164,7 +164,8 @@ The Skill discovers the host, verifies keys, authenticates, and returns structur
 <summary><strong>Credential storage, vault caching, and session retention</strong></summary>
 
 - **Vault cache:** Bitwarden and 1Password host details and login passwords cache in process memory for 60 idle minutes by default (configurable `0–1440` min or manually cleared under **Credential services › Login information cache**; `0` disables caching). Bitwarden skips login caching under its every-call unlock policy.
-- **Session retention (SSH):** Each host chooses between **Re-authenticate on every operation** (default for imported/existing hosts), **Keep for the Codex session** (proposed for new hosts; closes on exit, drop, or `disconnect`), or **Disconnect after idle time**. Telnet always re-authenticates.
+- **Session retention (SSH):** Each host chooses between **Re-authenticate on every operation** (default for imported/existing hosts), **Keep for the Codex session** (proposed for new hosts; closes on exit, drop, or `disconnect`), or **Disconnect after idle time**. Standard Telnet hosts always re-authenticate.
+- **Network devices:** Enabling **Network device** under Connection switches a host to serial SSH / Telnet CLI mode (proposing session retention; the strictest jump-host policy still applies; use `disconnect` to release). Commands run sequentially with automatic paging, never auto-elevate, save, or replay, and require regular-shell hosts for `exec_stdin`, `exec_sudo`, and `exec_su` (see [`tool-protocol.md`](skill/codex-hosts/references/tool-protocol.md)).
 
 </details>
 
@@ -178,6 +179,15 @@ See [`temporary-secrets.md`](skill/codex-hosts/references/temporary-secrets.md).
 </details>
 
 ## Release history
+
+<details>
+<summary><strong>0.4.5 · Native SFTP, SSH port forwarding, and optional audit logs</strong></summary>
+
+- **Native SFTP transfers:** stream files and recursive directory trees of any size over SSH, with atomic staging, verified resume, background transfer management, and full-file SHA-256 verification.
+- **SSH port forwarding:** loopback-only local TCP forwarding through saved SSH hosts and jump chains, available both as MCP tools and in the desktop **Port forwarding** window.
+- **Activity history & optional audit logs:** unified History Events panel for host calls and temporary-secret runs, plus default-off JSONL audit/debug logging that never records credentials or command output.
+
+</details>
 
 <details>
 <summary><strong>0.4.4 · Multi-host store transfer and reusable temporary secrets</strong></summary>
@@ -248,7 +258,7 @@ See [`temporary-secrets.md`](skill/codex-hosts/references/temporary-secrets.md).
 ## Technical reference
 
 <details>
-<summary><strong>MCP tools (27 tools)</strong></summary>
+<summary><strong>MCP tools (31 tools)</strong></summary>
 
 Every tool returns identical JSON in `structuredContent` and text, with MCP risk annotations distinguishing read-only, idempotent, and code-executing tools.
 
@@ -256,14 +266,16 @@ Every tool returns identical JSON in `structuredContent` and text, with MCP risk
 | --- | --- |
 | `list_hosts` | List saved hosts with non-secret metadata, trust state, `credential_source`, `auth_persistence`, `require_call_approval`, and sudo/su flags |
 | `agent_identities`, `fido_identities` | Inspect loaded SSH Agent keys and local FIDO `*_sk` handles |
-| `probe`, `batch_probe` | Authenticate and run `hostname`; surface unknown or changed host keys |
+| `probe`, `batch_probe` | Check the device prompt or run `hostname` on regular hosts. Report unknown or changed host keys |
 | `exec`, `exec_stdin`, `exec_many`, `batch_exec` | Run single, stdin-piped, multi-command, or explicit multi-host commands |
+| `exec_cli_config`, `ssh_cli_help`, `exec_cli_clear` | Preview DCFOS NAT, fixed VPN help or a single targeted clear offline. Live calls follow saved host and jump-host approval settings. No automatic save or replay. |
+| `ssh_cli_trace_check` | Check a proposed IPv4/UDP filter offline. Optional readback only checks debug and filter status. No packet capture or trace changes. |
 | `exec_sudo`, `exec_su` | Run an absolute program with exact argv as an explicitly specified `user` |
 | `sftp_stat`, `sftp_list` | Read-only remote SFTP metadata and directory listing |
 | `upload_file`, `download_file`, `upload_dir`, `download_dir` | Native SFTP streaming transfers with atomic staging, resume, exclusions, and optional `background:true` |
 | `transfer_status`, `transfer_cancel` | Inspect, long-poll (`wait_ms`), or cancel background SFTP transfers |
 | `tunnel_start`, `tunnel_list`, `tunnel_stop` | Manage loopback-only SSH local TCP port forwards (`127.0.0.1` / `::1`) |
-| `disconnect` | Drop retained SSH sessions and stop matching active tunnels (keeps background SFTP transfers) |
+| `disconnect` | Drop retained SSH and device Telnet sessions and stop matching active tunnels (keeps background SFTP transfers) |
 | `open_host_editor` | Open the desktop editor prefilled with non-secret details or a reported host key |
 | `temporary_secrets_open`, `_status`, `_run` | Declare, check, and run local programs using memory-only secret fields |
 
@@ -274,11 +286,11 @@ For full schemas, approvals, sudo/su requirements, SFTP, port forwarding, and er
 <details>
 <summary><strong>Limits, timeouts, and client prompts</strong></summary>
 
-- **Command output:** up to **1 MiB** per `exec`/`exec_stdin`; **8 MiB** shared across `exec_many` or a batch (up to **2 MiB** per host, **8 MiB** total JSON); check `output_truncated`. Telnet fails with `OUTPUT_LIMIT` at **1 MiB**.
+- **Command output:** up to **1 MiB** per `exec`/`exec_stdin`; **8 MiB** shared across `exec_many` or a batch (up to **2 MiB** per host, **8 MiB** total JSON); check `output_truncated`. Ordinary Telnet fails with `OUTPUT_LIMIT` at **1 MiB**.
 - **Timeouts:** defaults are **120 s** to connect and **10 min** per command (or the host's Advanced settings), capped at 24 hours; SFTP idle timeout is **60 s**. Commands are never retried automatically.
 - **Concurrency & capacities:** up to 4 foreground calls, 16 active tunnels (64 streams each), and 16 background SFTP transfers per MCP server. Jump chains support up to 8 verified SSH hops with Agent forwarding always disabled.
 - **Long-running work:** run multi-minute jobs under `tmux` / `screen` on the remote host; see [`long-running.md`](skill/codex-hosts/references/long-running.md).
-- **Optional client prompts on read-only open-world tools:** `probe`, `batch_probe`, `sftp_stat`, and `sftp_list` still authenticate and may require a hardware touch. To prompt in Codex as well:
+- **Optional client prompts on read-only open-world tools:** `probe`, `batch_probe`, `sftp_stat`, `sftp_list`, `ssh_cli_help`, and `ssh_cli_trace_check` still authenticate and may require a hardware touch. To prompt in Codex as well:
 
 ```toml
 [mcp_servers.codex-hosts.tools.probe]
@@ -291,6 +303,12 @@ approval_mode = "prompt"
 approval_mode = "prompt"
 
 [mcp_servers.codex-hosts.tools.sftp_list]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.ssh_cli_help]
+approval_mode = "prompt"
+
+[mcp_servers.codex-hosts.tools.ssh_cli_trace_check]
 approval_mode = "prompt"
 ```
 
