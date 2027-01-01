@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 use super::{
-    CaptureBudget, ChannelMsg, PAGER_PAUSE, Query, RemoteFailure, Shell, TerminalLine,
-    append_limited, device_prompt, open_shell, pager_prompt, query_error, read_query,
+    CaptureBudget, ChannelMsg, ErrorKind, PAGER_PAUSE, Query, RemoteFailure, Shell, TerminalLine,
+    append_limited, classify_error, device_prompt, open_shell, pager_prompt, query_error,
+    read_query,
 };
 use crate::model::{HostProfile, Protocol};
 use crate::ssh::{
@@ -226,7 +227,10 @@ pub(crate) async fn execute(
                     let target = sessions.last().ok_or_else(|| {
                         RemoteFailure::new("INVALID_HOST_CHAIN", "The SSH chain is empty.")
                     })?;
-                    result.host_fingerprint.clone_from(&host.host_fingerprint);
+                    result.host_fingerprint = keys
+                        .last()
+                        .map(|item| item.fingerprint.clone())
+                        .or_else(|| host.host_fingerprint.clone());
                     result.host_key_algorithm = keys.last().map(|item| item.algorithm.clone());
                     result.auth_key_fingerprint = auth.last().cloned().flatten();
                     result.verified_host_keys = keys;
@@ -459,15 +463,23 @@ pub(crate) struct Batch {
     pub(crate) reusable: bool,
 }
 
-fn completed(index: usize, item: CommandResult) -> RemoteCommandResult {
+fn completed_with_execution(
+    index: usize,
+    item: CommandResult,
+    rejection: Option<ErrorKind>,
+) -> RemoteCommandResult {
     let rejected = item.exit_code != 0;
+    let execution = if rejected {
+        match rejection {
+            Some(ErrorKind::Runtime) => Execution::UNKNOWN,
+            _ => Execution::REJECTED,
+        }
+    } else {
+        Execution::CONFIRMED
+    };
     RemoteCommandResult {
         index,
-        execution: Some(if rejected {
-            Execution::REJECTED
-        } else {
-            Execution::CONFIRMED
-        }),
+        execution: Some(execution),
         status: if item.exit_code == 0 {
             "ok"
         } else {
@@ -483,11 +495,25 @@ fn completed(index: usize, item: CommandResult) -> RemoteCommandResult {
     }
 }
 
+fn completed(index: usize, item: CommandResult) -> RemoteCommandResult {
+    completed_with_execution(index, item, None)
+}
+
 pub(crate) async fn transact(
     io: &mut impl Terminal,
     initial: &str,
     request: Request<'_>,
     limits: OperationLimits,
+) -> Result<Batch, RemoteFailure> {
+    transact_with_first_timeout(io, initial, request, limits, limits.command_timeout).await
+}
+
+pub(crate) async fn transact_with_first_timeout(
+    io: &mut impl Terminal,
+    initial: &str,
+    request: Request<'_>,
+    limits: OperationLimits,
+    first_step_timeout: Option<Duration>,
 ) -> Result<Batch, RemoteFailure> {
     let budget = CaptureBudget::new(limits.output_bytes.unwrap_or(MAX_CAPTURE_BYTES));
     let mut batch = Batch {
@@ -536,7 +562,15 @@ pub(crate) async fn transact(
         // authorizes a pipe in the restricted SSH query path.
         let date_filter = !matches!(request, Request::Query(_)) && date_log_filter(command);
         let mut attempted = false;
-        let outcome = bounded(limits, async {
+        let step_limits = if index == 0 {
+            OperationLimits {
+                command_timeout: first_step_timeout,
+                ..limits
+            }
+        } else {
+            limits
+        };
+        let outcome = bounded(step_limits, async {
             if closed || (index > 0 && !idle(io).await) {
                 return Err(RemoteFailure::new(
                     "CLI_NOT_SENT",
@@ -544,7 +578,8 @@ pub(crate) async fn transact(
                 ));
             }
             attempted = true;
-            let (item, next, ended) = exchange(io, initial, &prompt, command, &budget, date_filter).await?;
+            let (item, rejection, next, ended) =
+                exchange(io, initial, &prompt, command, &budget, date_filter).await?;
             closed = ended;
             if item.exit_code == 0 && index + 1 == commands.len() && next != initial {
                 return Err(RemoteFailure::new(
@@ -553,7 +588,7 @@ pub(crate) async fn transact(
                 ));
             }
             prompt = next;
-            Ok(item)
+            Ok((item, rejection))
         }).await;
         let outcome = outcome.map_err(|mut error| {
             if attempted && !matches!(request, Request::Query(_)) {
@@ -567,7 +602,7 @@ pub(crate) async fn transact(
             error
         });
         let mut item = match outcome {
-            Ok(item) => completed(index, item),
+            Ok((item, rejection)) => completed_with_execution(index, item, rejection),
             Err(error) if matches!(request, Request::Many(_)) => RemoteCommandResult {
                 index,
                 execution: Some(if attempted {
@@ -620,6 +655,15 @@ fn same_device<'a>(initial: &str, line: &'a [u8]) -> Option<&'a str> {
     if text == initial {
         return Some(text);
     }
+    if let Some(prefix) = initial.strip_suffix(" >")
+        && prefix.starts_with('[')
+        && prefix.ends_with(']')
+        && let Some(rest) = text.strip_prefix(prefix)
+        && rest.starts_with(" /")
+        && rest.ends_with('>')
+    {
+        return Some(text);
+    }
     let body = without_role(initial);
     if let Some(name) = body.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
         let role = &initial[..initial.len() - body.len()];
@@ -642,9 +686,90 @@ fn same_device<'a>(initial: &str, line: &'a [u8]) -> Option<&'a str> {
     None
 }
 
+/// Unambiguous configuration-view markers that should never be accepted as
+/// banner prose or ordinary output: Junos `[edit ...]`, Huawei/H3C dirty
+/// views `[~Host]` / `[*Host]`, and Cisco/DCN/Ruijie `Host(config...)#`.
+pub(super) fn is_unambiguous_config_view_prompt(text: &str) -> bool {
+    let body = without_role(text);
+    if let Some(inner) = body.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner == "edit" || inner.starts_with("edit ") {
+            return true;
+        }
+        if let Some(host) = inner.strip_prefix(['~', '*']) {
+            return host.bytes().any(|b| b.is_ascii_alphanumeric())
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-:@/".contains(&b));
+        }
+        return false;
+    }
+    if let Some(before_end) = text.strip_suffix(")#")
+        && let Some((host, mode)) = before_end.split_once('(')
+    {
+        return mode.to_ascii_lowercase().starts_with("config")
+            && host.bytes().any(|b| b.is_ascii_alphanumeric())
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:@/".contains(&b));
+    }
+    false
+}
+
+/// True for configuration-view prompts at rest, including clean Huawei/H3C
+/// `[Host]` system views and generic `Host(mode)#` prompts.
+pub(super) fn is_config_view_prompt(text: &str) -> bool {
+    if is_unambiguous_config_view_prompt(text) {
+        return true;
+    }
+    let body = without_role(text);
+    if let Some(inner) = body.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.bytes().any(|b| b.is_ascii_alphanumeric())
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:@/".contains(&b));
+    }
+    if let Some(before_end) = text.strip_suffix(")#")
+        && let Some((host, mode)) = before_end.split_once('(')
+    {
+        return !mode.is_empty()
+            && host.bytes().any(|b| b.is_ascii_alphanumeric())
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-:@/".contains(&b));
+    }
+    false
+}
+
 pub(super) fn needs_reply(line: &[u8]) -> bool {
+    needs_reply_line(line, true, true)
+}
+
+pub(super) fn needs_reply_completed(line: &[u8]) -> bool {
+    needs_reply_line(line, false, true)
+}
+
+fn needs_reply_line(
+    line: &[u8],
+    allow_bare_credential: bool,
+    include_credential_labels: bool,
+) -> bool {
+    if pager_prompt(line) {
+        return false;
+    }
     let lower = String::from_utf8_lossy(line.trim_ascii()).to_ascii_lowercase();
     let value = lower.trim_end_matches([' ', ':', '?']);
+    let plain = value.trim_end_matches(['.', '!']);
+    let without_default_choice = value
+        .rsplit_once('[')
+        .filter(|(_, tail)| {
+            tail.ends_with(']')
+                && matches!(
+                    &tail[..tail.len() - 1],
+                    "y" | "n" | "yes" | "no" | "a" | "c"
+                )
+        })
+        .map(|(head, _)| head.trim_end_matches([' ', ':', '?']))
+        .unwrap_or(value);
     [
         "[y/n]",
         "[yes/no]",
@@ -652,30 +777,79 @@ pub(super) fn needs_reply(line: &[u8]) -> bool {
         "(yes/no)",
         "[confirm]",
         "[y/n/c]",
+        "[y/n/a]",
     ]
     .iter()
-    .any(|suffix| value.ends_with(suffix))
-        || ["password", "passcode", "username", "login"]
-            .iter()
-            .any(|word| value == *word || (lower.ends_with([':', '?']) && value.ends_with(word)))
+    .any(|suffix| value.ends_with(suffix) || without_default_choice.ends_with(suffix))
+        || (include_credential_labels
+            && ["password", "passcode", "username", "login"]
+                .iter()
+                .any(|word| {
+                    (allow_bare_credential && value == *word)
+                        || (lower.ends_with([':', '?'])
+                            && value.strip_suffix(word).is_some_and(|prefix| {
+                                prefix.is_empty()
+                                    || !prefix.ends_with(|c: char| c.is_ascii_alphanumeric())
+                            }))
+                }))
         || value.contains("[y/n](")
         || value.contains("[yes/no](")
-        || value.ends_with("press enter to continue")
-        || value.ends_with("press any key to continue")
+        || plain.ends_with("press enter to continue")
+        || plain.ends_with("press any key to continue")
+}
+
+/// Whether a settled line looks like a generic credential challenge ending
+/// with `:` or `?` (such as `Passcode:`, `Enter Password:`, `Username:`,
+/// `Login:`), using a word boundary before the keyword.
+pub(crate) fn is_credential_challenge_line(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    if !lower.ends_with([':', '?']) {
+        return false;
+    }
+    let stem = lower.trim_end_matches([' ', ':', '?']);
+    ["password", "passcode", "username", "login"]
+        .iter()
+        .any(|word| {
+            stem.strip_suffix(word).is_some_and(|prefix| {
+                prefix.is_empty() || !prefix.ends_with(|c: char| c.is_ascii_alphanumeric())
+            })
+        })
 }
 
 pub(super) fn check_startup(line: &[u8]) -> Result<(), RemoteFailure> {
+    check_startup_line(line, true, false, true)
+}
+
+pub(super) fn check_startup_completed(line: &[u8]) -> Result<(), RemoteFailure> {
+    check_startup_line(line, false, true, true)
+}
+
+pub(super) fn check_startup_telnet(line: &[u8]) -> Result<(), RemoteFailure> {
+    check_startup_line(line, false, false, false)
+}
+
+pub(super) fn check_startup_completed_telnet(line: &[u8]) -> Result<(), RemoteFailure> {
+    check_startup_line(line, false, true, false)
+}
+
+fn check_startup_line(
+    line: &[u8],
+    allow_bare_credential: bool,
+    only_unambiguous_config: bool,
+    include_credential_labels: bool,
+) -> Result<(), RemoteFailure> {
     if std::str::from_utf8(line.trim_ascii()).is_ok_and(is_unsolicited_notification) {
         return Ok(());
     }
-    if needs_reply(line) {
+    if needs_reply_line(line, allow_bare_credential, include_credential_labels) {
         return Err(interaction());
     }
-    let text = line.trim_ascii();
-    if (std::str::from_utf8(text).is_ok_and(|text| without_role(text).starts_with('['))
-        && text.ends_with(b"]"))
-        || (text.ends_with(b")#") && text.contains(&b'('))
-    {
+    let is_config = if only_unambiguous_config {
+        is_unambiguous_config_view_prompt
+    } else {
+        is_config_view_prompt
+    };
+    if std::str::from_utf8(line.trim_ascii()).is_ok_and(is_config) {
         return Err(RemoteFailure::new(
             "CLI_PROMPT_MISMATCH",
             "The login prompt is already in a configuration view.",
@@ -690,9 +864,17 @@ pub(crate) struct LoginWatcher {
 }
 
 impl LoginWatcher {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self {
             startup: super::Startup::default(),
+            line: TerminalLine::new(2048),
+        }
+    }
+
+    pub(crate) fn for_telnet() -> Self {
+        Self {
+            startup: super::Startup::for_telnet(),
             line: TerminalLine::new(2048),
         }
     }
@@ -735,23 +917,47 @@ fn check_transition(
     next: &str,
     command: &str,
 ) -> Result<(), RemoteFailure> {
-    let lower = command.to_ascii_lowercase();
-    let valid = match lower.as_str() {
-        "enable" => previous.ends_with('>') && next.ends_with('#') && !next.ends_with(")#"),
-        "disable" => previous.ends_with('#') && next.ends_with('>'),
-        "sys" | "system-view" | "system-view immediately" => {
-            previous == initial && without_role(next).starts_with('[')
+    let words: Vec<String> = command
+        .split_ascii_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let tokens: Vec<&str> = words.iter().map(String::as_str).collect();
+    let valid = match tokens.as_slice() {
+        ["en"] | ["enable"] => {
+            previous.ends_with('>') && next.ends_with('#') && !next.ends_with(")#")
         }
-        "configure" | "configure terminal" | "configure term" | "conf" | "conf t" => {
+        ["disable"] => previous.ends_with('#') && next.ends_with('>'),
+        ["sys"] | ["system-view"] | ["system-view", "immediately"] | ["system-view", "share"] => {
+            previous == initial && without_role(next).starts_with('[') && next.ends_with(']')
+        }
+        ["configure", "terminal" | "term"]
+        | ["config", "t" | "term" | "terminal"]
+        | ["conf", "t" | "term" | "terminal"]
+        | ["conf"]
+        | ["config"] => next.contains("(config"),
+        ["configure"] | ["configure", "exclusive" | "private"] => {
             next.contains("(config")
+                || (previous.ends_with('>')
+                    && previous.contains('@')
+                    && next.ends_with('#')
+                    && !next.ends_with(")#"))
         }
-        "end" => next.ends_with('#') && !next.ends_with(")#"),
-        "return" => next == initial,
-        "quit" | "exit" => previous != next,
+        ["end"] => next.ends_with('#') && !next.ends_with(")#"),
+        ["return"] => next == initial,
+        ["quit"] | ["exit"] => previous != next,
         _ if previous == next => true,
         _ => {
-            (without_role(previous).starts_with('[') && without_role(next).starts_with('['))
+            (without_role(previous).starts_with('[')
+                && previous.ends_with(']')
+                && without_role(next).starts_with('[')
+                && next.ends_with(']'))
                 || (previous.ends_with(")#") && next.ends_with(")#"))
+                || (tokens
+                    .first()
+                    .is_some_and(|w| w.starts_with('/') || *w == "..")
+                    && initial.ends_with("] >")
+                    && previous.ends_with('>')
+                    && next.ends_with('>'))
         }
     };
     if valid { Ok(()) } else { Err(mismatch()) }
@@ -759,7 +965,7 @@ fn check_transition(
 
 // Only recognize framed syslog records, never arbitrary '%' diagnostics.
 // Preserve actual log rows when the operator explicitly asks for logs.
-pub(super) fn is_unsolicited_notification(line: &str) -> bool {
+pub(crate) fn is_unsolicited_notification(line: &str) -> bool {
     fn tag(s: &str) -> bool {
         !s.is_empty()
             && s.bytes()
@@ -776,11 +982,29 @@ pub(super) fn is_unsolicited_notification(line: &str) -> bool {
             })
     }
     fn trap(field: &str) -> bool {
-        let Some((module, event)) = field.strip_prefix("%%01").and_then(|s| s.split_once('/'))
-        else {
+        // Huawei (`%%01...`) and H3C Comware (`%%10...`) structured trap/syslog prefixes.
+        let rest = field
+            .strip_prefix("%%01")
+            .or_else(|| field.strip_prefix("%%10"));
+        let Some(rest) = rest else {
             return false;
         };
-        tag(module) && event.contains(':')
+        let Some((module, tail)) = rest.split_once('/') else {
+            return false;
+        };
+        let Some((severity, event)) = tail.split_once('/') else {
+            return false;
+        };
+        let Some((mnemonic, _)) = event.split_once(':') else {
+            return false;
+        };
+        tag(module)
+            && matches!(severity.as_bytes(), [b'0'..=b'7'])
+            && !mnemonic.is_empty()
+            && mnemonic
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
     }
     let line = line.trim();
     if let Some(stamp) = line.get(..19)
@@ -964,50 +1188,55 @@ async fn exchange(
     command: &str,
     budget: &CaptureBudget,
     date_filter: bool,
-) -> Result<(CommandResult, String, bool), RemoteFailure> {
+) -> Result<(CommandResult, Option<ErrorKind>, String, bool), RemoteFailure> {
     io.write(format!("{command}{}", io.ending()).as_bytes())
         .await?;
     let mut terminal = TerminalLine::new(budget.remaining().clamp(2048, MAX_CAPTURE_BYTES));
     let mut stdout = Vec::new();
     let mut progress = ReadProgress::default();
     let mut clipped = false;
-    let mut rejected = false;
+    let mut rejection: Option<ErrorKind> = None;
     let mut awaiting_page = false;
     let mut page_deadline: Option<tokio::time::Instant> = None;
-    let mut finished_prompt = None;
+    let mut missing_echo_at: Option<tokio::time::Instant> = None;
+    let mut interaction_at: Option<tokio::time::Instant> = None;
+    let mut interaction_fragment: Option<Vec<u8>> = None;
+    let mut finished_prompt: Option<String> = None;
     let mut ended = false;
     let mut stale_prompt = false;
     let mut notification_seen = false;
     let mut ambiguous_empty = false;
     let mut before_echo = 0;
     let mut echo_matched = 0usize;
-    let mut words = command.split_ascii_whitespace();
+    let source = command.split_once('|').map_or(command, |(s, _)| s);
+    let mut words = source.split_ascii_whitespace();
     let query = matches!(
         words.next().map(str::to_ascii_lowercase).as_deref(),
         Some("show" | "display")
     );
-    let logs = query
-        && matches!(
-            words.next().map(str::to_ascii_lowercase).as_deref(),
-            Some("log" | "logging" | "logbuffer")
-        );
+    let logs = super::is_log_query(command);
     let next = loop {
         let active = terminal.bytes.trim_ascii();
-        let prompt = if terminal.clipped {
+        let active_prompt = if terminal.clipped || active.is_empty() {
             None
-        } else if active.is_empty() {
-            finished_prompt.as_deref()
         } else {
             same_device(initial, active)
+        };
+        if let (Some(prev), Some(curr)) = (finished_prompt.as_deref(), active_prompt)
+            && prev != curr
+        {
+            return Err(mismatch());
+        }
+        let prompt = if active.is_empty() {
+            finished_prompt.as_deref()
+        } else {
+            active_prompt
         };
         let pager = terminal.settled() && pager_prompt(active);
         let interaction_pending = !terminal.clipped && needs_reply(active);
         let foreign = !terminal.clipped
             && (device_prompt(active).is_some()
-                || active.ends_with(b")#")
-                || (active.ends_with(b"]")
-                    && std::str::from_utf8(active)
-                        .is_ok_and(|text| without_role(text).starts_with('['))));
+                || std::str::from_utf8(active).is_ok_and(is_config_view_prompt));
         progress.stage = if prompt.is_some() {
             "prompt_settling"
         } else if interaction_pending {
@@ -1042,52 +1271,102 @@ async fn exchange(
         } else {
             QUIET
         };
-        let data = if prompt.is_some() || pager || interaction_pending || foreign {
-            match timeout(
-                if pager { PAGER_PAUSE } else { settle },
-                io.read_response(&progress),
-            )
-            .await
-            {
-                Ok(data) => data?,
-                Err(_) if interaction_pending => return Err(interaction()),
-                Err(_) if pager => {
-                    if !progress.echoed || finished_prompt.is_some() {
-                        return Err(mismatch());
-                    }
-                    super::check_page_progress(progress.pages, awaiting_page)?;
-                    io.write(b" ").await?;
-                    progress.pages += 1;
-                    awaiting_page = true;
-                    page_deadline = Some(tokio::time::Instant::now() + PAGER_STALL_TIMEOUT);
-                    terminal.clear();
-                    continue;
-                }
-                Err(_) if !terminal.settled() => return Err(mismatch()),
-                Err(_)
-                    if !progress.echoed
-                        && echo_matched == 0
-                        && prompt == Some(previous)
-                        && !stale_prompt =>
-                {
-                    // A delayed redraw can precede the next echo. Never let it
-                    // acknowledge this step, even after the normal quiet wait.
-                    stale_prompt = true;
-                    terminal.clear();
-                    finished_prompt = None;
-                    continue;
-                }
-                Err(_) => break prompt.ok_or_else(mismatch)?.to_owned(),
+        if progress.echoed {
+            missing_echo_at = None;
+        } else if prompt.is_some() {
+            missing_echo_at
+                .get_or_insert_with(|| tokio::time::Instant::now() + super::MISSING_ECHO_TIMEOUT);
+        }
+        if interaction_pending {
+            if interaction_fragment.as_deref() != Some(active) {
+                interaction_fragment = Some(active.to_vec());
+                interaction_at = Some(tokio::time::Instant::now() + QUIET);
             }
-        } else if let Some(at) = page_deadline {
-            match tokio::time::timeout_at(at, io.read_response(&progress)).await {
-                Ok(data) => data?,
-                Err(_) => {
-                    return Err(RemoteFailure::new(
-                        "CLI_PAGER_STALLED",
-                        "The device pager stopped making progress.",
-                    ));
+        } else {
+            interaction_fragment = None;
+            interaction_at = None;
+        }
+        #[derive(Clone, Copy)]
+        enum ExchangeDeadline {
+            Interaction,
+            Pager,
+            Prompt,
+            Foreign,
+            MissingEcho,
+            PageStall,
+        }
+        let now = tokio::time::Instant::now();
+        let next_deadline = [
+            interaction_at.map(|at| (at, ExchangeDeadline::Interaction)),
+            pager.then_some((now + PAGER_PAUSE, ExchangeDeadline::Pager)),
+            prompt.map(|_| (now + settle, ExchangeDeadline::Prompt)),
+            foreign.then_some((now + settle, ExchangeDeadline::Foreign)),
+            missing_echo_at.map(|at| (at, ExchangeDeadline::MissingEcho)),
+            page_deadline
+                .filter(|_| prompt.is_none())
+                .map(|at| (at, ExchangeDeadline::PageStall)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(at, _)| *at);
+        let data = if let Some((at, kind)) = next_deadline {
+            let waited = if tokio::time::Instant::now() >= at {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(at) => None,
+                    res = io.read_response(&progress) => Some(res),
                 }
+            };
+            match waited {
+                Some(res) => res?,
+                None => match kind {
+                    ExchangeDeadline::Interaction => return Err(interaction()),
+                    ExchangeDeadline::Pager => {
+                        if !progress.echoed || finished_prompt.is_some() {
+                            return Err(mismatch());
+                        }
+                        super::check_page_progress(progress.pages, awaiting_page)?;
+                        io.write(b" ").await?;
+                        progress.pages += 1;
+                        awaiting_page = true;
+                        page_deadline = Some(tokio::time::Instant::now() + PAGER_STALL_TIMEOUT);
+                        terminal.clear();
+                        continue;
+                    }
+                    ExchangeDeadline::MissingEcho => {
+                        return Err(RemoteFailure::new(
+                            "CLI_ECHO_MISSING",
+                            "The terminal returned to its prompt without echoing the CLI command.",
+                        ));
+                    }
+                    ExchangeDeadline::PageStall => {
+                        return Err(RemoteFailure::new(
+                            "CLI_PAGER_STALLED",
+                            "The device pager stopped making progress.",
+                        ));
+                    }
+                    ExchangeDeadline::Prompt | ExchangeDeadline::Foreign => {
+                        if !terminal.settled() {
+                            return Err(mismatch());
+                        }
+                        if !progress.echoed
+                            && echo_matched == 0
+                            && prompt == Some(previous)
+                            && !stale_prompt
+                        {
+                            // A delayed redraw can precede the next echo. Never let it
+                            // acknowledge this step, even after the normal quiet wait.
+                            // `missing_echo_at` stays armed so silence fails promptly.
+                            stale_prompt = true;
+                            terminal.clear();
+                            finished_prompt = None;
+                            continue;
+                        }
+                        break prompt.ok_or_else(mismatch)?.to_owned();
+                    }
+                },
             }
         } else {
             io.read_response(&progress).await?
@@ -1137,6 +1416,13 @@ async fn exchange(
                             "Unexpected view before command echo.",
                         ));
                     }
+                    if progress.echoed
+                        && finished_prompt
+                            .as_deref()
+                            .is_some_and(|prev| prev != candidate)
+                    {
+                        return Err(mismatch());
+                    }
                     ambiguous_empty |= !progress.echoed || finished_prompt.is_some();
                     awaiting_page = false;
                     page_deadline = None;
@@ -1177,6 +1463,25 @@ async fn exchange(
                                 "Unexpected terminal output before the command echo.",
                             ));
                         }
+                        if !terminal.clipped
+                            && !is_unsolicited_notification(&text)
+                            && needs_reply_completed(&terminal.bytes)
+                        {
+                            return Err(interaction());
+                        }
+                        let is_junos_hierarchy = initial.contains('@')
+                            && initial.ends_with('>')
+                            && (text == "[edit]"
+                                || (text.starts_with("[edit ") && text.ends_with(']')));
+                        if !terminal.clipped
+                            && !is_unsolicited_notification(&text)
+                            && !is_junos_hierarchy
+                            && (is_unambiguous_config_view_prompt(&text)
+                                || (!line.starts_with(b"<") && device_prompt(line).is_some())
+                                || (!query && device_prompt(line).is_some()))
+                        {
+                            return Err(mismatch());
+                        }
                         if finished_prompt.is_some() && !query_error(&text) {
                             return Err(RemoteFailure::new(
                                 "CLI_UNEXPECTED_OUTPUT",
@@ -1187,8 +1492,16 @@ async fn exchange(
                         awaiting_page = false;
                         page_deadline = None;
                         progress.output_lines = progress.output_lines.saturating_add(1);
-                        rejected |=
-                            query_error(&text) && !(logs && is_unsolicited_notification(&text));
+                        if !(logs && is_unsolicited_notification(&text))
+                            && let Some(kind) = classify_error(&text)
+                        {
+                            rejection = Some(match (rejection, kind) {
+                                (Some(ErrorKind::Runtime), _) | (_, ErrorKind::Runtime) => {
+                                    ErrorKind::Runtime
+                                }
+                                _ => ErrorKind::Definitive,
+                            });
+                        }
                         clipped |= terminal.clipped
                             | append_limited(&mut stdout, &terminal.bytes, budget)
                             | append_limited(&mut stdout, b"\n", budget);
@@ -1207,7 +1520,7 @@ async fn exchange(
             "The terminal never echoed the attempted command.",
         ));
     }
-    if !rejected {
+    if rejection.is_none() {
         check_transition(initial, previous, &next, command)?;
         if query && output.is_empty() {
             let clean_filter = date_filter
@@ -1232,11 +1545,12 @@ async fn exchange(
     }
     Ok((
         CommandResult {
-            exit_code: i32::from(rejected),
+            exit_code: i32::from(rejection.is_some()),
             stdout: output,
             stderr: String::new(),
             output_truncated: clipped,
         },
+        rejection,
         next,
         ended,
     ))

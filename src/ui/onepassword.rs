@@ -14,7 +14,7 @@ use super::services::{HostGroup, ServiceCard, service_card};
 use super::theme;
 use crate::i18n::Catalog;
 use crate::model::{OnePasswordAccount, OnePasswordSettings, VaultProvider};
-use crate::onepassword::cli::{self, OpAccount, OpError, OpExecutable, OpItemSummary, OpVault};
+use crate::onepassword::cli::{self, OpAccount, OpError, OpExecutable, OpVault};
 use crate::onepassword::{self, Op};
 use crate::ssh::RemoteFailure;
 use crate::storage::HostStore;
@@ -37,7 +37,7 @@ pub(super) enum OpState {
 impl OpState {
     fn of_error(error: &OpError) -> Self {
         match error {
-            OpError::NotAuthorized => Self::NotAuthorized,
+            OpError::NotAuthorized | OpError::TimedOut => Self::NotAuthorized,
             OpError::AppUnavailable => Self::AppClosed,
             OpError::IntegrationOff => Self::IntegrationOff,
             // The app answered; only the item was not there.
@@ -52,8 +52,10 @@ impl OpState {
         match code {
             "ONEPASSWORD_LOCKED" => Some(Self::NotAuthorized),
             "ONEPASSWORD_NOT_CONFIGURED" => Some(Self::IntegrationOff),
-            "ONEPASSWORD_ITEM_MISSING" | "ONEPASSWORD_ITEM_MISMATCH" => Some(Self::Connected),
-            "ONEPASSWORD_DISABLED" => None,
+            "ONEPASSWORD_ITEM_MISSING"
+            | "ONEPASSWORD_ITEM_MISMATCH"
+            | "ONEPASSWORD_ITEM_CHANGED" => Some(Self::Connected),
+            "ONEPASSWORD_DISABLED" | "ONEPASSWORD_TARGET_CHANGED" => None,
             code if code.starts_with("ONEPASSWORD_") => Some(Self::Failed),
             _ => None,
         }
@@ -99,7 +101,7 @@ fn explain(catalog: &Catalog, error: &OpError) -> String {
         OpError::NotOp => "op_err_not_cli",
         OpError::IntegrationOff => "op_err_integration",
         OpError::AppUnavailable => "op_err_app",
-        OpError::NotAuthorized => "op_err_not_authorized",
+        OpError::NotAuthorized | OpError::TimedOut => "op_err_not_authorized",
         OpError::ItemMissing => "op_err_item_missing",
         OpError::BadName => "op_err_vault_name",
         other => return catalog.format("op_err_failed", &[("error", &other.to_string())]),
@@ -114,6 +116,8 @@ pub(super) fn explain_code(catalog: &Catalog, error: &RemoteFailure) -> Option<S
         "ONEPASSWORD_LOCKED" => "op_err_not_authorized",
         "ONEPASSWORD_NOT_CONFIGURED" => "op_err_integration",
         "ONEPASSWORD_ITEM_MISSING" => "op_err_item_missing",
+        "ONEPASSWORD_ITEM_CHANGED" => "op_conflict",
+        "ONEPASSWORD_TARGET_CHANGED" => "transfer_target_changed",
         "ONEPASSWORD_CLI_UNSUPPORTED" => "op_err_not_cli",
         "ONEPASSWORD_DISABLED" => "op_err_disabled",
         code if code.starts_with("ONEPASSWORD_") => {
@@ -131,8 +135,11 @@ enum Event {
         accounts: Vec<OpAccount>,
     },
     Vaults(Vec<OpVault>),
-    Created(OpVault),
-    Listed(Vec<OpItemSummary>),
+    Created(String, OpVault),
+    Refreshed {
+        account: OnePasswordAccount,
+        reconciled: Option<crate::vault_hosts::Reconciled>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +158,10 @@ const STEPS: [(Step, &str); 3] = [
 /// The setup wizard's answers so far.
 struct Wizard {
     id: uuid::Uuid,
+    /// Snapshot of the configured 1Password account when the wizard opened
+    /// (`None` when initially unconfigured), verified on Finish so a stale
+    /// wizard never overwrites or removes a concurrently configured account.
+    initial_account: Option<OnePasswordAccount>,
     step: Step,
     cli_path: String,
     /// The path was found by the search, not typed.
@@ -169,6 +180,7 @@ impl Wizard {
     fn new(settings: &OnePasswordSettings) -> Self {
         let mut wizard = Self {
             id: uuid::Uuid::new_v4(),
+            initial_account: settings.account.clone(),
             step: Step::Cli,
             cli_path: String::new(),
             found: false,
@@ -225,7 +237,8 @@ pub(super) struct OnePasswordUi {
     problems: Vec<(String, ItemProblem)>,
     /// The page's last result: (is_error, text).
     message: Option<(bool, String)>,
-    confirm_remove: bool,
+    /// Captured account snapshot waiting for setup-removal confirmation.
+    confirm_remove: Option<OnePasswordAccount>,
 }
 
 impl OnePasswordUi {
@@ -260,7 +273,49 @@ impl OnePasswordUi {
     pub(super) fn close(&mut self) {
         self.view = View::Closed;
         self.wizard = None;
-        self.confirm_remove = false;
+        self.confirm_remove = None;
+    }
+
+    pub(super) fn cancel_jobs(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel();
+        }
+        self.wizard = None;
+        self.confirm_remove = None;
+    }
+
+    /// Invalidates stale wizard or setup-removal confirmations whenever the
+    /// configured 1Password account changed externally.
+    pub(super) fn invalidate_stale_dialogs(
+        &mut self,
+        current: Option<&OnePasswordAccount>,
+        catalog: &Catalog,
+    ) {
+        if self
+            .confirm_remove
+            .as_ref()
+            .is_some_and(|expected| Some(expected) != current)
+        {
+            self.confirm_remove = None;
+        }
+        if self
+            .wizard
+            .as_ref()
+            .is_some_and(|wizard| wizard.initial_account.as_ref() != current)
+        {
+            if let Some(job) = self.job.take() {
+                job.cancel();
+            }
+            self.wizard = None;
+            if self.view == View::Wizard {
+                self.view = if current.is_some() {
+                    View::Page
+                } else {
+                    View::Closed
+                };
+            }
+            self.message = Some((true, catalog.text("host_changed").to_owned()));
+        }
     }
 
     /// Records what a host operation found: `None` when it succeeded, else
@@ -278,14 +333,14 @@ impl OnePasswordUi {
 }
 
 /// What the user did on 1Password's card, page or wizard this frame.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum PageAction {
     StartSetup,
     OpenPage,
     SetEnabled(bool),
     Back,
     Refresh,
-    RemoveSetup,
+    RemoveSetup(Option<OnePasswordAccount>),
     Search,
     BrowseCli,
     Check,
@@ -316,20 +371,95 @@ impl HostsApp {
         ));
     }
 
-    /// Lists the vault on a worker; the window mirrors it when it lands.
-    /// The first `op` call of this process makes 1Password ask the user.
+    /// Lists and reconciles the vault on a worker thread (keeping the blocking
+    /// credential lock off the GUI thread); the window refreshes from disk when
+    /// it lands. The first `op` call of this process makes 1Password ask the user.
     pub(super) fn refresh_onepassword_hosts(&mut self) {
         let Ok(op) = Op::from_settings(&self.store.onepassword) else {
             return;
         };
+        let account = op.account.clone();
+        let expected_account = self.store.onepassword.account.clone();
+        let expected_cli_path = self.store.onepassword.cli_path.clone();
+        let fallback_baseline = crate::vault_hosts::provider_mirror_baseline(
+            &self.store,
+            crate::model::VaultProvider::OnePassword,
+        );
         self.start_op_job(move |catalog| {
-            block_on(op.list_items())
+            let control = codex_hosts_bw::operation::Control::current();
+            let is_cancelled = || {
+                control
+                    .as_ref()
+                    .is_some_and(|c| c.snapshot().stopped.is_some())
+            };
+            let cancelled_failure = || Failure {
+                state: OpState::Connected,
+                text: catalog.text("op_err_failed").to_owned(),
+            };
+            let baseline = crate::storage::HostStore::load()
+                .map(|store| {
+                    crate::vault_hosts::provider_mirror_baseline(
+                        &store,
+                        crate::model::VaultProvider::OnePassword,
+                    )
+                })
+                .unwrap_or(fallback_baseline);
+            let (refresh_seq, items) = block_on(op.list_items_gated_with_seq())
                 .map_err(|text| Failure {
                     state: OpState::Failed,
                     text,
                 })?
-                .map(Event::Listed)
-                .map_err(|error| Failure::of(catalog, &error))
+                .map_err(|error| Failure::of(catalog, &error))?;
+            if is_cancelled() {
+                return Err(cancelled_failure());
+            }
+            let Some(_locks) =
+                crate::storage::acquire_write_and_credential_lock_cancellable(None, &is_cancelled)
+                    .map_err(|error| Failure {
+                        state: OpState::Connected,
+                        text: catalog.format("storage_error", &[("error", &error)]),
+                    })?
+            else {
+                return Err(cancelled_failure());
+            };
+            if onepassword::refresh_seq_superseded(&account, refresh_seq) {
+                return Ok(Event::Refreshed {
+                    account,
+                    reconciled: None,
+                });
+            }
+            let mut store = HostStore::load().map_err(|error| Failure {
+                state: OpState::Connected,
+                text: catalog.format("storage_error", &[("error", &error.to_string())]),
+            })?;
+            if is_cancelled() {
+                return Err(cancelled_failure());
+            }
+            if store.onepassword.account != expected_account
+                || store.onepassword.cli_path != expected_cli_path
+                || !store.onepassword.enabled
+            {
+                return Ok(Event::Refreshed {
+                    account,
+                    reconciled: None,
+                });
+            }
+            let reconciled =
+                onepassword::reconcile_with_baseline(&op, &mut store, &items, Some(&baseline));
+            if is_cancelled() {
+                return Err(cancelled_failure());
+            }
+            if reconciled.changed {
+                store.save().map_err(|error| Failure {
+                    state: OpState::Connected,
+                    text: catalog.format("storage_error", &[("error", &error.to_string())]),
+                })?;
+            }
+            onepassword::mark_refresh_seq_persisted(&account, refresh_seq);
+            Ok(Event::Refreshed {
+                account,
+                reconciled: Some(reconciled),
+            })
         });
     }
 
@@ -413,42 +543,40 @@ impl HostsApp {
                 wizard.vaults = vaults;
                 wizard.step = Step::Vault;
             }
-            Event::Created(vault) => {
+            Event::Created(account_uuid, vault) => {
                 panel.state = Some(OpState::Connected);
-                self.finish_onepassword_setup(vault);
+                self.finish_onepassword_setup(Some(account_uuid.as_str()), vault);
             }
-            Event::Listed(items) => {
+            Event::Refreshed {
+                account,
+                reconciled,
+            } => {
                 panel.state = Some(OpState::Connected);
-                self.finish_onepassword_listing(&items);
+                self.finish_onepassword_refreshed(&account, reconciled);
             }
         }
     }
 
-    fn finish_onepassword_listing(&mut self, items: &[OpItemSummary]) {
+    fn finish_onepassword_refreshed(
+        &mut self,
+        listed_account: &OnePasswordAccount,
+        reconciled: Option<crate::vault_hosts::Reconciled>,
+    ) {
+        if let Err(error) = self.refresh_hosts() {
+            self.set_status_format("storage_error", &[("error", &error)]);
+            return;
+        }
+        let Some(result) = reconciled else {
+            return;
+        };
         let Ok(op) = Op::from_settings(&self.store.onepassword) else {
             return;
         };
-        let account = self.store.onepassword.account.clone();
-        let cli_path = self.store.onepassword.cli_path.clone();
-        let conflict = self.catalog.text("host_changed").to_owned();
-        let result = self.mutate_store_if_changed(|store| {
-            if store.onepassword.account != account
-                || store.onepassword.cli_path != cli_path
-                || !store.onepassword.enabled
-            {
-                return Err(conflict);
-            }
-            let result = onepassword::reconcile(&op, store, items);
-            let changed = result.changed;
-            Ok((result, changed))
-        });
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                self.set_status_format("storage_error", &[("error", &error)]);
-                return;
-            }
-        };
+        if op.account.account_id != listed_account.account_id
+            || op.account.vault_id != listed_account.vault_id
+        {
+            return;
+        }
         self.forget_missing_selection();
         let mut text = self
             .catalog
@@ -499,22 +627,29 @@ impl HostsApp {
     }
 
     /// Saves the wizard's choice, closes the dialog and says what is next.
-    fn finish_onepassword_setup(&mut self, vault: OpVault) {
-        let Some(wizard) = self.onepassword.wizard.take() else {
+    fn finish_onepassword_setup(&mut self, expected_account_uuid: Option<&str>, vault: OpVault) {
+        let Some(mut wizard) = self.onepassword.wizard.take() else {
             return;
         };
         let Some(chosen) = wizard.account().cloned() else {
             self.onepassword.wizard = Some(wizard);
             return;
         };
+        if let Some(expected) = expected_account_uuid
+            && chosen.account_uuid != expected
+        {
+            wizard.error = Some(self.catalog.text("transfer_target_changed").to_owned());
+            self.onepassword.wizard = Some(wizard);
+            return;
+        }
         let account = OnePasswordAccount {
             account_id: chosen.account_uuid,
             url: chosen.url,
             email: chosen.email,
-            vault_id: vault.id,
-            vault_name: vault.name,
+            vault_id: vault.id.clone(),
+            vault_name: vault.name.clone(),
         };
-        let previous = self.store.onepassword.account.clone();
+        let previous = wizard.initial_account.clone();
         let done = SetupDone {
             service: HostGroup::OnePassword,
             account: if account.email.is_empty() {
@@ -534,15 +669,26 @@ impl HostsApp {
                 known.account_id == account.account_id && known.vault_id == account.vault_id
             });
             if !same_place {
-                store
-                    .hosts
-                    .retain(|host| host.vault_provider() != Some(VaultProvider::OnePassword));
+                crate::vault_hosts::clear_provider_mirrors(store, VaultProvider::OnePassword);
             }
             store.onepassword.enabled = true;
             store.onepassword.cli_path = Some(PathBuf::from(wizard.cli_path.trim()));
             store.onepassword.account = Some(account);
             Ok(())
         }) {
+            if let Some(pos) = wizard
+                .vaults
+                .iter()
+                .position(|existing| existing.id == vault.id)
+            {
+                wizard.vaults[pos] = vault;
+                wizard.vault = pos;
+            } else {
+                wizard.vaults.push(vault);
+                wizard.vault = wizard.vaults.len() - 1;
+            }
+            wizard.new_vault = false;
+            wizard.error = Some(self.status.text.clone());
             self.onepassword.wizard = Some(wizard);
             return;
         }
@@ -561,7 +707,7 @@ impl HostsApp {
             PageAction::StartSetup => {
                 panel.wizard = Some(Wizard::new(&self.store.onepassword));
                 panel.view = View::Wizard;
-                panel.confirm_remove = false;
+                panel.confirm_remove = None;
             }
             PageAction::OpenPage => {
                 panel.view = View::Page;
@@ -575,19 +721,28 @@ impl HostsApp {
             }
             PageAction::Back => panel.close(),
             PageAction::Refresh => self.refresh_onepassword_hosts(),
-            PageAction::RemoveSetup => {
-                let account = self.store.onepassword.account.clone();
+            PageAction::RemoveSetup(expected_account) => {
                 let conflict = self.catalog.text("host_changed").to_owned();
                 if self.save_onepassword_settings(|store| {
-                    if store.onepassword.account != account {
+                    if store.onepassword.account != expected_account {
                         return Err(conflict);
                     }
                     store.onepassword = OnePasswordSettings::default();
-                    store
-                        .hosts
-                        .retain(|host| host.vault_provider() != Some(VaultProvider::OnePassword));
+                    crate::vault_hosts::clear_provider_mirrors(store, VaultProvider::OnePassword);
                     Ok(())
                 }) {
+                    if self.pending_local_commit.as_ref().is_some_and(|plan| {
+                        plan.profile.vault_provider() == Some(VaultProvider::OnePassword)
+                    }) {
+                        self.pending_local_commit = None;
+                    }
+                    if self.editor.as_ref().is_some_and(|editor| {
+                        !editor.draft
+                            && editor.profile.vault_provider() == Some(VaultProvider::OnePassword)
+                    }) {
+                        self.editor = None;
+                        self.forget_missing_selection();
+                    }
                     self.onepassword.state = None;
                     self.onepassword.message = None;
                     self.onepassword.note = None;
@@ -656,7 +811,7 @@ impl HostsApp {
                 };
                 if matches!(act, PageAction::Finish) && !wizard.new_vault {
                     if let Some(vault) = wizard.vaults.get(wizard.vault).cloned() {
-                        self.finish_onepassword_setup(vault);
+                        self.finish_onepassword_setup(Some(account.as_str()), vault);
                     }
                     return;
                 }
@@ -667,7 +822,9 @@ impl HostsApp {
                         None => block_on(onepassword::list_vaults(&exe, &account))
                             .map(|listed| listed.map(Event::Vaults)),
                         Some(name) => block_on(onepassword::create_vault(&exe, &account, &name))
-                            .map(|created| created.map(Event::Created)),
+                            .map(|created| {
+                                created.map(|vault| Event::Created(account.clone(), vault))
+                            }),
                     };
                     event
                         .map_err(|text| Failure {
@@ -881,7 +1038,7 @@ pub(super) fn page(
         }
     }
     ui.add_space(12.0);
-    if panel.confirm_remove {
+    if let Some(expected) = panel.confirm_remove.clone() {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(egui::Label::new(catalog.text("op_confirm_remove")).wrap());
@@ -893,10 +1050,11 @@ pub(super) fn page(
                     ))
                     .clicked()
                 {
-                    action = Some(PageAction::RemoveSetup);
+                    panel.confirm_remove = None;
+                    action = Some(PageAction::RemoveSetup(Some(expected.clone())));
                 }
                 if ui.button(catalog.text("cancel")).clicked() {
-                    panel.confirm_remove = false;
+                    panel.confirm_remove = None;
                 }
             });
         });
@@ -907,7 +1065,7 @@ pub(super) fn page(
         )
         .clicked()
     {
-        panel.confirm_remove = true;
+        panel.confirm_remove = settings.account.clone();
     }
     if close_row(ui, catalog) {
         action = Some(PageAction::Close);
@@ -1187,7 +1345,7 @@ mod tests {
         app.store.save().unwrap();
         app.editor.as_mut().unwrap().tag_input = "dirty".into();
 
-        app.onepassword_act(PageAction::RemoveSetup);
+        app.onepassword_act(PageAction::RemoveSetup(None));
 
         assert_eq!(app.selected, Some(local.id));
         assert_eq!(app.editor.as_ref().unwrap().profile, local);
@@ -1331,5 +1489,91 @@ mod tests {
         );
         let other = RemoteFailure::new("BITWARDEN_LOCKED", "x");
         assert!(explain_code(&catalog, &other).is_none());
+    }
+
+    #[test]
+    fn round21_failed_remove_preserves_editor_and_failed_setup_retains_created_vault() {
+        if !super::super::tests::in_isolated_store(
+            "ui::onepassword::tests::round21_failed_remove_preserves_editor_and_failed_setup_retains_created_vault",
+        ) {
+            return;
+        }
+        let _guard = crate::credentials::test_lock();
+        let context = egui::Context::default();
+        super::super::theme::configure_fonts(&context, "en");
+        let configured_account = OnePasswordAccount {
+            account_id: "acct-live".into(),
+            url: "my.1password.com".into(),
+            email: "ops@example.com".into(),
+            vault_id: "vault-live".into(),
+            vault_name: "Codex Hosts".into(),
+        };
+        let mut op_host = crate::model::HostProfile::new("op-edge".into());
+        op_host.address = "10.21.0.5".into();
+        op_host.username = "ops".into();
+        op_host.vault = Some(crate::model::VaultHostRef {
+            provider: VaultProvider::OnePassword,
+            item_id: op_host.id,
+            external_id: Some("item-op-1".into()),
+            item_name: "op-edge".into(),
+            revision_date: "1".into(),
+            metadata_complete: true,
+        });
+        let mut app = super::super::tests::metadata_test_app(&context, "en", op_host.clone());
+        app.store.onepassword = OnePasswordSettings {
+            enabled: true,
+            cli_path: Some(PathBuf::from("C:/op/op.exe")),
+            account: Some(configured_account.clone()),
+            login_cache_minutes: 0,
+        };
+        app.store.save().unwrap();
+        app.editor.as_mut().unwrap().profile.description = "unsaved edits".into();
+
+        // M4: Removing setup with a mismatched expected account fails and keeps the open editor.
+        let stale_account = OnePasswordAccount {
+            vault_id: "vault-stale".into(),
+            ..configured_account.clone()
+        };
+        app.onepassword_act(PageAction::RemoveSetup(Some(stale_account)));
+        assert!(app.editor.is_some());
+        assert_eq!(
+            app.editor.as_ref().unwrap().profile.description,
+            "unsaved edits"
+        );
+        assert!(app.store.onepassword.account.is_some());
+
+        // M5: When saving settings fails after `op vault create`, the wizard
+        // retains the returned vault and switches to existing-vault mode.
+        let mut wizard = Wizard::new(&app.store.onepassword);
+        wizard.cli_path = "C:/op/op.exe".into();
+        wizard.step = Step::Vault;
+        wizard.accounts = vec![OpAccount {
+            url: "my.1password.com".into(),
+            email: "ops@example.com".into(),
+            account_uuid: "acct-live".into(),
+        }];
+        wizard.account = 0;
+        wizard.new_vault = true;
+        wizard.initial_account = None; // Force conflict against configured_account.
+        app.onepassword.wizard = Some(wizard);
+        app.finish_onepassword_setup(
+            Some("acct-live"),
+            OpVault {
+                id: "vault-created-123".into(),
+                name: "Created Vault".into(),
+            },
+        );
+        let restored = app.onepassword.wizard.as_ref().unwrap();
+        assert!(
+            !restored.new_vault,
+            "failed settings save must switch wizard out of create-new-vault mode"
+        );
+        assert_eq!(restored.vaults[restored.vault].id, "vault-created-123");
+
+        // M4 success path: matching account removes setup and discards the non-draft editor.
+        app.onepassword.wizard = None;
+        app.onepassword_act(PageAction::RemoveSetup(Some(configured_account)));
+        assert!(app.store.onepassword.account.is_none());
+        assert!(app.editor.is_none());
     }
 }

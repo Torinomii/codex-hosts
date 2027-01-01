@@ -11,12 +11,13 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use super::{
-    Login, TelnetParser, authenticate, check_login_failure, connect, login_prompts, prepare,
+    Login, LoginPrompts, TelnetParser, authenticate, check_login_failure_completed,
+    check_login_failure_with_prompts, connect, login_prompts, prepare,
 };
 use crate::model::{HostProfile, Retention};
 use crate::ssh::{
     MAX_RETAINED_CONNECTIONS, OperationLimits, RemoteFailure,
-    device::{Batch, LoginWatcher, Request, Terminal, bounded, idle, transact},
+    device::{Batch, LoginWatcher, Request, Terminal, bounded, idle, transact_with_first_timeout},
 };
 
 const STARTUP_QUIET: Duration = Duration::from_millis(250);
@@ -167,26 +168,55 @@ pub(crate) fn disconnect(id: Option<Uuid>) -> usize {
     count
 }
 
-async fn read_login_prompt(console: &mut impl Terminal) -> Result<String, RemoteFailure> {
-    let mut watcher = LoginWatcher::new();
+async fn read_login_prompt(
+    console: &mut impl Terminal,
+    prompts: Option<&LoginPrompts>,
+) -> Result<String, RemoteFailure> {
+    let mut watcher = LoginWatcher::for_telnet();
     let mut banner = Vec::new();
     let mut deadline: Option<tokio::time::Instant> = None;
     loop {
+        let reprompt_pending = check_login_failure_with_prompts(&banner, prompts).is_err();
+        let settle_wait = if reprompt_pending {
+            super::PROMPT_SETTLE
+        } else {
+            STARTUP_QUIET
+        };
         let chunk = if let Some(end) = deadline {
             let now = tokio::time::Instant::now();
-            let quiet = now + STARTUP_QUIET;
+            let quiet = now + settle_wait;
             match tokio::time::timeout_at(quiet.min(end), console.read()).await {
                 _ if tokio::time::Instant::now() >= end && quiet > end => {
+                    check_login_failure_with_prompts(&banner, prompts)?;
                     return Err(RemoteFailure::new(
                         "CLI_INCOMPLETE",
                         "The login terminal did not settle.",
                     ));
                 }
-                Ok(result) => result?,
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => {
+                    check_login_failure_with_prompts(&banner, prompts)?;
+                    return Err(error);
+                }
+                Err(_) => break,
+            }
+        } else if reprompt_pending {
+            match tokio::time::timeout(settle_wait, console.read()).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => {
+                    check_login_failure_with_prompts(&banner, prompts)?;
+                    return Err(error);
+                }
                 Err(_) => break,
             }
         } else {
-            console.read().await?
+            match console.read().await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    check_login_failure_with_prompts(&banner, prompts)?;
+                    return Err(error);
+                }
+            }
         };
         banner.extend_from_slice(&chunk);
         if banner.len() > 64 * 1024 {
@@ -195,11 +225,12 @@ async fn read_login_prompt(console: &mut impl Terminal) -> Result<String, Remote
                 "Device login banner exceeded 64 KiB.",
             ));
         }
-        check_login_failure(&banner)?;
+        check_login_failure_completed(&banner, prompts)?;
         if watcher.push(&chunk)? {
             deadline.get_or_insert_with(|| tokio::time::Instant::now() + STARTUP_SETTLE_CAP);
         }
     }
+    check_login_failure_with_prompts(&banner, prompts)?;
     watcher.finish()
 }
 
@@ -207,29 +238,36 @@ async fn open(
     login: Login<'_>,
     limits: OperationLimits,
     retention: Option<Retention>,
-) -> Result<Saved, RemoteFailure> {
+) -> Result<(Saved, Duration), RemoteFailure> {
     let profile = login.profile.into_owned();
     let mut stream = connect(&profile, limits).await?;
+    let prompts = login_prompts(&profile);
+    // Count only post-TCP login dialogue against command_timeout; TCP connect
+    // already has its own connect_timeout budget.
+    let login_started = Instant::now();
     bounded(limits, async {
         let parser = authenticate(
             &mut stream,
             &profile.username,
             &login.password,
-            &login_prompts(&profile),
+            &prompts,
             TelnetParser::device(),
         )
         .await?;
         drop(login.password);
         let mut console = Console { stream, parser };
-        let prompt = read_login_prompt(&mut console).await?;
-        Ok(Saved {
-            profile,
-            admission: login.admission,
-            console,
-            prompt,
-            retention,
-            last_used: Instant::now(),
-        })
+        let prompt = read_login_prompt(&mut console, Some(&prompts)).await?;
+        Ok((
+            Saved {
+                profile,
+                admission: login.admission,
+                console,
+                prompt,
+                retention,
+                last_used: Instant::now(),
+            },
+            login_started.elapsed(),
+        ))
     })
     .await
 }
@@ -239,31 +277,72 @@ pub(crate) async fn execute(
     request: Request<'_>,
     limits: OperationLimits,
 ) -> Result<Batch, RemoteFailure> {
-    let retention = host
+    let slot = slot(host.id)?;
+    let mut entry = slot.entry.lock().await;
+    struct SyncRetainedOnDrop<'a> {
+        retained: &'a AtomicBool,
+        value: bool,
+    }
+    impl Drop for SyncRetainedOnDrop<'_> {
+        fn drop(&mut self) {
+            self.retained.store(self.value, Ordering::Release);
+        }
+    }
+    let mut guard = SyncRetainedOnDrop {
+        retained: &slot.retained,
+        value: entry.is_some(),
+    };
+    slot.retained.store(entry.is_some(), Ordering::Release);
+    // Vault/local admission may fail or return updated persistence settings.
+    // Keep any existing terminal intact until admission succeeds.
+    let login = prepare(host, limits).await?;
+    let retention = login
+        .profile
         .effective_auth_persistence()
         .retention()
         .filter(|_| limits.retain_sessions);
-    let slot = slot(host.id)?;
-    let mut entry = slot.entry.lock().await;
-    slot.retained.store(entry.is_some(), Ordering::Release);
-    // Vault admission may fail. Keep the existing terminal intact until it succeeds.
-    let login = prepare(host, limits).await?;
-    slot.retained.store(retention.is_some(), Ordering::Release);
     let previous = entry
         .take()
         .filter(|saved| saved.matches(&login, retention));
-    let mut session = if let Some(mut saved) = previous
+    let (mut session, first_step_timeout) = if let Some(mut saved) = previous
         && idle(&mut saved.console).await
     {
         drop(login);
-        saved
+        slot.retained.store(retention.is_some(), Ordering::Release);
+        guard.value = false;
+        (saved, limits.command_timeout)
     } else {
-        open(login, limits, retention).await?
+        // Any prior saved terminal was discarded; do not advertise a retained
+        // session until `open()` has actually established a new terminal.
+        slot.retained.store(false, Ordering::Release);
+        guard.value = false;
+        // Deduct login dialogue and prompt settling (excluding TCP connect)
+        // from the first command's budget.
+        let (opened, login_elapsed) = open(login, limits, retention).await?;
+        let remaining = limits
+            .command_timeout
+            .map(|budget| budget.saturating_sub(login_elapsed));
+        if remaining == Some(Duration::ZERO) {
+            return Err(RemoteFailure::new(
+                "COMMAND_TIMEOUT",
+                "Device CLI timed out. The terminal was discarded. Verify state before retrying.",
+            ));
+        }
+        slot.retained.store(retention.is_some(), Ordering::Release);
+        (opened, remaining)
     };
-    let batch = transact(&mut session.console, &session.prompt, request, limits).await?;
+    let batch = transact_with_first_timeout(
+        &mut session.console,
+        &session.prompt,
+        request,
+        limits,
+        first_step_timeout,
+    )
+    .await?;
     if batch.reusable && retention.is_some() {
         session.last_used = Instant::now();
         *entry = Some(session);
+        guard.value = true;
     }
     Ok(batch)
 }
@@ -306,7 +385,7 @@ mod tests {
                 (Duration::from_millis(30), b" \r\nRouter# ".to_vec()),
             ]),
         };
-        let prompt = read_login_prompt(&mut console).await.unwrap();
+        let prompt = read_login_prompt(&mut console, None).await.unwrap();
         assert_eq!(prompt, "Router#");
         assert!(console.chunks.is_empty());
     }
@@ -324,7 +403,10 @@ mod tests {
                 ]),
             };
             assert_eq!(
-                read_login_prompt(&mut console).await.unwrap_err().code,
+                read_login_prompt(&mut console, None)
+                    .await
+                    .unwrap_err()
+                    .code,
                 "CLI_INCOMPLETE"
             );
         }
@@ -337,7 +419,38 @@ mod tests {
                 ),
             ]),
         };
-        assert_eq!(read_login_prompt(&mut console).await.unwrap(), "Router#");
+        assert_eq!(
+            read_login_prompt(&mut console, None).await.unwrap(),
+            "Router#"
+        );
+    }
+
+    #[tokio::test]
+    async fn unterminated_auth_failure_before_eof_returns_auth_failed() {
+        struct AuthFailThenEof {
+            sent: bool,
+        }
+        impl Terminal for AuthFailThenEof {
+            async fn read(&mut self) -> Result<Vec<u8>, RemoteFailure> {
+                if !self.sent {
+                    self.sent = true;
+                    Ok(b"Authentication failed".to_vec())
+                } else {
+                    Err(RemoteFailure::new("CLI_INCOMPLETE", "connection closed"))
+                }
+            }
+
+            async fn write(&mut self, _: &[u8]) -> Result<(), RemoteFailure> {
+                Ok(())
+            }
+
+            fn ending(&self) -> &'static str {
+                "\r\n"
+            }
+        }
+        let mut console = AuthFailThenEof { sent: false };
+        let error = read_login_prompt(&mut console, None).await.unwrap_err();
+        assert_eq!(error.code, "AUTH_FAILED");
     }
 
     #[tokio::test]

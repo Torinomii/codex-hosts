@@ -102,11 +102,13 @@ impl server::Handler for SshHandler {
         let Ok(port) = u16::try_from(port) else {
             return Ok(());
         };
-        let Ok(mut socket) = TcpStream::connect(("127.0.0.1", port)).await else {
-            return Ok(());
-        };
-        reply.accept().await;
+        // Connect and accept off the russh Session event loop so active forwarded
+        // channels cannot fill the session's bounded channel and deadlock reply.accept().
         self.workers.spawn(async move {
+            let Ok(mut socket) = TcpStream::connect(("127.0.0.1", port)).await else {
+                return;
+            };
+            reply.accept().await;
             let mut tunnel = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut tunnel, &mut socket).await;
         });
@@ -414,6 +416,7 @@ fn configure_bw(app: &mut HostsApp, delay: u64) -> FakeBw {
                 item_name: host.alias.clone(),
                 revision_date: "2026-11-08T00:00:00.000Z".into(),
                 external_id: None,
+                metadata_complete: false,
             });
             json!({ "id": host.id, "type": 1, "name": host.alias, "folderId": profile.folder_id,
             "revisionDate": "2026-11-08T00:00:00.000Z", "login": { "username": host.username,
@@ -468,6 +471,7 @@ fn configure_op(app: &mut HostsApp, stream: bool) -> PathBuf {
             external_id: Some(external),
             item_name: host.alias.clone(),
             revision_date: "1".into(),
+            metadata_complete: false,
         });
     }
     for host in &mut app.store.hosts {
@@ -1345,11 +1349,12 @@ fn thirteen_vault_hosts_use_one_read_and_parallel_network_probes() {
     server.counts.peak.store(0, Ordering::SeqCst);
     app.start_all_tests();
     let parallel = wait(&mut app);
-    assert!(
-        app.test_states
-            .values()
-            .all(|state| *state == HostTestState::Succeeded)
-    );
+    let failures: Vec<_> = app
+        .test_states
+        .iter()
+        .filter(|(_, state)| **state != HostTestState::Succeeded)
+        .collect();
+    assert!(failures.is_empty(), "batch probe failures: {failures:?}");
     assert_eq!(app.test_states.len(), 13);
     let calls = fs::read_to_string(&fixture.log).unwrap();
     assert_eq!(
@@ -1428,11 +1433,12 @@ fn a_large_batch_reuses_its_jump_without_exhausting_connection_capacity() {
     app.start_all_tests();
     wait(&mut app);
     assert_eq!(app.test_states.len(), 41);
-    assert!(
-        app.test_states
-            .values()
-            .all(|state| *state == HostTestState::Succeeded)
-    );
+    let failures: Vec<_> = app
+        .test_states
+        .iter()
+        .filter(|(_, state)| **state != HostTestState::Succeeded)
+        .collect();
+    assert!(failures.is_empty(), "batch probe failures: {failures:?}");
     assert_eq!(root.counts.authentications.load(Ordering::SeqCst), 1);
     assert_eq!(target.counts.authentications.load(Ordering::SeqCst), 40);
     assert!(target.counts.peak.load(Ordering::SeqCst) <= 8);

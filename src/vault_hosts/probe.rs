@@ -6,6 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::OnceCell;
+use zeroize::Zeroizing;
+
+use crate::{bitwarden, onepassword};
 
 use super::*;
 
@@ -170,12 +173,23 @@ impl Context {
         Ok(prepared)
     }
 
-    pub(crate) fn refreshes(&self, chain: &[Uuid]) -> Vec<(ItemKey, HostFacts)> {
+    pub(crate) fn refreshes(&self, chain: &[Uuid]) -> Vec<(ItemKey, HostFacts, bool)> {
         chain
             .iter()
             .filter_map(|id| self.hosts.get(id))
             .filter_map(|host| self.lookup(host).ok())
-            .map(|prepared| (prepared.key.clone(), prepared.facts.clone()))
+            .map(|prepared| {
+                let has_populated_password = prepared
+                    .admitted
+                    .login
+                    .password()
+                    .is_some_and(|password| !password.is_empty());
+                (
+                    prepared.key.clone(),
+                    prepared.facts.clone(),
+                    has_populated_password,
+                )
+            })
             .collect()
     }
 
@@ -202,8 +216,12 @@ pub(super) fn password(host: &HostProfile) -> Option<Result<Zeroizing<String>, R
     ACTIVE
         .try_with(|context| {
             let prepared = context.lookup(host)?;
-            prepared.admitted.login.password().cloned().ok_or_else(|| {
-                RemoteFailure::new(
+            match prepared.admitted.login.password().cloned() {
+                Some(password) => Ok(password),
+                None if host.advanced.allow_empty_vault_password => {
+                    Ok(Zeroizing::new(String::new()))
+                }
+                None => Err(RemoteFailure::new(
                     match host.vault_provider() {
                         Some(VaultProvider::Bitwarden) => "BITWARDEN_ITEM_MISSING",
                         _ => "ONEPASSWORD_ITEM_MISSING",
@@ -212,8 +230,8 @@ pub(super) fn password(host: &HostProfile) -> Option<Result<Zeroizing<String>, R
                         "The password manager item behind {} has no password.",
                         host.alias
                     ),
-                )
-            })
+                )),
+            }
         })
         .ok()
 }

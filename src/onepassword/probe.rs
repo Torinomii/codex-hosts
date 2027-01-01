@@ -56,6 +56,11 @@ async fn load_with<R: OpRunner>(
                     .ok_or_else(|| failure(OpError::ItemMissing, &host.alias))?;
                 let facts =
                     item_facts(item).map_err(|problem| problem_failure(&host.alias, &problem))?;
+                let stored_rev = host
+                    .vault()
+                    .map(|vault| vault.revision_date.as_str())
+                    .unwrap_or_default();
+                vault_hosts::check_incoming_revision_fresh(stored_rev, &facts.revision)?;
                 let key = op.item_key(&id);
                 if key.id != host.id {
                     return Err(failure(OpError::BadId, &host.alias));

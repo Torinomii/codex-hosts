@@ -334,36 +334,64 @@ pub(super) async fn transfer(
             audit.started = activity.started;
             audit.transfer = activity.transfer;
         }
+        let (chain_host_ids, chain_host_aliases) =
+            crate::model::resolve_ssh_chain(&host, &store.hosts)
+                .map(|chain| {
+                    (
+                        chain.iter().map(|hop| hop.id).collect(),
+                        chain
+                            .iter()
+                            .map(|hop| hop.alias.trim().to_ascii_lowercase())
+                            .collect(),
+                    )
+                })
+                .unwrap_or_else(|_| (vec![host.id], vec![host.alias.trim().to_ascii_lowercase()]));
         // Keep the activity available for an admission failure, then let the worker own it.
         let mut activity = Some(activity);
-        let started = server.transfers.start(host.alias.clone(), info, |handle| {
-            let mut activity = activity
-                .take()
-                .expect("the admitted transfer has its call activity");
-            activity.audit = false;
-            async move {
-                activity.running();
-                let outcome = async {
-                    let result = prepared
-                        .run(
-                            &host,
+        let started = server.transfers.start_with_hosts(
+            host.alias.clone(),
+            chain_host_ids,
+            chain_host_aliases,
+            info,
+            &context.ct,
+            |handle| {
+                let mut activity = activity
+                    .take()
+                    .expect("the admitted transfer has its call activity");
+                activity.audit = false;
+                async move {
+                    activity.running();
+                    let outcome = async {
+                        let mut result = prepared
+                            .run(
+                                &host,
+                                &store.hosts,
+                                limits,
+                                handle.cancellation(),
+                                Some(handle.progress_callback()),
+                                true,
+                            )
+                            .await?;
+                        if let Err(error) = tool::merge_verified_host_keys(
                             &store.hosts,
-                            limits,
-                            handle.cancellation(),
-                            Some(handle.progress_callback()),
-                            true,
+                            result.verified_host_keys(),
                         )
-                        .await?;
-                    tool::merge_verified_host_keys(&store.hosts, result.verified_host_keys())
-                        .await?;
-                    Ok(result)
+                        .await
+                        {
+                            result.set_warning(format!(
+                                "Transfer completed, but verified host-key metadata could not be saved: {}",
+                                error.message
+                            ));
+                        }
+                        Ok(result)
+                    }
+                    .await;
+                    activity.record_async(&outcome).await;
+                    ssh::release_unused_connections();
+                    outcome
                 }
-                .await;
-                activity.record_async(&outcome).await;
-                ssh::release_unused_connections();
-                outcome
-            }
-        });
+            },
+        );
         return match started {
             Ok(started) => {
                 audit.record(
@@ -395,10 +423,17 @@ pub(super) async fn transfer(
         .map(|(callback, guard)| (Some(callback), Some(guard)))
         .unwrap_or((None, None));
     let outcome = async {
-        let result = prepared
+        let mut result = prepared
             .run(&host, &store.hosts, limits, &context.ct, callback, false)
             .await?;
-        tool::merge_verified_host_keys(&store.hosts, result.verified_host_keys()).await?;
+        if let Err(error) =
+            tool::merge_verified_host_keys(&store.hosts, result.verified_host_keys()).await
+        {
+            result.set_warning(format!(
+                "Transfer completed, but verified host-key metadata could not be saved: {}",
+                error.message
+            ));
+        }
         Ok(result)
     }
     .await;
@@ -471,18 +506,90 @@ pub(super) async fn status(
             |_| serde_json::Value::Null,
         );
     }
+    let load_visible = || -> Result<tool::VisibleHostSet, RemoteFailure> {
+        let store = HostStore::load()
+            .map_err(|error| RemoteFailure::new("STORE_READ_FAILED", error.to_string()))?;
+        Ok(tool::VisibleHostSet::from_store(&store))
+    };
+    let is_hidden = |snapshot: &crate::sftp::manager::TransferSnapshot,
+                     visible: &tool::VisibleHostSet| {
+        visible.hides_chain(
+            snapshot.chain_host_ids(),
+            snapshot.chain_host_aliases(),
+            snapshot.host_alias(),
+            snapshot.verified_host_keys(),
+        )
+    };
     let outcome = match params.transfer_id {
-        Some(id) => manager
-            .status(
-                id,
-                Duration::from_millis(params.wait_ms.unwrap_or(0).min(60_000)),
-                ct,
-            )
-            .await
-            .map(|transfer| serde_json::json!({"status": "ok", "transfer": transfer})),
-        None => Ok(
-            serde_json::json!({"status": "ok", "transfers": manager.list(params.alias.as_deref())}),
-        ),
+        Some(id) => {
+            let initial_visible = load_visible();
+            match initial_visible {
+                Err(error) => Err(error),
+                Ok(visible) => {
+                    let pre = manager
+                        .status(id, Duration::ZERO, ct)
+                        .await
+                        .and_then(|snapshot| {
+                            if is_hidden(&snapshot, &visible) {
+                                Err(RemoteFailure::new(
+                                    "HOST_HIDDEN",
+                                    "A host for this transfer is hidden from Codex in its profile.",
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    match pre {
+                        Err(error) => Err(error),
+                        Ok(()) => {
+                            let waited = manager
+                                .status(
+                                    id,
+                                    Duration::from_millis(params.wait_ms.unwrap_or(0).min(60_000)),
+                                    ct,
+                                )
+                                .await;
+                            match waited {
+                                Err(error) => Err(error),
+                                Ok(transfer) => load_visible().and_then(|fresh_visible| {
+                                    if is_hidden(&transfer, &fresh_visible) {
+                                        Err(RemoteFailure::new(
+                                            "HOST_HIDDEN",
+                                            "A host for this transfer is hidden from Codex in its profile.",
+                                        ))
+                                    } else {
+                                        Ok(serde_json::json!({"status": "ok", "transfer": transfer}))
+                                    }
+                                }),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None => load_visible().map(|visible| {
+            let all = manager.list(None);
+            let hidden_active = all
+                .iter()
+                .filter(|transfer| is_hidden(transfer, &visible) && transfer.is_active())
+                .count();
+            let visible_transfers: Vec<_> = manager
+                .list(params.alias.as_deref())
+                .into_iter()
+                .filter(|transfer| !is_hidden(transfer, &visible))
+                .collect();
+            let mut body = serde_json::json!({"status": "ok", "transfers": visible_transfers});
+            if hidden_active > 0
+                && params.alias.is_none()
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert(
+                    "hidden_active_count".into(),
+                    serde_json::json!(hidden_active),
+                );
+            }
+            body
+        }),
     };
     if ct.is_cancelled() && outcome.is_ok() {
         audit.record(

@@ -235,6 +235,12 @@ pub struct Tray {
 }
 impl Tray {
     pub fn new(context: egui::Context, catalog: Catalog) -> io::Result<Self> {
+        if crate::storage::test_sandbox_active() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "tray disabled in test sandbox",
+            ));
+        }
         let (sender, receiver) = mpsc::sync_channel(8);
         let catalog = Arc::new(Mutex::new(catalog));
         let shared = catalog.clone();

@@ -7,6 +7,7 @@ mod binary;
 mod bitwarden;
 mod connection;
 mod credentials;
+mod editor_contract;
 mod fido;
 mod i18n;
 mod import;
@@ -21,6 +22,8 @@ mod su;
 mod sudo;
 mod telnet;
 mod temporary_secrets;
+#[cfg(test)]
+mod test_support;
 mod tool;
 mod tray;
 mod tunnel;

@@ -469,9 +469,39 @@ fn validation_rejects_non_loopback_binds_invalid_destinations_and_telnet() {
 fn reservations_bound_unfinished_connections_and_recover_on_drop() {
     let manager = TunnelManager::default();
     let reservations: Vec<_> = (0..MAX_TUNNELS)
-        .map(|_| manager.reserve(Uuid::nil()).unwrap())
+        .map(|_| {
+            manager
+                .reserve(vec![Uuid::nil()], vec!["h".into()])
+                .unwrap()
+        })
         .collect();
-    assert!(matches!(manager.reserve(Uuid::nil()), Err(error) if error.code == "TUNNEL_LIMIT"));
+    assert!(
+        matches!(manager.reserve(vec![Uuid::nil()], vec!["h".into()]), Err(error) if error.code == "TUNNEL_LIMIT")
+    );
     drop(reservations);
-    assert!(manager.reserve(Uuid::nil()).is_ok());
+    assert!(manager.reserve(vec![Uuid::nil()], vec!["h".into()]).is_ok());
+
+    // Binding a tunnel through jump host J registers J on the
+    // reservation before approval/connect so disconnecting J stops it.
+    test_on_runtime(async {
+        let jump = HostProfile {
+            id: Uuid::new_v4(),
+            alias: "jump-j".into(),
+            protocol: Protocol::Ssh,
+            ..Default::default()
+        };
+        let target = HostProfile {
+            id: Uuid::new_v4(),
+            alias: "target-t".into(),
+            protocol: Protocol::Ssh,
+            jump_host: Some(jump.id),
+            ..Default::default()
+        };
+        let hosts = vec![jump.clone(), target.clone()];
+        let manager = TunnelManager::default();
+        let bound = manager.bind(&target, &hosts, spec(22)).await.unwrap();
+        assert_eq!(manager.stop_for_host(jump.id), 1);
+        assert!(bound.reservation.entry.cancel.is_cancelled());
+        drop(bound);
+    });
 }

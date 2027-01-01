@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io;
@@ -42,6 +42,8 @@ pub(crate) struct DirTransferResult {
     pub(crate) resumed_from_bytes: u64,
     pub(crate) duration_ms: u128,
     pub(crate) verified_host_keys: Vec<VerifiedHostKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) warning: Option<String>,
 }
 
 impl DirRequest {
@@ -166,8 +168,8 @@ impl PreparedDir {
                         scan_remote(sftp, root, &excludes, max).await?
                     }
                 };
-                if request.direction == Direction::Download && request.resume {
-                    tree.check_partial_collisions()?;
+                if request.direction == Direction::Download {
+                    tree.check_download_collisions(request.resume)?;
                 }
                 tree.report(meter);
                 transfer_tree(sftp, root, request, tree, meter).await?;
@@ -194,6 +196,7 @@ impl PreparedDir {
             resumed_from_bytes: progress.resumed_from_bytes,
             duration_ms: progress.elapsed.as_millis(),
             verified_host_keys: session.verified_host_keys,
+            warning: session.warning,
         })
     }
 }
@@ -278,30 +281,229 @@ impl Tree {
         );
     }
 
-    fn check_partial_collisions(&self) -> Result<(), RemoteFailure> {
-        let key = |path: &Path| {
-            let path = path.to_string_lossy();
-            if cfg!(windows) {
-                path.to_lowercase()
-            } else {
-                path.into_owned()
-            }
-        };
-        let names: HashSet<_> = self
-            .entries
-            .iter()
-            .map(|entry| key(&entry.relative))
-            .collect();
+    fn check_download_collisions(&self, check_resume_partials: bool) -> Result<(), RemoteFailure> {
+        self.check_download_collisions_with_case(check_resume_partials, cfg!(windows))
+    }
+
+    fn check_download_collisions_with_case(
+        &self,
+        check_resume_partials: bool,
+        case_insensitive: bool,
+    ) -> Result<(), RemoteFailure> {
+        let mut seen: HashMap<PathFoldKey, Vec<(&Path, bool)>> = HashMap::new();
         for entry in &self.entries {
-            if matches!(entry.kind, EntryKind::File(_))
-                && names.contains(&key(&file::partial_path(&entry.relative)?))
+            let is_dir = matches!(entry.kind, EntryKind::Directory);
+            let normalized = PathFoldKey::new(&entry.relative, case_insensitive);
+            let bucket = seen.entry(normalized).or_default();
+            if let Some(&(prev, _)) = bucket
+                .iter()
+                .find(|(prev, _)| paths_collide(prev, &entry.relative, case_insensitive))
             {
-                return Err(local_error(
-                    "A download path conflicts with a resume partial file.",
-                ));
+                return Err(local_error(format!(
+                    "Remote download paths conflict on the local filesystem: '{}' and '{}'.",
+                    prev.display(),
+                    entry.relative.display()
+                )));
+            }
+            bucket.push((entry.relative.as_path(), is_dir));
+        }
+        // Check ancestor directory components against file entries so
+        // case-colliding `Logs` (dir) and `logs` (file) fail before writing.
+        for entry in &self.entries {
+            let mut ancestor = entry.relative.parent();
+            while let Some(parent) = ancestor {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                let parent_key = PathFoldKey::new(parent, case_insensitive);
+                if let Some(bucket) = seen.get(&parent_key)
+                    && let Some(&(prev, prev_is_dir)) = bucket
+                        .iter()
+                        .find(|(prev, _)| paths_collide(prev, parent, case_insensitive))
+                    && !prev_is_dir
+                {
+                    return Err(local_error(format!(
+                        "Remote download path '{}' conflicts with file '{}' on the local filesystem.",
+                        entry.relative.display(),
+                        prev.display()
+                    )));
+                }
+                ancestor = parent.parent();
+            }
+        }
+        if check_resume_partials {
+            let mut partials: HashMap<PathFoldKey, Vec<PathBuf>> = HashMap::new();
+            for entry in &self.entries {
+                if matches!(entry.kind, EntryKind::File(_)) {
+                    let partial = file::partial_path(&entry.relative)?;
+                    let partial_key = PathFoldKey::new(&partial, case_insensitive);
+                    if seen.get(&partial_key).is_some_and(|bucket| {
+                        bucket
+                            .iter()
+                            .any(|(prev, _)| paths_collide(prev, &partial, case_insensitive))
+                    }) {
+                        return Err(local_error(
+                            "A download path conflicts with a resume partial file.",
+                        ));
+                    }
+                    let bucket = partials.entry(partial_key).or_default();
+                    if bucket
+                        .iter()
+                        .any(|prev| paths_collide(prev, &partial, case_insensitive))
+                    {
+                        return Err(local_error(
+                            "A download path conflicts with a resume partial file.",
+                        ));
+                    }
+                    bucket.push(partial);
+                }
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum PathFoldKey {
+    Exact(String),
+    #[cfg(windows)]
+    WindowsUpper(Vec<u16>),
+    #[cfg(not(windows))]
+    SimpleUpper(String),
+}
+
+impl PathFoldKey {
+    fn new(path: &Path, case_insensitive: bool) -> Self {
+        let normalized = normalize_collision_path(path);
+        if !case_insensitive {
+            return Self::Exact(normalized);
+        }
+        #[cfg(windows)]
+        {
+            Self::WindowsUpper(windows_invariant_uppercase(&normalized))
+        }
+        #[cfg(not(windows))]
+        {
+            let folded = normalized
+                .chars()
+                .map(|ch| {
+                    let mut upper = ch.to_uppercase();
+                    match (upper.next(), upper.next()) {
+                        (Some(mapped), None) => mapped,
+                        _ => ch,
+                    }
+                })
+                .collect();
+            Self::SimpleUpper(folded)
+        }
+    }
+}
+
+fn normalize_collision_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn paths_collide(left: &Path, right: &Path, case_insensitive: bool) -> bool {
+    let left_norm = normalize_collision_path(left);
+    let right_norm = normalize_collision_path(right);
+    if !case_insensitive {
+        return left_norm == right_norm;
+    }
+    #[cfg(windows)]
+    {
+        windows_ordinal_equal(&left_norm, &right_norm)
+    }
+    #[cfg(not(windows))]
+    {
+        PathFoldKey::new(left, true) == PathFoldKey::new(right, true)
+    }
+}
+
+#[cfg(windows)]
+fn windows_invariant_uppercase(text: &str) -> Vec<u16> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LCMapStringEx(
+            lp_locale_name: *const u16,
+            dw_map_flags: u32,
+            lp_src_str: *const u16,
+            cch_src: i32,
+            lp_dest_str: *mut u16,
+            cch_dest: i32,
+            lp_version_information: *const std::ffi::c_void,
+            lp_reserved: *const std::ffi::c_void,
+            sort_handle: usize,
+        ) -> i32;
+    }
+    const LCMAP_UPPERCASE: u32 = 0x0000_0200;
+    const INVARIANT: [u16; 1] = [0];
+    let src: Vec<u16> = text.encode_utf16().collect();
+    if src.is_empty() {
+        return src;
+    }
+    let Ok(src_len) = i32::try_from(src.len()) else {
+        return src;
+    };
+    let needed = unsafe {
+        LCMapStringEx(
+            INVARIANT.as_ptr(),
+            LCMAP_UPPERCASE,
+            src.as_ptr(),
+            src_len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return src;
+    }
+    let mut dst = vec![0u16; needed as usize];
+    let written = unsafe {
+        LCMapStringEx(
+            INVARIANT.as_ptr(),
+            LCMAP_UPPERCASE,
+            src.as_ptr(),
+            src_len,
+            dst.as_mut_ptr(),
+            needed,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if written <= 0 {
+        return src;
+    }
+    dst.truncate(written as usize);
+    dst
+}
+
+#[cfg(windows)]
+fn windows_ordinal_equal(left: &str, right: &str) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CompareStringOrdinal(
+            lp_string1: *const u16,
+            cch_count1: i32,
+            lp_string2: *const u16,
+            cch_count2: i32,
+            b_ignore_case: i32,
+        ) -> i32;
+    }
+    const CSTR_EQUAL: i32 = 2;
+    let left_u16: Vec<u16> = left.encode_utf16().collect();
+    let right_u16: Vec<u16> = right.encode_utf16().collect();
+    if left_u16.len() != right_u16.len() {
+        return false;
+    }
+    let Ok(len) = i32::try_from(left_u16.len()) else {
+        return left_u16 == right_u16;
+    };
+    unsafe {
+        CompareStringOrdinal(left_u16.as_ptr(), len, right_u16.as_ptr(), len, 1) == CSTR_EQUAL
     }
 }
 
@@ -487,11 +689,21 @@ async fn transfer_tree(
                     }
                 };
                 match outcome {
-                    Ok(Outcome::Written) => meter.progress.files_transferred += 1,
+                    Ok(Outcome::Written) => {
+                        meter.progress.files_transferred += 1;
+                        meter.report();
+                        if request.direction == Direction::Upload {
+                            // Reclaim any non-POSIX overwrite backup before staging the next file
+                            // so recursive overwrites do not accumulate disk usage across files,
+                            // draining the REMOVE reply under the transfer's active timeout/cancel
+                            // budget so the shared SFTP channel stays synchronized.
+                            sftp.reclaim_published_backups().await?;
+                        }
+                    }
                     Ok(Outcome::Symlink) => meter.progress.symlinks_skipped += 1,
                     Ok(Outcome::Existing) => meter.progress.files_skipped += 1,
                     Err(error) if request.skip_existing && error.code == "SFTP_ALREADY_EXISTS" => {
-                        sftp.cleanup_stage().await;
+                        let _ = sftp.cleanup_stage().await;
                         meter.progress.files_skipped += 1;
                     }
                     Err(error) => return Err(error),
@@ -824,5 +1036,111 @@ fn local_dir(path: &Path) -> Result<Option<bool>, RemoteFailure> {
         _ => Err(local_error(
             "A local destination directory could not be created.",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_collision_check_rejects_case_distinct_and_file_dir_conflicts() {
+        let mut tree = Tree::default();
+        tree.file(
+            PathBuf::from("Report.txt"),
+            b"Report.txt".to_vec(),
+            Some(1),
+            100,
+        )
+        .unwrap();
+        tree.file(
+            PathBuf::from("report.txt"),
+            b"report.txt".to_vec(),
+            Some(1),
+            100,
+        )
+        .unwrap();
+        assert!(
+            tree.check_download_collisions_with_case(false, true)
+                .is_err(),
+            "case-insensitive destination must reject Report.txt + report.txt"
+        );
+
+        let mut dir_vs_file = Tree::default();
+        dir_vs_file
+            .file(PathBuf::from("logs"), b"logs".to_vec(), Some(1), 100)
+            .unwrap();
+        dir_vs_file
+            .file(
+                PathBuf::from("Logs").join("app.log"),
+                b"Logs/app.log".to_vec(),
+                Some(1),
+                100,
+            )
+            .unwrap();
+        assert!(
+            dir_vs_file
+                .check_download_collisions_with_case(false, true)
+                .is_err(),
+            "case-insensitive destination must reject file 'logs' vs 'Logs/app.log'"
+        );
+
+        // H3: Windows ordinal case folding treats Greek final sigma (ς),
+        // lowercase sigma (σ), and uppercase sigma (Σ) as identical, whereas
+        // contextual `str::to_lowercase()` folds `AΣ` -> `aς` != `aσ`.
+        let mut greek = Tree::default();
+        greek
+            .file(PathBuf::from("AΣ"), "AΣ".as_bytes().to_vec(), Some(1), 100)
+            .unwrap();
+        greek
+            .file(PathBuf::from("aσ"), "aσ".as_bytes().to_vec(), Some(1), 100)
+            .unwrap();
+        assert!(
+            greek
+                .check_download_collisions_with_case(false, true)
+                .is_err(),
+            "H3: Windows ordinal case folding must reject 'AΣ' vs 'aσ'"
+        );
+
+        // Windows ordinal case folding maps U+1FB3 (`ᾳ`) to U+1FBC (`ᾼ`),
+        // which Rust's multi-char SpecialCasing (`ΑΙ`) hides.
+        #[cfg(windows)]
+        {
+            let mut iota = Tree::default();
+            iota.file(
+                PathBuf::from("ᾳ.txt"),
+                "ᾳ.txt".as_bytes().to_vec(),
+                Some(1),
+                100,
+            )
+            .unwrap();
+            iota.file(
+                PathBuf::from("ᾼ.txt"),
+                "ᾼ.txt".as_bytes().to_vec(),
+                Some(1),
+                100,
+            )
+            .unwrap();
+            assert!(
+                iota.check_download_collisions_with_case(false, true)
+                    .is_err(),
+                "H1: Windows ordinal case folding must reject 'ᾳ.txt' vs 'ᾼ.txt'"
+            );
+        }
+
+        // Non-expanding Windows ordinal comparison keeps `ß` distinct from `SS`.
+        let mut eszett = Tree::default();
+        eszett
+            .file(PathBuf::from("ß"), "ß".as_bytes().to_vec(), Some(1), 100)
+            .unwrap();
+        eszett
+            .file(PathBuf::from("SS"), b"SS".to_vec(), Some(1), 100)
+            .unwrap();
+        assert!(
+            eszett
+                .check_download_collisions_with_case(false, true)
+                .is_ok(),
+            "H3: 1-to-1 ordinal folding must not falsely collide 'ß' with 'SS'"
+        );
     }
 }

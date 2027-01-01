@@ -28,6 +28,12 @@ pub enum BwRunError {
     /// The process could not be started.
     #[error("could not start the CLI: {0}")]
     Spawn(std::io::Error),
+    /// The operation timed out strictly before spawning a child process.
+    #[error("the CLI did not start within {0:?}")]
+    TimeoutBeforeSpawn(Duration),
+    /// The GUI cancelled this operation strictly before spawning a child process.
+    #[error("the credential operation was cancelled before starting")]
+    CancelledBeforeSpawn,
     /// A stream exceeded [`MAX_OUTPUT_BYTES`]; the child was killed.
     #[error("the CLI produced more than {MAX_OUTPUT_BYTES} bytes")]
     OutputTooLarge,
@@ -40,6 +46,17 @@ pub enum BwRunError {
     /// Reading from or writing to the child failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl BwRunError {
+    /// Whether the runner exited strictly before creating a child process, so
+    /// no remote mutation could have been dispatched.
+    pub fn before_spawn(&self) -> bool {
+        matches!(
+            self,
+            Self::Spawn(_) | Self::TimeoutBeforeSpawn(_) | Self::CancelledBeforeSpawn
+        )
+    }
 }
 
 /// Spawns the child described by `invocation` and waits for it.
@@ -72,8 +89,8 @@ pub async fn run_command(
         }
         if let Some(reason) = control.snapshot().stopped {
             return Err(match reason {
-                Stop::Cancelled => BwRunError::Cancelled,
-                Stop::TimedOut => BwRunError::Timeout(timeout),
+                Stop::Cancelled => BwRunError::CancelledBeforeSpawn,
+                Stop::TimedOut => BwRunError::TimeoutBeforeSpawn(timeout),
             });
         }
         if std::path::Path::new(command.as_std().get_program())
@@ -95,6 +112,9 @@ pub async fn run_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = command.spawn().map_err(BwRunError::Spawn)?;
+    if let (Some(control), Some(stage)) = (&control, stage) {
+        control.mark_dispatched(stage);
+    }
     let stdin = child.stdin.take();
     let stdout = child
         .stdout

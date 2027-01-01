@@ -21,6 +21,7 @@ const MAX_PROMPTS: usize = 8;
 
 struct Entry {
     id: Uuid,
+    profile_id: Option<Uuid>,
     status: &'static str,
     expires: Instant,
 }
@@ -29,6 +30,10 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct UnlockQueue {
     entries: VecDeque<Entry>,
+    /// `(originating_profile_id, request_id)` pairs that were cancelled,
+    /// expired, or evicted unconsumed and therefore need any stored per-request
+    /// Bitwarden handoff credential removed.
+    cleanup_ids: Vec<(Option<Uuid>, Uuid)>,
 }
 
 impl UnlockQueue {
@@ -37,21 +42,32 @@ impl UnlockQueue {
         for entry in &mut self.entries {
             if entry.status == "pending" && now >= entry.expires {
                 entry.status = "expired";
+                self.cleanup_ids.push((entry.profile_id, entry.id));
             }
         }
-        self.entries
-            .retain(|entry| now < entry.expires + Duration::from_secs(30));
+        let cleanup_ids = &mut self.cleanup_ids;
+        self.entries.retain(|entry| {
+            let keep = now < entry.expires + Duration::from_secs(30);
+            if !keep {
+                cleanup_ids.push((entry.profile_id, entry.id));
+            }
+            keep
+        });
     }
 
-    /// The prompt the window should show now, if any.
-    pub(crate) fn pending(&self) -> Option<Uuid> {
+    pub(crate) fn drain_cleanup_ids(&mut self) -> Vec<(Option<Uuid>, Uuid)> {
+        std::mem::take(&mut self.cleanup_ids)
+    }
+
+    /// The prompt the window should show now, if any: `(request_id, originating_profile_id)`.
+    pub(crate) fn pending(&self) -> Option<(Uuid, Option<Uuid>)> {
         self.entries
             .iter()
             .find(|entry| entry.status == "pending")
-            .map(|entry| entry.id)
+            .map(|entry| (entry.id, entry.profile_id))
     }
 
-    pub(crate) fn submit(&mut self, id: Uuid) -> &'static str {
+    pub(crate) fn submit(&mut self, id: Uuid, profile_id: Option<Uuid>) -> &'static str {
         self.expire();
         if self.entries.iter().any(|entry| entry.id == id) {
             return "unavailable";
@@ -63,13 +79,16 @@ impl UnlockQueue {
                 .position(|entry| entry.status != "pending")
             {
                 Some(index) => {
-                    self.entries.remove(index);
+                    if let Some(evicted) = self.entries.remove(index) {
+                        self.cleanup_ids.push((evicted.profile_id, evicted.id));
+                    }
                 }
                 None => return "unavailable",
             }
         }
         self.entries.push_back(Entry {
             id,
+            profile_id,
             status: "pending",
             expires: Instant::now() + LIFETIME,
         });
@@ -90,24 +109,51 @@ impl UnlockQueue {
     }
 
     pub(crate) fn cancel(&mut self, id: Uuid) {
-        self.finish(id, "cancelled");
-    }
-
-    /// The window's answer for a prompt.
-    pub(crate) fn finish(&mut self, id: Uuid, status: &'static str) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
-            if entry.status == "pending" {
-                entry.status = status;
+            let pid = entry.profile_id;
+            if matches!(entry.status, "pending" | "unlocked") {
+                entry.status = "cancelled";
             }
-        } else if status == "cancelled" {
+            self.cleanup_ids.push((pid, id));
+        } else {
+            self.cleanup_ids.push((None, id));
             // A cancellation that overtook its own request must not let a
             // late request open an orphaned prompt.
             self.entries.push_back(Entry {
                 id,
-                status,
+                profile_id: None,
+                status: "cancelled",
                 expires: Instant::now() + LIFETIME,
             });
         }
+    }
+
+    /// The window's answer for a prompt. Returns `true` if a pending entry
+    /// accepted `status`, or `false` if the request was already cancelled,
+    /// expired, or absent (so the window must discard any stored handoff key).
+    pub(crate) fn finish(&mut self, id: Uuid, status: &'static str) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            let pid = entry.profile_id;
+            if entry.status == "pending" {
+                entry.status = status;
+                return true;
+            }
+            if status == "unlocked" {
+                self.cleanup_ids.push((pid, id));
+            }
+            return false;
+        }
+        if status == "cancelled" {
+            self.entries.push_back(Entry {
+                id,
+                profile_id: None,
+                status,
+                expires: Instant::now() + LIFETIME,
+            });
+        } else if status == "unlocked" {
+            self.cleanup_ids.push((None, id));
+        }
+        false
     }
 }
 
@@ -132,25 +178,31 @@ async fn call(
 
 struct CancelOnDrop {
     session: Uuid,
+    profile_id: Uuid,
     id: Uuid,
     active: bool,
 }
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if self.active
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
-            let (session, id) = (self.session, self.id);
-            runtime.spawn_blocking(move || {
-                let _ = temporary_secrets::call(session, Request::CancelBitwardenUnlock { id });
-            });
+        if self.active {
+            let (session, profile_id, id) = (self.session, self.profile_id, self.id);
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || {
+                    let _ = temporary_secrets::call(session, Request::CancelBitwardenUnlock { id });
+                    crate::bitwarden::session::forget_for_request(profile_id, id);
+                });
+            } else {
+                crate::bitwarden::session::forget_for_request(profile_id, id);
+            }
         }
     }
 }
 
-/// Asks the window to unlock the vault and waits for the user's answer.
-pub(crate) async fn request_unlock() -> Result<(), RemoteFailure> {
+/// Asks the window to unlock the vault and waits for the user's answer,
+/// returning the unique request UUID that was fulfilled so Every-call unlocks
+/// consume only their own request-bound handoff key.
+pub(crate) async fn request_unlock(profile_id: Uuid) -> Result<Uuid, RemoteFailure> {
     let response = tokio::task::spawn_blocking(|| {
         temporary_secrets::request_gui(Request::Show { temporary: false })
     })
@@ -161,11 +213,19 @@ pub(crate) async fn request_unlock() -> Result<(), RemoteFailure> {
     let id = Uuid::new_v4();
     let mut guard = CancelOnDrop {
         session,
+        profile_id,
         id,
         active: true,
     };
     let started = Instant::now();
-    let response = call(session, Request::UnlockBitwarden { id }).await?;
+    let response = call(
+        session,
+        Request::UnlockBitwarden {
+            id,
+            profile_id: Some(profile_id),
+        },
+    )
+    .await?;
     if response.status != "pending" || response.operation_id != Some(id) {
         return Err(failure("prompt refused"));
     }
@@ -182,7 +242,7 @@ pub(crate) async fn request_unlock() -> Result<(), RemoteFailure> {
             "pending" => {}
             "unlocked" => {
                 guard.active = false;
-                return Ok(());
+                return Ok(id);
             }
             "expired" => return Err(failure("prompt expired")),
             "cancelled" => return Err(failure("cancelled by the user")),
@@ -199,9 +259,10 @@ mod tests {
     fn prompts_are_handed_over_once_and_cancellations_tombstone() {
         let mut queue = UnlockQueue::default();
         let id = Uuid::new_v4();
-        assert_eq!(queue.submit(id), "pending");
-        assert_eq!(queue.submit(id), "unavailable");
-        assert_eq!(queue.pending(), Some(id));
+        let profile = Uuid::new_v4();
+        assert_eq!(queue.submit(id, Some(profile)), "pending");
+        assert_eq!(queue.submit(id, Some(profile)), "unavailable");
+        assert_eq!(queue.pending(), Some((id, Some(profile))));
         assert_eq!(queue.take(id), "pending");
         queue.finish(id, "unlocked");
         assert_eq!(queue.pending(), None);
@@ -214,7 +275,21 @@ mod tests {
 
         let late = Uuid::new_v4();
         queue.cancel(late);
-        assert_eq!(queue.submit(late), "unavailable");
+        assert_eq!(queue.submit(late, Some(profile)), "unavailable");
         assert_eq!(queue.take(late), "cancelled");
+
+        // M2: Cancelling an already-unlocked (unconsumed) entry transitions it
+        // out of `unlocked` and queues its `(profile_id, request_id)` for cleanup.
+        let unconsumed = Uuid::new_v4();
+        assert_eq!(queue.submit(unconsumed, Some(profile)), "pending");
+        assert!(queue.finish(unconsumed, "unlocked"));
+        queue.cancel(unconsumed);
+        assert_eq!(queue.take(unconsumed), "cancelled");
+        assert!(
+            queue
+                .drain_cleanup_ids()
+                .contains(&(Some(profile), unconsumed)),
+            "M2: cancelled unconsumed unlock must be queued for credential cleanup with its profile ID"
+        );
     }
 }

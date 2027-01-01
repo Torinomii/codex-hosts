@@ -35,7 +35,7 @@ impl Default for Limits {
 
 pub(crate) struct Outcome {
     pub(crate) result: Result<RemoteResult, RemoteFailure>,
-    pub(crate) refreshed: Vec<(ItemKey, HostFacts)>,
+    pub(crate) refreshed: Vec<(ItemKey, HostFacts, bool)>,
 }
 
 impl Outcome {
@@ -80,7 +80,7 @@ pub(crate) fn start(
 ) -> Arc<Worker> {
     let cancel = CancellationToken::new();
     let cancelled = cancel.clone();
-    let task = ssh::runtime().spawn(async move {
+    let task = ssh::runtime().spawn(crate::bitwarden::scope_call_session(async move {
         let mut required = HashMap::new();
         let mut plans = Vec::new();
         let mut seen = HashSet::new();
@@ -105,7 +105,14 @@ pub(crate) fn start(
             plans.push((profile.clone(), chain));
         }
         let context = Arc::new(Context::new(required.into_values().collect(), limits.credentials, limits.interactive));
-        let _scope = Scope(context.id);
+        let mut shared_hosts = HashSet::new();
+        for (_, chain) in &plans {
+            for &hop_id in chain.iter().take(chain.len().saturating_sub(1)) {
+                shared_hosts.insert(hop_id);
+            }
+        }
+        ssh::start_batch_scope(context.id, shared_hosts);
+        let scope = Arc::new(Scope(context.id));
         let network = Arc::new(Semaphore::new(limits.concurrency.max(1)));
         let mut tasks = JoinSet::new();
         let mut running = HashMap::new();
@@ -113,8 +120,11 @@ pub(crate) fn start(
             let hosts = Arc::clone(&hosts);
             let context = Arc::clone(&context);
             let network = Arc::clone(&network);
+            let worker_scope = Arc::clone(&scope);
             let id = profile.id;
-            let task = tasks.spawn(async move {
+            let call_session = crate::bitwarden::current_call_session();
+            let task = tasks.spawn(crate::bitwarden::with_call_session(call_session, async move {
+                let _worker_scope = worker_scope;
                 // CLI and human authorization waits never hold network slots
                 // or consume a jump hop's TCP/handshake/authentication budget.
                 let prepared = context.prepare(&chain).await;
@@ -138,7 +148,7 @@ pub(crate) fn start(
                     Arc::clone(&context).scoped(super::probe_async(&profile, &hosts, operation)).await
                 };
                 (id, Outcome { result: run.await, refreshed })
-            });
+            }));
             running.insert(task.id(), id);
         }
         loop {
@@ -160,7 +170,7 @@ pub(crate) fn start(
                 }
             }
         }
-    });
+    }));
     Arc::new(Worker {
         cancel,
         _task: task,

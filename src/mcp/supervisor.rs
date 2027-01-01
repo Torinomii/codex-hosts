@@ -14,9 +14,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 const INIT_ID: &str = "__codex_hosts_reload_init__";
+const PROBE_PREFIX: &str = "__codex_hosts_reload_probe_";
 const GUI_PATH: &str = "CODEX_HOSTS_MCP_GUI_EXE";
 const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
 const FAILED_RELOAD_BACKOFF: Duration = Duration::from_secs(15);
+const RECONCILE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn gui_executable() -> io::Result<PathBuf> {
     // A persistent tray holder must not be launched from a disposable worker.
@@ -80,6 +82,20 @@ struct Session {
     in_flight: HashMap<String, Pending>,
     active_tunnels: HashMap<String, HashSet<String>>,
     active_transfers: HashSet<String>,
+    hidden_active_tunnels: usize,
+    hidden_active_transfers: usize,
+    /// Exact internal reconciliation probe IDs currently owned by the supervisor,
+    /// so client requests with arbitrary IDs are never misclassified or swallowed.
+    active_probe_ids: HashSet<String>,
+    /// Remapped wire IDs for the rare case where a client request reuses an exact
+    /// timed-out internal probe ID; maps worker wire key -> original client ID
+    /// and original client JSON key -> worker wire ID string.
+    remapped_to_client: HashMap<String, Value>,
+    client_to_remapped: HashMap<String, String>,
+    /// Set when a resource-creating request was cancelled before its response
+    /// arrived, or after an alias-based disconnect or raced clear, blocking
+    /// hot-reload until live worker state is reconciled.
+    uncertain_resources: bool,
     deferred: Option<BinaryStamp>,
 }
 
@@ -88,6 +104,7 @@ struct Pending {
     // Never retain the rest of the tool arguments.
     selector: Option<String>,
     full_snapshot: bool,
+    full_clear: bool,
 }
 
 fn tunnel_aliases(data: &Value, fallback: Option<&str>) -> HashSet<String> {
@@ -133,13 +150,29 @@ impl Session {
             }
             "notifications/cancelled" => {
                 // rmcp suppresses responses for cancelled requests, so leaving a
-                // cancelled ID in `in_flight` would block hot-reload forever.
+                // cancelled ID in `in_flight` would block hot-reload forever. If
+                // the cancelled request could have started a tunnel or transfer,
+                // keep reload gated until a live worker snapshot reconciles it.
                 if let Some(id) = message["params"]
                     .get("requestId")
                     .filter(|id| !id.is_null())
                     .map(Value::to_string)
                 {
-                    self.in_flight.remove(&id);
+                    if let Some(removed) = self.in_flight.remove(&id)
+                        && matches!(
+                            removed.tool.as_deref(),
+                            Some(
+                                "tunnel_start"
+                                    | "upload_file"
+                                    | "download_file"
+                                    | "upload_dir"
+                                    | "download_dir"
+                                    | "sftp_transfer"
+                            )
+                        )
+                    {
+                        self.uncertain_resources = true;
+                    }
                     if self
                         .pending_initialize
                         .as_ref()
@@ -185,6 +218,7 @@ impl Session {
         let full_snapshot = matches!(tool, Some("tunnel_list" | "transfer_status"))
             && selector.is_null()
             && args["alias"].is_null();
+        let full_clear = matches!(tool, Some("tunnel_stop" | "disconnect")) && selector.is_null();
         self.in_flight.insert(
             id,
             Pending {
@@ -193,18 +227,94 @@ impl Session {
                     .as_str()
                     .map(|value| value.trim().to_ascii_lowercase()),
                 full_snapshot,
+                full_clear,
             },
         );
     }
 
-    // A list already in flight may have been captured before this start.
-    // Its omissions cannot retire the newly published resource.
+    // A list or blanket stop already in flight may have been captured before
+    // this start. Its omissions or clear cannot retire the newly published resource.
     fn invalidate_snapshots(&mut self, tool: &str) {
         for pending in self.in_flight.values_mut() {
             if pending.tool.as_deref() == Some(tool) {
                 pending.full_snapshot = false;
             }
+            if tool == "tunnel_list"
+                && matches!(pending.tool.as_deref(), Some("tunnel_stop" | "disconnect"))
+            {
+                pending.full_clear = false;
+            }
         }
+    }
+
+    /// Rewrites an outgoing client message's wire `id` (or `notifications/cancelled`
+    /// `requestId`) when it collides with an unresolved timed-out internal probe ID,
+    /// keeping the probe ID suppressed so a late probe response can never be delivered
+    /// to the client.
+    fn remap_client_message(&mut self, mut message: Value) -> Option<Value> {
+        if message["method"].as_str() == Some("notifications/cancelled") {
+            let req_key = message["params"]
+                .get("requestId")
+                .filter(|id| !id.is_null())
+                .map(Value::to_string)?;
+            let wire_id = self.client_to_remapped.get(&req_key)?;
+            message["params"]["requestId"] = json!(wire_id);
+            return Some(message);
+        }
+        let raw_id = message.get("id").and_then(Value::as_str)?;
+        if !self.active_probe_ids.contains(raw_id) {
+            return None;
+        }
+        let original = message["id"].clone();
+        let original_key = original.to_string();
+        let wire_id = loop {
+            let base = format!("__codex_hosts_client_remap_{}", uuid::Uuid::new_v4());
+            let base_len = json!(&base).to_string().len();
+            // Pad wire ID so its JSON representation is at least as large as the
+            // client's original ID; restoring the original ID can never push a
+            // worker response past the 8 MiB stdio budget.
+            let pad = original_key.len().saturating_sub(base_len);
+            let candidate = if pad > 0 {
+                format!("{base}{}", "0".repeat(pad))
+            } else {
+                base
+            };
+            let key = json!(&candidate).to_string();
+            if !self.in_flight.contains_key(&key)
+                && !self.active_probe_ids.contains(&candidate)
+                && !self.remapped_to_client.contains_key(&key)
+            {
+                break candidate;
+            }
+        };
+        let wire_key = json!(&wire_id).to_string();
+        self.remapped_to_client.insert(wire_key, original);
+        self.client_to_remapped
+            .insert(original_key, wire_id.clone());
+        message["id"] = json!(wire_id);
+        Some(message)
+    }
+
+    fn restore_remapped_response(&mut self, message: &mut Value) -> bool {
+        if message.get("method").is_some() {
+            return false;
+        }
+        let Some(wire_key) = message.get("id").map(Value::to_string) else {
+            return false;
+        };
+        let Some(original) = self.remapped_to_client.remove(&wire_key) else {
+            return false;
+        };
+        self.client_to_remapped.remove(&original.to_string());
+        message["id"] = original;
+        true
+    }
+
+    fn take_internal_probe(&mut self, message: &Value) -> bool {
+        message.get("method").is_none()
+            && message["id"]
+                .as_str()
+                .is_some_and(|id| self.active_probe_ids.remove(id))
     }
 
     fn response(&mut self, message: &Value) {
@@ -228,6 +338,7 @@ impl Session {
             tool: Some(tool),
             selector,
             full_snapshot,
+            full_clear,
         }) = self.in_flight.remove(&id)
         else {
             return;
@@ -251,21 +362,38 @@ impl Session {
             "tunnel_stop" if status == Some("ok") => {
                 if let Some(id) = data["tunnel_id"].as_str().or(selector.as_deref()) {
                     self.active_tunnels.remove(&id.trim().to_ascii_lowercase());
-                } else {
+                } else if full_clear {
                     self.active_tunnels.clear();
+                    self.hidden_active_tunnels = 0;
+                } else {
+                    self.uncertain_resources = true;
                 }
             }
             "disconnect" if status == Some("ok") => {
-                self.active_tunnels.retain(|_, aliases| {
-                    selector
-                        .as_ref()
-                        .is_some_and(|host| !aliases.contains(host))
-                });
+                if selector.is_none() {
+                    if full_clear {
+                        self.active_tunnels.clear();
+                        self.hidden_active_tunnels = 0;
+                    } else {
+                        self.uncertain_resources = true;
+                    }
+                } else if let Some(ids) = data["stopped_tunnel_ids"].as_array() {
+                    // Remove only the exact tunnel IDs the worker stopped by stable host ID.
+                    for id in ids.iter().filter_map(Value::as_str) {
+                        self.active_tunnels.remove(&id.trim().to_ascii_lowercase());
+                    }
+                } else if !self.active_tunnels.is_empty() || self.hidden_active_tunnels > 0 {
+                    // Alias-based disconnect without stopped_tunnel_ids never guesses by
+                    // historical alias; reconcile live tunnels before hot-reloading.
+                    self.uncertain_resources = true;
+                }
             }
             "tunnel_list" if status == Some("ok") => {
                 if let Some(tunnels) = data["tunnels"].as_array() {
                     if full_snapshot {
                         self.active_tunnels.clear();
+                        self.hidden_active_tunnels =
+                            data["hidden_active_count"].as_u64().unwrap_or(0) as usize;
                     }
                     for tunnel in tunnels {
                         if let Some(id) = tunnel["id"].as_str() {
@@ -300,6 +428,8 @@ impl Session {
                 if let Some(transfers) = data["transfers"].as_array() {
                     if full_snapshot && status == Some("ok") {
                         self.active_transfers.clear();
+                        self.hidden_active_transfers =
+                            data["hidden_active_count"].as_u64().unwrap_or(0) as usize;
                     }
                     for item in transfers {
                         self.transfer(item, None);
@@ -336,7 +466,12 @@ impl Session {
         if old.sha256 == new.sha256 || !self.in_flight.is_empty() || self.initialized.is_none() {
             return false;
         }
-        if self.active_tunnels.is_empty() && self.active_transfers.is_empty() {
+        if self.active_tunnels.is_empty()
+            && self.active_transfers.is_empty()
+            && self.hidden_active_tunnels == 0
+            && self.hidden_active_transfers == 0
+            && !self.uncertain_resources
+        {
             return true;
         }
         if self.deferred != Some(new) {
@@ -345,6 +480,94 @@ impl Session {
         }
         false
     }
+
+    fn needs_reconcile(&self) -> bool {
+        !self.active_transfers.is_empty()
+            || !self.active_tunnels.is_empty()
+            || self.hidden_active_transfers > 0
+            || self.hidden_active_tunnels > 0
+            || self.uncertain_resources
+    }
+
+    fn next_probe_id(&mut self, tool: &str, reserved_client_id: Option<&str>) -> String {
+        loop {
+            let candidate = format!("{PROBE_PREFIX}{tool}_{}", uuid::Uuid::new_v4());
+            let json_key = json!(&candidate).to_string();
+            if reserved_client_id != Some(candidate.as_str())
+                && !self.in_flight.contains_key(&json_key)
+                && !self.active_probe_ids.contains(&candidate)
+            {
+                self.active_probe_ids.insert(candidate.clone());
+                return candidate;
+            }
+        }
+    }
+}
+
+fn valid_probe_snapshot(tool: &str, message: &Value) -> bool {
+    if message.get("error").is_some() || message["result"]["isError"] == true {
+        return false;
+    }
+    let data = &message["result"]["structuredContent"];
+    if data["status"].as_str() != Some("ok") {
+        return false;
+    }
+    match tool {
+        "transfer_status" => data["transfers"].is_array(),
+        "tunnel_list" => data["tunnels"].is_array(),
+        _ => false,
+    }
+}
+
+async fn probe_worker_tool(
+    worker: &mut Worker,
+    tool: &str,
+    session: &mut Session,
+    out: &mut (impl AsyncWrite + Unpin),
+    reserved_client_id: Option<&str>,
+) -> bool {
+    let id = session.next_probe_id(tool, reserved_client_id);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": {} }
+    });
+    let Ok(()) = write_line(&mut worker.input, &request.to_string()).await else {
+        session.active_probe_ids.remove(&id);
+        return false;
+    };
+    session.request(&request);
+    let expected = json!(&id);
+    // Apply the reconciliation deadline ONLY to reading worker responses;
+    // complete every forwarded notification frame outside any cancellable
+    // timeout so a slow client output stream can never split a JSON line.
+    let deadline = tokio::time::Instant::now() + RECONCILE_TIMEOUT;
+    let mut result = false;
+    loop {
+        let line = match tokio::time::timeout_at(deadline, worker.output.next_line()).await {
+            Ok(Ok(Some(line))) => line,
+            _ => break,
+        };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            break;
+        };
+        if message["id"] == expected && message.get("method").is_none() {
+            session.active_probe_ids.remove(&id);
+            session.response(&message);
+            result = valid_probe_snapshot(tool, &message);
+            break;
+        }
+        if session.take_internal_probe(&message) {
+            session.response(&message);
+            continue;
+        }
+        if message.get("method").is_some() && write_line(out, &line).await.is_err() {
+            break;
+        }
+    }
+    session.in_flight.remove(&expected.to_string());
+    result
 }
 
 async fn write_line(out: &mut (impl AsyncWrite + Unpin), line: &str) -> io::Result<()> {
@@ -556,6 +779,14 @@ impl Worker {
     }
 }
 
+fn reads_worker_local_state(message: &Value) -> bool {
+    message["method"].as_str() == Some("tools/call")
+        && matches!(
+            message["params"]["name"].as_str(),
+            Some("transfer_status" | "transfer_cancel" | "tunnel_list" | "tunnel_stop")
+        )
+}
+
 struct Supervisor {
     watch: PathBuf,
     dir: PathBuf,
@@ -631,6 +862,40 @@ impl Supervisor {
             }
             self.failed_stamp = None;
         }
+        if !exited && reads_worker_local_state(message) {
+            // Let the current live worker answer queries for its own in-memory
+            // transfer snapshots and tunnels before any hot reload replaces it.
+            return Ok(());
+        }
+        if !exited
+            && new.sha256 != self.stamp.sha256
+            && self.session.initialized.is_some()
+            && self.session.needs_reconcile()
+            && let Some(worker) = self.worker.as_mut()
+        {
+            let client_id = message["id"].as_str();
+            let mut transfers_ok = true;
+            let mut tunnels_ok = true;
+            if !self.session.active_transfers.is_empty()
+                || self.session.hidden_active_transfers > 0
+                || self.session.uncertain_resources
+            {
+                transfers_ok =
+                    probe_worker_tool(worker, "transfer_status", &mut self.session, out, client_id)
+                        .await;
+            }
+            if !self.session.active_tunnels.is_empty()
+                || self.session.hidden_active_tunnels > 0
+                || self.session.uncertain_resources
+            {
+                tunnels_ok =
+                    probe_worker_tool(worker, "tunnel_list", &mut self.session, out, client_id)
+                        .await;
+            }
+            if transfers_ok && tunnels_ok {
+                self.session.uncertain_resources = false;
+            }
+        }
         if !exited && !self.session.can_reload(self.stamp, new) {
             if new.sha256 == self.stamp.sha256 {
                 self.stamp = new;
@@ -642,6 +907,10 @@ impl Supervisor {
         if exited {
             self.session.active_tunnels.clear();
             self.session.active_transfers.clear();
+            self.session.hidden_active_tunnels = 0;
+            self.session.hidden_active_transfers = 0;
+            self.session.active_probe_ids.clear();
+            self.session.uncertain_resources = false;
         }
         self.generation += 1;
         // Keep the healthy worker and its retained sessions until a candidate
@@ -695,10 +964,18 @@ impl Supervisor {
         self.stop().await;
         self.session.active_tunnels.clear();
         self.session.active_transfers.clear();
+        self.session.hidden_active_tunnels = 0;
+        self.session.hidden_active_transfers = 0;
+        self.session.active_probe_ids.clear();
+        self.session.uncertain_resources = false;
         self.session.pending_initialize = None;
+        let mut remapped = std::mem::take(&mut self.session.remapped_to_client);
+        self.session.client_to_remapped.clear();
         // Even a failed write may have delivered the full request to the worker.
         for (id, _) in self.session.in_flight.drain() {
-            let id: Value = serde_json::from_str(&id)?;
+            let id: Value = remapped
+                .remove(&id)
+                .map_or_else(|| serde_json::from_str(&id), Ok)?;
             let error = json!({"jsonrpc":"2.0","id":id,"error":{
                 "code":-32603,"message":"Worker exited. Verify the outcome before retrying."
             }});
@@ -724,10 +1001,16 @@ impl Supervisor {
                     // A killed worker can leave a partial frame or a broken pipe.
                     // Never pass corrupted JSON through to the client.
                     if let Ok(Some(line)) = response
-                        && let Ok(message) = serde_json::from_str(&line)
+                        && let Ok(mut message) = serde_json::from_str::<Value>(&line)
                     {
                         self.session.response(&message);
-                        write_line(out, &line).await?;
+                        if !self.session.take_internal_probe(&message) {
+                            if self.session.restore_remapped_response(&mut message) {
+                                write_line(out, &message.to_string()).await?;
+                            } else {
+                                write_line(out, &line).await?;
+                            }
+                        }
                     } else {
                         self.worker_lost(out).await?;
                     }
@@ -736,15 +1019,22 @@ impl Supervisor {
                     let Some(line) = line? else { return Ok(()) };
                     let message = serde_json::from_str(&line).unwrap_or(Value::Null);
                     self.prepare(&message, out).await?;
+                    let (wire_message, wire_line) = match self.session.remap_client_message(message.clone()) {
+                        Some(remapped) => {
+                            let serialized = remapped.to_string();
+                            (remapped, serialized)
+                        }
+                        None => (message, line),
+                    };
                     let send_result = match self.worker.as_mut() {
-                        Some(worker) => write_line(&mut worker.input, &line).await,
+                        Some(worker) => write_line(&mut worker.input, &wire_line).await,
                         None => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
                     };
                     if send_result.is_ok() {
-                        self.session.request(&message);
+                        self.session.request(&wire_message);
                     } else {
-                        if message.get("id").is_some() {
-                            self.session.request(&message);
+                        if wire_message.get("id").is_some() {
+                            self.session.request(&wire_message);
                         }
                         self.worker_lost(out).await?;
                     }
@@ -983,7 +1273,7 @@ mod tests {
             &mut state,
             "disconnect",
             json!({"alias":"bastion"}),
-            json!({"status":"ok"}),
+            json!({"status":"ok","stopped_tunnel_ids":["t-jump"]}),
         );
         assert!(state.active_tunnels.is_empty());
         assert!(state.can_reload(old, new));
@@ -1010,7 +1300,7 @@ mod tests {
             &mut state,
             "disconnect",
             json!({"alias":"LAB"}),
-            json!({"status":"ok"}),
+            json!({"status":"ok","stopped_tunnel_ids":["lab"]}),
         );
         assert_eq!(state.active_tunnels.len(), 1);
         tool(
@@ -1307,5 +1597,127 @@ mod tests {
         assert!(idle.session.in_flight.is_empty());
         assert!(idle.session.active_transfers.is_empty());
         assert_eq!(idle.session.initialize, Some(initialize()));
+    }
+
+    #[test]
+    fn alias_disconnect_requires_reconciliation_and_probe_validation_is_strict() {
+        let mut session = Session::default();
+        session
+            .active_tunnels
+            .insert("t1".into(), HashSet::from(["lab".to_owned()]));
+        // Alias-based disconnect must not blindly drop tracked tunnels (alias may have been reused).
+        session.request(&json!({
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "disconnect", "arguments": { "alias": "lab" } }
+        }));
+        session.response(&json!({
+            "id": 10,
+            "result": { "structuredContent": { "status": "ok", "disconnected": 1 }, "isError": false }
+        }));
+        assert!(session.active_tunnels.contains_key("t1"));
+        assert!(session.uncertain_resources);
+        assert!(session.needs_reconcile());
+
+        // Malformed empty probe response cannot clear uncertainty.
+        assert!(!valid_probe_snapshot(
+            "transfer_status",
+            &json!({"id": "__codex_hosts_reload_probe_transfer_status_1", "result": {}})
+        ));
+        assert!(valid_probe_snapshot(
+            "transfer_status",
+            &json!({"id": "__codex_hosts_reload_probe_transfer_status_1", "result": {"structuredContent": {"status": "ok", "transfers": []}, "isError": false}})
+        ));
+        // Client requests whose ID merely shares PROBE_PREFIX are never swallowed.
+        assert!(!session.take_internal_probe(&json!({
+            "id": "__codex_hosts_reload_probe_client",
+            "result": {}
+        })));
+        let sent_id = session.next_probe_id("tunnel_list", None);
+        assert!(session.take_internal_probe(&json!({
+            "id": sent_id,
+            "result": {}
+        })));
+        // A timed-out probe ID reused by a client request is remapped on the wire so
+        // even a late probe response arriving BEFORE the client response is swallowed
+        // and only the real client response reaches the client under its original ID.
+        let timed_out_id = session.next_probe_id("transfer_status", None);
+        let client_req = json!({
+            "id": timed_out_id,
+            "method": "tools/list",
+            "params": {}
+        });
+        let remapped = session.remap_client_message(client_req).unwrap();
+        let wire_id = remapped["id"].as_str().unwrap().to_owned();
+        assert_ne!(wire_id, timed_out_id);
+        assert!(
+            json!(&wire_id).to_string().len() >= json!(&timed_out_id).to_string().len(),
+            "remapped wire ID must be at least as long as original ID on the wire"
+        );
+        session.request(&remapped);
+        // Late probe response arrives first -> swallowed!
+        let late_probe = json!({"id": timed_out_id, "result": {"probe": true}});
+        session.response(&late_probe);
+        assert!(session.take_internal_probe(&late_probe));
+        // Real client response arrives second -> NOT swallowed and restored to original ID!
+        let mut client_resp = json!({"id": wire_id, "result": {"tools": []}});
+        session.response(&client_resp);
+        assert!(!session.take_internal_probe(&client_resp));
+        assert!(session.restore_remapped_response(&mut client_resp));
+        assert_eq!(client_resp["id"], json!(timed_out_id));
+        assert!(!session.take_internal_probe(&json!({
+            "id": 10,
+            "result": {}
+        })));
+
+        // Concurrent tunnel_start during stop-all invalidates the blanket clear.
+        let mut raced = Session::default();
+        raced
+            .active_tunnels
+            .insert("a".into(), HashSet::from(["lab".to_owned()]));
+        raced.request(&json!({
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "tunnel_stop", "arguments": {} }
+        }));
+        raced.request(&json!({
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "tunnel_start", "arguments": { "alias": "edge" } }
+        }));
+        raced.response(&json!({
+            "id": 2,
+            "result": { "structuredContent": { "status": "ok", "tunnel_id": "b" }, "isError": false }
+        }));
+        raced.response(&json!({
+            "id": 1,
+            "result": { "structuredContent": { "status": "ok", "stopped": 1 }, "isError": false }
+        }));
+        assert!(raced.active_tunnels.contains_key("b"));
+        assert!(raced.uncertain_resources);
+
+        // Worker-local state queries are answered by the live worker
+        // before any pending hot reload replaces it.
+        for tool_name in [
+            "transfer_status",
+            "transfer_cancel",
+            "tunnel_list",
+            "tunnel_stop",
+        ] {
+            assert!(reads_worker_local_state(&json!({
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": {} }
+            })));
+        }
+        assert!(!reads_worker_local_state(&json!({
+            "id": 100,
+            "method": "tools/call",
+            "params": { "name": "list_hosts", "arguments": {} }
+        })));
+        assert!(!reads_worker_local_state(&json!({
+            "id": 101,
+            "method": "ping"
+        })));
     }
 }

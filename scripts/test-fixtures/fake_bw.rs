@@ -183,6 +183,7 @@ fn scripted_vault() -> Option<(std::path::PathBuf, serde_json::Value)> {
 }
 
 fn serve_vault((dir, vault): &(std::path::PathBuf, serde_json::Value), args: &[String]) -> ! {
+    use base64::Engine as _;
     use std::fs::OpenOptions;
     if let Ok(mut log) = OpenOptions::new()
         .create(true)
@@ -195,7 +196,8 @@ fn serve_vault((dir, vault): &(std::path::PathBuf, serde_json::Value), args: &[S
         std::thread::sleep(std::time::Duration::from_millis(delay));
     }
     let session_ok = std::env::var("BW_SESSION").ok().as_deref() == vault["session"].as_str();
-    let items = vault["items"].as_array().cloned().unwrap_or_default();
+    let mut state = vault.clone();
+    let items = state["items"].as_array().cloned().unwrap_or_default();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["--version"] => println!("2026.10.1"),
@@ -211,6 +213,70 @@ fn serve_vault((dir, vault): &(std::path::PathBuf, serde_json::Value), args: &[S
             Some(item) => println!("{item}"),
             None => fail("Not found."),
         },
+        ["create", "item"] => {
+            let mut encoded = String::new();
+            std::io::stdin().read_to_string(&mut encoded).unwrap();
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .unwrap_or_else(|_| fail("Invalid base64 payload."));
+            let mut item: serde_json::Value =
+                serde_json::from_slice(&raw).unwrap_or_else(|_| fail("Invalid item JSON."));
+            if item.get("id").and_then(|v| v.as_str()).is_none() {
+                item["id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+            }
+            item["revisionDate"] = serde_json::json!("2026-11-07T00:00:01.000Z");
+            state["items"]
+                .as_array_mut()
+                .unwrap_or_else(|| fail("Missing items array."))
+                .push(item.clone());
+            let _ = std::fs::write(
+                dir.join("fake-vault.json"),
+                serde_json::to_vec_pretty(&state).unwrap(),
+            );
+            println!("{item}");
+        }
+        ["edit", "item", id] => {
+            let mut encoded = String::new();
+            std::io::stdin().read_to_string(&mut encoded).unwrap();
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .unwrap_or_else(|_| fail("Invalid base64 payload."));
+            let mut item: serde_json::Value =
+                serde_json::from_slice(&raw).unwrap_or_else(|_| fail("Invalid item JSON."));
+            let next_rev = state["revision_counter"].as_u64().unwrap_or(1) + 1;
+            let list = state["items"]
+                .as_array_mut()
+                .unwrap_or_else(|| fail("Missing items array."));
+            let slot = list
+                .iter_mut()
+                .find(|existing| existing["id"] == *id)
+                .unwrap_or_else(|| fail("Not found."));
+            item["id"] = serde_json::json!(id);
+            item["revisionDate"] =
+                serde_json::json!(format!("2026-11-07T00:00:{next_rev:02}.000Z"));
+            *slot = item.clone();
+            state["revision_counter"] = serde_json::json!(next_rev);
+            let _ = std::fs::write(
+                dir.join("fake-vault.json"),
+                serde_json::to_vec_pretty(&state).unwrap(),
+            );
+            println!("{item}");
+        }
+        ["delete", "item", id] => {
+            let list = state["items"]
+                .as_array_mut()
+                .unwrap_or_else(|| fail("Missing items array."));
+            let before = list.len();
+            list.retain(|existing| existing["id"] != *id);
+            if list.len() == before {
+                fail("Not found.");
+            }
+            let _ = std::fs::write(
+                dir.join("fake-vault.json"),
+                serde_json::to_vec_pretty(&state).unwrap(),
+            );
+            println!("Deleted.");
+        }
         _ => fail("fake-bw: unsupported vault command"),
     }
     std::process::exit(0);

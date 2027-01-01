@@ -270,6 +270,7 @@ struct DisconnectResult {
     schema_version: u32,
     status: &'static str,
     disconnected: usize,
+    stopped_tunnel_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -420,7 +421,7 @@ struct BatchExecParams {
     aliases: Vec<String>,
     /// The same command line, sent exactly as given to every listed host.
     command: String,
-    /// Open an SSH PTY shell and run a single device CLI show/display query. The default uses normal SSH exec.
+    /// Open an SSH PTY shell and run a single device CLI show/display query. Network-device profiles always use the device CLI; regular SSH defaults to normal exec.
     #[serde(default)]
     ssh_cli: bool,
     /// Only with ssh_cli:true and show log/logging. Stop after 1–500 nonblank output
@@ -788,24 +789,53 @@ impl Server {
         Parameters(params): Parameters<TunnelListParams>,
     ) -> CallToolResult {
         let audit = CallActivity::audit_only("tunnel_list", params.alias.as_deref());
-        let tunnels: Vec<_> =
-            self.tunnels
-                .list()
-                .into_iter()
-                .filter(|tunnel| {
-                    params.alias.as_ref().is_none_or(|alias| {
-                        alias.trim().eq_ignore_ascii_case(tunnel.host_alias.trim())
-                    })
-                })
-                .collect();
+        let store = match load_store() {
+            Ok(store) => store,
+            Err(error) => {
+                let response = tool_result(&error, true);
+                audit.record(&Err::<(), _>(error), |_| serde_json::Value::Null);
+                return response;
+            }
+        };
+        let visible = tool::VisibleHostSet::from_store(&store);
+        let all = self.tunnels.list_with_hosts();
+        let mut hidden_active = 0usize;
+        let mut tunnels = Vec::new();
+        for (chain_ids, chain_aliases, tunnel) in all {
+            if visible.hides_chain(
+                &chain_ids,
+                &chain_aliases,
+                &tunnel.host_alias,
+                &tunnel.verified_host_keys,
+            ) {
+                if matches!(tunnel.state, tunnel::TunnelState::Running) {
+                    hidden_active += 1;
+                }
+                continue;
+            }
+            if params
+                .alias
+                .as_ref()
+                .is_none_or(|alias| alias.trim().eq_ignore_ascii_case(tunnel.host_alias.trim()))
+            {
+                tunnels.push(tunnel);
+            }
+        }
         audit.record(
             &Ok::<_, RemoteFailure>(()),
             |_| serde_json::json!({"count": tunnels.len()}),
         );
-        tool_result(
-            &serde_json::json!({"status": "ok", "tunnels": tunnels}),
-            false,
-        )
+        let mut body = serde_json::json!({"status": "ok", "tunnels": tunnels});
+        if hidden_active > 0
+            && params.alias.is_none()
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert(
+                "hidden_active_count".into(),
+                serde_json::json!(hidden_active),
+            );
+        }
+        tool_result(&body, false)
     }
 
     #[tool(
@@ -983,7 +1013,7 @@ impl Server {
     async fn exec_many(
         &self,
         Parameters(params): Parameters<ExecManyParams>,
-        ct: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let mut activity = CallActivity::new(
             "exec_many",
@@ -991,7 +1021,11 @@ impl Server {
             params.commands.first().map_or("", String::as_str),
         );
         activity.requested = Some(params.commands.len());
-        let outcome = cancellable(ct, exec_many_host(&self.gates, params, &activity)).await;
+        let outcome = cancellable(
+            context.ct,
+            exec_many_host(&self.gates, params, &activity, &context.id),
+        )
+        .await;
         activity.finish(outcome)
     }
 
@@ -1074,7 +1108,7 @@ impl Server {
     async fn batch_probe(
         &self,
         Parameters(params): Parameters<BatchProbeParams>,
-        ct: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let activity = CallActivity::new(
             "batch_probe",
@@ -1082,7 +1116,8 @@ impl Server {
             "probe",
         );
         let report = &activity;
-        let outcome = cancellable(ct, async move {
+        let request_id = context.id;
+        let outcome = cancellable(context.ct, async move {
             let store = tool::load_store_for_aliases(&params.aliases).await?;
             tool::execute_batch(
                 store,
@@ -1096,6 +1131,7 @@ impl Server {
                     )),
                     timeout_ms: params.batch_timeout_ms,
                     continue_on_error: params.continue_on_error,
+                    request_id,
                 },
                 report,
                 &self.gates,
@@ -1108,7 +1144,7 @@ impl Server {
 
     #[tool(
         name = "batch_exec",
-        description = "Run the same command on an explicit list of 1–256 saved hosts in input order. Network devices use the CLI automatically. ssh_cli:true restricts SSH to one show/display query. Inspect per-host results before any retry; never replay completed hosts.",
+        description = "Run the same command concurrently across an explicit list of 1–256 saved hosts while preserving input order in results. Network devices use the CLI automatically. ssh_cli:true restricts SSH to one show/display query. Inspect per-host results before any retry; never replay completed hosts.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -1118,7 +1154,7 @@ impl Server {
     async fn batch_exec(
         &self,
         Parameters(params): Parameters<BatchExecParams>,
-        ct: CancellationToken,
+        context: RequestContext<RoleServer>,
     ) -> CallToolResult {
         let activity = CallActivity::new(
             "batch_exec",
@@ -1126,7 +1162,8 @@ impl Server {
             &params.command,
         );
         let report = &activity;
-        let outcome = cancellable(ct, async move {
+        let request_id = context.id;
+        let outcome = cancellable(context.ct, async move {
             let action = if params.ssh_cli {
                 BatchAction::CliQuery(ssh::CliQuery::new(
                     params.command,
@@ -1153,6 +1190,7 @@ impl Server {
                     )),
                     timeout_ms: params.batch_timeout_ms,
                     continue_on_error: params.continue_on_error,
+                    request_id,
                 },
                 report,
                 &self.gates,
@@ -1182,18 +1220,40 @@ impl ServerHandler for Server {
                 Instant::now(),
             )
         });
-        let outcome = self
-            .tool_router
-            .call(ToolCallContext::new(self, request, context))
-            .await;
+        let mut outcome = crate::bitwarden::scope_call_session(
+            self.tool_router
+                .call(ToolCallContext::new(self, request, context)),
+        )
+        .await;
+        if let Ok(CallToolResponse::Complete(result)) = &mut outcome
+            && result.is_error == Some(true)
+            && result.structured_content.is_none()
+        {
+            let message = result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let message = if message.trim().is_empty() {
+                "Invalid tool arguments.".to_owned()
+            } else {
+                message
+            };
+            *result = tool_result(&RemoteFailure::new("INVALID_PARAMS", message), true);
+        }
         if let Some((known_tool, started)) = audit {
-            // Argument failures reach the router before a typed handler exists. rmcp
-            // puts its deserialization message in text content, which we never read.
             let code = match &outcome {
                 Err(_) if known_tool.is_none() => Some("TOOL_NOT_FOUND"),
                 Err(_) => Some("TOOL_DISPATCH_FAILED"),
                 Ok(CallToolResponse::Complete(result))
-                    if result.is_error == Some(true) && result.structured_content.is_none() =>
+                    if result.is_error == Some(true)
+                        && result
+                            .structured_content
+                            .as_ref()
+                            .and_then(|v| v.get("code"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some("INVALID_PARAMS") =>
                 {
                     Some("INVALID_PARAMS")
                 }
@@ -1279,7 +1339,7 @@ async fn start_tunnel(
         let (store, host) = tool::load_host(&params.alias).await?;
         tunnel::require_ssh(&host)?;
         tool::validate_profile(&host)?;
-        let bound = server.tunnels.bind(&host, spec).await?;
+        let bound = server.tunnels.bind(&host, &store.hosts, spec).await?;
         let bound_local = bound.local_addr();
         let review = crate::approval::Review::new(
             std::slice::from_ref(&host),
@@ -1380,6 +1440,7 @@ async fn exec_many_host(
     gates: &CallGates,
     params: ExecManyParams,
     activity: &CallActivity,
+    request_id: &rmcp::model::RequestId,
 ) -> Result<ssh::RemoteManyResult, RemoteFailure> {
     tool::validate_commands(&params.commands)?;
     let (store, host) = tool::load_host(&params.alias).await?;
@@ -1417,7 +1478,7 @@ async fn exec_many_host(
     let mut result =
         connection::execute_many_async(&host, &store.hosts, &params.commands, concurrency, limits)
             .await?;
-    tool::fit_many_result_budget(&mut result, MAX_BATCH_OUTPUT_BYTES)?;
+    tool::fit_many_result_budget(&mut result, MAX_BATCH_OUTPUT_BYTES, request_id)?;
     Ok(result)
 }
 
@@ -2010,22 +2071,23 @@ async fn disconnect_hosts(
     tunnels: &TunnelManager,
     params: DisconnectParams,
 ) -> Result<DisconnectResult, RemoteFailure> {
-    let disconnected = match params.alias {
+    let (disconnected, stopped_tunnel_ids) = match params.alias {
         Some(alias) => {
             let store = load_store()?;
             let host = tool::find_host(&store, &alias)?;
-            tunnels.stop_for_host_async(host.id).await;
-            ssh::disconnect_host(Some(host.id))
+            let stopped_tunnels = tunnels.stop_for_host_ids_async(host.id).await;
+            (ssh::disconnect_host(Some(host.id)), stopped_tunnels)
         }
         None => {
-            tunnels.stop_all_async().await;
-            ssh::disconnect_all()
+            let stopped_tunnels = tunnels.stop_all_ids_async().await;
+            (ssh::disconnect_all(), stopped_tunnels)
         }
     };
     Ok(DisconnectResult {
         schema_version: SCHEMA_VERSION,
         status: "ok",
         disconnected,
+        stopped_tunnel_ids,
     })
 }
 
@@ -2219,6 +2281,7 @@ mod tests {
                             timeouts: Arc::new(batch_timeouts(None, None)),
                             timeout_ms: None,
                             continue_on_error: true,
+                            request_id: rmcp::model::NumberOrString::Number(1),
                         },
                         &activity,
                         &gates,
@@ -2947,8 +3010,17 @@ mod tests {
         }
     }
 
+    fn in_isolated_mcp_store(test: &str) -> bool {
+        crate::test_support::run_isolated(test)
+    }
+
     #[tokio::test]
     async fn transfer_status_and_cancel_use_server_local_ids_without_loading_hosts() {
+        if !in_isolated_mcp_store(
+            "mcp::tests::transfer_status_and_cancel_use_server_local_ids_without_loading_hosts",
+        ) {
+            return;
+        }
         let server = Server::new();
         let ct = CancellationToken::new();
         let all = server
@@ -2975,7 +3047,7 @@ mod tests {
                     alias: None,
                     wait_ms: Some(1),
                 }),
-                ct,
+                ct.clone(),
             )
             .await;
         assert_eq!(unknown.is_error, Some(true));
@@ -2996,10 +3068,35 @@ mod tests {
             .transfer_cancel(Parameters(TransferCancelParams { transfer_id: None }))
             .await;
         assert_eq!(all.structured_content.unwrap()["cancelled"], 0);
+
+        // Strict store load fails closed with STORE_READ_FAILED
+        // when only a backup file exists without primary hosts.json.
+        let dir = std::path::PathBuf::from(std::env::var_os("CODEX_HOSTS_DATA_DIR").unwrap());
+        std::fs::write(dir.join("hosts.json.bak"), "{}").unwrap();
+        let blocked = server
+            .transfer_status(
+                Parameters(TransferStatusParams {
+                    transfer_id: None,
+                    alias: None,
+                    wait_ms: None,
+                }),
+                ct,
+            )
+            .await;
+        assert_eq!(blocked.is_error, Some(true));
+        assert_eq!(
+            blocked.structured_content.unwrap()["code"],
+            "STORE_READ_FAILED"
+        );
     }
 
     #[tokio::test]
     async fn tunnel_tools_validate_loopback_and_handle_unknown_ids_without_loading_hosts() {
+        if !in_isolated_mcp_store(
+            "mcp::tests::tunnel_tools_validate_loopback_and_handle_unknown_ids_without_loading_hosts",
+        ) {
+            return;
+        }
         let server = Server::new();
         let params = |bind| {
             serde_json::from_value::<TunnelStartParams>(serde_json::json!({
@@ -3043,5 +3140,18 @@ mod tests {
             .tunnel_stop(Parameters(TunnelStopParams { tunnel_id: None }))
             .await;
         assert_eq!(result.structured_content.unwrap()["stopped"], 0);
+
+        // Strict store load fails closed with STORE_READ_FAILED
+        // when only a backup file exists without primary hosts.json.
+        let dir = std::path::PathBuf::from(std::env::var_os("CODEX_HOSTS_DATA_DIR").unwrap());
+        std::fs::write(dir.join("hosts.json.bak"), "{}").unwrap();
+        let blocked = server
+            .tunnel_list(Parameters(TunnelListParams { alias: None }))
+            .await;
+        assert_eq!(blocked.is_error, Some(true));
+        assert_eq!(
+            blocked.structured_content.unwrap()["code"],
+            "STORE_READ_FAILED"
+        );
     }
 }

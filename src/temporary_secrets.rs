@@ -65,6 +65,8 @@ pub enum Request {
     },
     UnlockBitwarden {
         id: Uuid,
+        #[serde(default)]
+        profile_id: Option<Uuid>,
     },
     TakeBitwardenUnlock {
         id: Uuid,
@@ -634,8 +636,8 @@ impl SecretsApp {
                 self.sync_approval_activity();
                 return self.approval_response(id, "cancelled");
             }
-            Request::UnlockBitwarden { id } => {
-                let status = self.bitwarden_unlocks.submit(id);
+            Request::UnlockBitwarden { id, profile_id } => {
+                let status = self.bitwarden_unlocks.submit(id, profile_id);
                 self.restore_requested |= status == "pending";
                 return self.approval_response(id, status);
             }
@@ -881,8 +883,9 @@ impl SecretsApp {
         }
     }
 
-    /// The Bitwarden unlock prompt a tool call is waiting on, if any.
-    pub(crate) fn bitwarden_unlock_pending(&self) -> Option<Uuid> {
+    /// The Bitwarden unlock prompt a tool call is waiting on, if any:
+    /// `(request_id, originating_profile_id)`.
+    pub(crate) fn bitwarden_unlock_pending(&self) -> Option<(Uuid, Option<Uuid>)> {
         self.bitwarden_unlocks.pending()
     }
 
@@ -901,8 +904,16 @@ impl SecretsApp {
     }
 
     /// The window's answer to an unlock prompt: `unlocked` or `cancelled`.
-    pub(crate) fn finish_bitwarden_unlock(&mut self, id: Uuid, status: &'static str) {
-        self.bitwarden_unlocks.finish(id, status);
+    /// Returns `true` if the prompt was still pending and accepted `status`.
+    pub(crate) fn finish_bitwarden_unlock(&mut self, id: Uuid, status: &'static str) -> bool {
+        self.bitwarden_unlocks.finish(id, status)
+    }
+
+    /// `(originating_profile_id, request_id)` pairs whose Every-call Bitwarden
+    /// unlock handoff credentials should be deleted after cancellation,
+    /// expiration, or queue eviction.
+    pub(crate) fn drain_bitwarden_unlock_cleanups(&mut self) -> Vec<(Option<Uuid>, Uuid)> {
+        self.bitwarden_unlocks.drain_cleanup_ids()
     }
 
     fn approval_response(&self, id: Uuid, status: &str) -> Response {

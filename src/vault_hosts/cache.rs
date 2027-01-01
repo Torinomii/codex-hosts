@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{HostFacts, HostProfile, ItemKey, Uuid, Zeroizing};
+use zeroize::Zeroizing;
+
+use super::{HostFacts, HostProfile, ItemKey, Uuid};
 
 pub(crate) const LISTING_TTL: Duration = Duration::from_secs(60);
 const MAX_LOGINS: usize = 128;

@@ -99,6 +99,27 @@ impl TransferResult {
             Self::Directory(result) => &result.verified_host_keys,
         }
     }
+
+    pub(crate) fn set_warning(&mut self, warning: String) {
+        let slot = match self {
+            Self::File(result) => &mut result.warning,
+            Self::Directory(result) => &mut result.warning,
+        };
+        match slot {
+            Some(existing) => {
+                existing.push(' ');
+                existing.push_str(&warning);
+            }
+            None => *slot = Some(warning),
+        }
+    }
+
+    pub(crate) fn warning(&self) -> Option<&str> {
+        match self {
+            Self::File(result) => result.warning.as_deref(),
+            Self::Directory(result) => result.warning.as_deref(),
+        }
+    }
 }
 
 fn transfer_log_metrics(
@@ -279,6 +300,8 @@ pub(crate) struct FileTransferResult {
     pub(crate) sha256: String,
     pub(crate) duration_ms: u128,
     pub(crate) verified_host_keys: Vec<VerifiedHostKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) warning: Option<String>,
 }
 
 impl FileTransferResult {
@@ -539,6 +562,7 @@ impl PreparedTransfer {
             sha256,
             duration_ms: session.progress.elapsed.as_millis(),
             verified_host_keys: session.verified_host_keys,
+            warning: session.warning,
         })
     }
 }
@@ -554,6 +578,7 @@ struct Session<T> {
     value: T,
     progress: TransferProgress,
     verified_host_keys: Vec<VerifiedHostKey>,
+    warning: Option<String>,
 }
 
 async fn run_session<T>(
@@ -586,16 +611,33 @@ async fn run_session<T>(
     };
     let work = Box::pin(operation(&mut sftp, &mut meter));
     let outcome = interruptible(cancellation, deadline, with_idle(progress, work)).await;
-    if outcome.is_err() {
-        sftp.cleanup_stage().await;
+    match outcome {
+        Ok(value) => {
+            sftp.cleanup_published_backups().await;
+            meter.report();
+            Ok(Session {
+                value,
+                progress: meter.progress,
+                verified_host_keys: chain.verified_host_keys().to_vec(),
+                warning: sftp.take_warning(),
+            })
+        }
+        Err(mut error) => {
+            let mut notes = Vec::new();
+            if let Some(note) = sftp.cleanup_stage().await {
+                notes.push(note);
+            }
+            sftp.cleanup_published_backups().await;
+            if let Some(note) = sftp.take_warning() {
+                notes.push(note);
+            }
+            if !notes.is_empty() {
+                error.message = format!("{} {}", error.message, notes.join(" ")).into();
+            }
+            meter.report();
+            Err(error)
+        }
     }
-    let value = outcome?;
-    meter.report();
-    Ok(Session {
-        value,
-        progress: meter.progress,
-        verified_host_keys: chain.verified_host_keys().to_vec(),
-    })
 }
 
 async fn interruptible<T>(
@@ -717,7 +759,7 @@ fn malformed() -> RemoteFailure {
     failed("The server sent an invalid SFTP packet.")
 }
 
-fn local_error(message: &'static str) -> RemoteFailure {
+fn local_error(message: impl Into<String>) -> RemoteFailure {
     RemoteFailure::new("LOCAL_FILE_ERROR", message)
 }
 

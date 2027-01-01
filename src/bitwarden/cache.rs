@@ -88,20 +88,35 @@ pub(super) async fn read(
         return Ok((login, false));
     }
     ensure_fresh(account, vault, max_age).await?;
+    let dest = crate::storage::VaultDestination::Bitwarden {
+        profile_id: account.id(),
+        folder_id: account.profile.folder_id,
+    };
     let item = match vault.get_item(key.id).await {
         Ok(item) => item,
         Err(VaultError::ItemMissing) => {
-            vault_hosts::drop_mirror(key.id);
+            vault_hosts::drop_mirror(&dest, host);
             return Err(VaultError::ItemMissing.into_remote(&host.alias));
         }
         Err(error) => return Err(item_failure(error, account, &host.alias)),
     };
     if item.is_deleted() {
-        vault_hosts::drop_mirror(key.id);
+        vault_hosts::drop_mirror(&dest, host);
         return Err(VaultError::ItemDeleted.into_remote(&host.alias));
     }
     if item.summary().id != key.id {
         return Err(unavailable("The Bitwarden response names another item."));
+    }
+    if account.profile.folder_id.is_none() || item.summary().folder_id != account.profile.folder_id
+    {
+        vault_hosts::drop_mirror(&dest, host);
+        return Err(RemoteFailure::new(
+            "BITWARDEN_ITEM_MISSING",
+            format!(
+                "The Bitwarden item behind {} is no longer in the configured folder.",
+                host.alias
+            ),
+        ));
     }
     let facts =
         hosts::facts(item.summary()).map_err(|problem| problem_failure(&host.alias, &problem))?;

@@ -260,7 +260,7 @@ fn basic_section(
     ui: &mut egui::Ui,
     editor: &mut HostEditor,
     catalog: &Catalog,
-    testing_all: bool,
+    tags_busy: bool,
     action: &mut Option<EditorAction>,
 ) {
     section(ui, catalog.text("section_basic"), |ui| {
@@ -280,8 +280,8 @@ fn basic_section(
         });
         form.row(ui, "tags", None, |ui, width| {
             ui.set_max_width(width);
-            // Test All writes the store when it finishes, so tags wait like Save does.
-            ui.add_enabled_ui(!testing_all, |ui| {
+            // Wait while Test All, tag autosave, or a vault job is active.
+            ui.add_enabled_ui(!tags_busy, |ui| {
                 tags_field(ui, editor, catalog, width, action);
             });
         });
@@ -1456,7 +1456,11 @@ impl HostsApp {
             self.testing_all || self.selected.is_some_and(|id| self.host_test_running(id));
         let codex_edit = self.launch.codex_edit;
         let draft = self.editor.as_ref().is_some_and(|editor| editor.draft);
-        let saving = self.editor.as_ref().is_some_and(|editor| editor.saving);
+        let locked_by_job = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| self.editor_locked_by_vault_job(editor.profile.id));
+        let saving = self.editor.as_ref().is_some_and(|editor| editor.saving) || locked_by_job;
         let file_transfer = !draft && !codex_edit && self.saved_transfer_host().is_some();
         let unsaved = self
             .editor
@@ -1614,10 +1618,11 @@ impl HostsApp {
                     self.start_file_picker(
                         || rfd::FileDialog::new().pick_file(),
                         move |app, path| {
-                            if let Some(editor) = app
-                                .editor
-                                .as_mut()
-                                .filter(|editor| editor.profile.id == id && !editor.saving)
+                            if !app.editor_locked_by_vault_job(id)
+                                && let Some(editor) = app
+                                    .editor
+                                    .as_mut()
+                                    .filter(|editor| editor.profile.id == id && !editor.saving)
                             {
                                 editor.profile.private_key_path = path.display().to_string();
                             }
@@ -1643,7 +1648,7 @@ impl HostsApp {
             Some(EditorAction::Revert) => self.revert_editor(),
             Some(EditorAction::Delete) => {
                 if self.selected.is_some() {
-                    self.delete_prompt = true;
+                    self.open_delete_prompt();
                 }
             }
             None => {}
@@ -1657,6 +1662,11 @@ impl HostsApp {
         codex_edit: bool,
         action: &mut Option<EditorAction>,
     ) {
+        let locked_by_job = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| self.editor_locked_by_vault_job(editor.profile.id));
+        let vault_busy = self.vault_job_running();
         let Some(editor) = self.editor.as_mut() else {
             ui.heading(catalog.text("editor_new_title"));
             ui.add_space(8.0);
@@ -1728,17 +1738,29 @@ impl HostsApp {
             vault_banner(ui, editor, catalog);
             ui.add_space(12.0);
         }
-        ui.add_enabled_ui(!editor.saving, |ui| {
-            basic_section(ui, editor, catalog, self.testing_all, action);
-            connection_section(ui, editor, catalog, &self.store);
-            auth_section(ui, editor, catalog, action);
-            if editor.profile.protocol == Protocol::Ssh {
-                host_key_section(ui, editor, catalog);
-            } else {
-                warning_callout(ui, catalog.text("telnet_warning"));
-            }
-            advanced_section(ui, editor, catalog, action);
+        let pending_local_retry = self.pending_local_commit.as_ref().is_some_and(|pending| {
+            editor.profile.id == pending.id || editor.profile.id == pending.profile.id
         });
+        let tags_busy = self.testing_all
+            || editor.saving
+            || editor.tags_saving
+            || locked_by_job
+            || pending_local_retry
+            || (editor.is_vault_host() && vault_busy);
+        ui.add_enabled_ui(
+            !editor.saving && !locked_by_job && !pending_local_retry,
+            |ui| {
+                basic_section(ui, editor, catalog, tags_busy, action);
+                connection_section(ui, editor, catalog, &self.store);
+                auth_section(ui, editor, catalog, action);
+                if editor.profile.protocol == Protocol::Ssh {
+                    host_key_section(ui, editor, catalog);
+                } else {
+                    warning_callout(ui, catalog.text("telnet_warning"));
+                }
+                advanced_section(ui, editor, catalog, action);
+            },
+        );
     }
 }
 
@@ -2466,7 +2488,14 @@ mod tests {
             tags: Vec::new(),
             revision: "rev-2".into(),
         };
-        app.finish_vault_save(&crate::vault_hosts::ItemKey::bitwarden(id), &facts);
+        app.finish_vault_save(
+            &crate::vault_hosts::ItemKey::bitwarden(id),
+            &facts,
+            "",
+            crate::storage::VaultSecurityFloor::default(),
+            None,
+            None,
+        );
         let stored = stored_host();
         assert_eq!(stored.address, "10.0.0.6");
         assert_eq!(stored.description, "front");
@@ -2554,7 +2583,14 @@ mod tests {
             tags: Vec::new(),
             revision: "rev-2".into(),
         };
-        app.finish_vault_save(&crate::vault_hosts::ItemKey::bitwarden(id), &facts);
+        app.finish_vault_save(
+            &crate::vault_hosts::ItemKey::bitwarden(id),
+            &facts,
+            "",
+            crate::storage::VaultSecurityFloor::default(),
+            None,
+            None,
+        );
         assert_eq!(stored_host().description, "front");
         assert!(
             app.host_test_running(id),
@@ -2601,6 +2637,10 @@ mod tests {
                 tags: vec!["draft-tag".into()],
                 revision: "rev-2".into(),
             },
+            "",
+            crate::storage::VaultSecurityFloor::default(),
+            None,
+            None,
         );
         assert!(app.testing_all);
         assert!(app.host_test_running(profile.id));
@@ -2651,6 +2691,10 @@ mod tests {
                 tags: Vec::new(),
                 revision: "rev-2".into(),
             },
+            "",
+            crate::storage::VaultSecurityFloor::default(),
+            None,
+            None,
         );
         assert_eq!(app.selected, Some(local.id));
         assert_eq!(app.editor.as_ref().unwrap().tag_input, "keep draft");
@@ -2758,7 +2802,14 @@ mod tests {
             tags: Vec::new(),
             revision: "rev-1".into(),
         };
-        app.finish_vault_save(&crate::vault_hosts::ItemKey::bitwarden(item_id), &facts);
+        app.finish_vault_save(
+            &crate::vault_hosts::ItemKey::bitwarden(item_id),
+            &facts,
+            "",
+            crate::storage::VaultSecurityFloor::default(),
+            None,
+            None,
+        );
         let created = app.store.find_alias("new-box").unwrap();
         assert_eq!(created.id, item_id, "the profile id is the item id");
         assert_eq!(created.vault.as_ref().unwrap().item_id, item_id);
@@ -2767,6 +2818,32 @@ mod tests {
         assert!(!editor.draft);
         assert_eq!(editor.profile.id, item_id);
         assert_eq!(app.store.hosts.len(), 2);
+
+        // Switching the configured 1Password vault after
+        // opening a draft refuses saving into the new vault at plan time and
+        // refuses committing into the new vault at commit time.
+        app.store.onepassword.enabled = true;
+        app.store.onepassword.cli_path = Some(std::path::PathBuf::from("C:/missing/op.exe"));
+        app.store.onepassword.account = Some(crate::model::OnePasswordAccount {
+            account_id: "ACC1".into(),
+            vault_id: "VAULT_A".into(),
+            ..Default::default()
+        });
+        app.store.save().unwrap();
+        app.new_vault_host(crate::model::VaultProvider::OnePassword);
+        {
+            let editor = app.editor.as_mut().unwrap();
+            editor.profile.alias = "op-box".into();
+            editor.profile.address = "10.0.0.10".into();
+            editor.profile.username = "ops".into();
+            editor.password.push_str("pw");
+        }
+        // Another window switches configured vault to VAULT_B.
+        let mut switched = crate::storage::HostStore::load().unwrap();
+        switched.onepassword.account.as_mut().unwrap().vault_id = "VAULT_B".into();
+        switched.save().unwrap();
+        let err = app.persist_editor().unwrap_err();
+        assert_eq!(err, app.catalog.text("transfer_target_changed"));
     }
 
     #[test]
@@ -3046,51 +3123,11 @@ mod tests {
     fn saved_current_password_tracks_actual_accounts_across_login_changes() {
         use crate::credentials::{self, CredentialKind};
         use crate::storage::HostStore;
-        use std::{env, fs, process::Command};
+        use std::{env, fs};
 
-        // Run the real editor save path in a child so no process-wide test
-        // environment or user's actual host list is modified. The credential
-        // lock is taken only after the child finished: it needs it itself.
-        if env::var("CODEX_HOSTS_AUTH_FLOW_TEST_CHILD").as_deref() != Ok("1") {
-            let directory =
-                env::temp_dir().join(format!("codex-hosts-auth-flow-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&directory).unwrap();
-            let output = Command::new(env::current_exe().unwrap())
-                .args(["--exact", "ui::host_form::tests::saved_current_password_tracks_actual_accounts_across_login_changes", "--test-threads=1"])
-                .env("CODEX_HOSTS_AUTH_FLOW_TEST_CHILD", "1")
-                .env("CODEX_HOSTS_DATA_DIR", &directory)
-                .output().unwrap();
-            let _guard = crate::credentials::test_lock();
-            let fixture_path = directory.join("hosts.json");
-            if fixture_path.exists() {
-                let store: HostStore =
-                    serde_json::from_slice(&fs::read(&fixture_path).unwrap()).unwrap();
-                for host in &store.hosts {
-                    assert!(!credentials::has(host.id, CredentialKind::Password).unwrap());
-                    assert!(
-                        !credentials::has(host.id, credentials::login_password_kind(host)).unwrap()
-                    );
-                    for record in &host.advanced.sudo.as_ref().unwrap().credentials {
-                        assert!(
-                            !credentials::has(host.id, CredentialKind::SudoPassword(record.id))
-                                .unwrap()
-                        );
-                    }
-                }
-            }
-            for name in ["hosts.json", "hosts.json.bak", "hosts.lock"] {
-                let path = directory.join(name);
-                if path.exists() {
-                    fs::remove_file(path).unwrap();
-                }
-            }
-            fs::remove_dir(&directory).unwrap();
-            assert!(
-                output.status.success(),
-                "isolated editor save failed: {} {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !crate::test_support::run_isolated(
+            "ui::host_form::tests::saved_current_password_tracks_actual_accounts_across_login_changes",
+        ) {
             return;
         }
         let _guard = crate::credentials::test_lock();
@@ -3107,7 +3144,7 @@ mod tests {
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("codex-hosts-auth-flow-")
+                .starts_with("codex-hosts-isolated-")
         );
         struct FixtureCredentials(Vec<HostProfile>);
         impl Drop for FixtureCredentials {
@@ -3312,6 +3349,15 @@ mod tests {
         let metadata = fs::read_to_string(directory.join("hosts.json")).unwrap();
         assert!(!metadata.contains("test token"));
         drop(cleanup);
+        for host in &HostStore::load().unwrap().hosts {
+            assert!(!credentials::has(host.id, CredentialKind::Password).unwrap());
+            assert!(!credentials::has(host.id, credentials::login_password_kind(host)).unwrap());
+            for record in &host.advanced.sudo.as_ref().unwrap().credentials {
+                assert!(
+                    !credentials::has(host.id, CredentialKind::SudoPassword(record.id)).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

@@ -127,9 +127,27 @@ pub(crate) fn apply_policy(profile: &BitwardenProfile) -> Result<Option<SessionK
     Ok(None)
 }
 
+/// Deletes ONLY the stored profile-wide slot and timestamp files without
+/// retiring in-flight invocation caches (used for normal single-use PerCall
+/// consumption so other hosts in the same authorized batch keep their scoped
+/// session).
+fn delete_stored_slot(profile_id: Uuid) -> Result<(), String> {
+    credentials::delete(profile_id, CredentialKind::BitwardenSession(profile_id))
+        .map_err(|error| error.to_string())?;
+    if let Ok(base) = crate::storage::data_directory() {
+        let dir = base.join("bitwarden").join(profile_id.to_string());
+        if dir.exists() {
+            remove_stamp(&dir, USED_FILE);
+            remove_stamp(&dir, SCOPE_FILE);
+        }
+    }
+    Ok(())
+}
+
 /// Takes the stored session key for one operation, if the policy still
 /// allows it. Under "every call" the key is handed over exactly once: the
-/// window stores it for the call that asked, and the call consumes it.
+/// window stores it for the call that asked, and the call consumes it without
+/// triggering global session-epoch retirement.
 pub(crate) fn load(profile: &BitwardenProfile) -> Result<Option<SessionKey>, String> {
     let dir = data_dir(profile.id)?;
     if !still_allowed(profile, &dir) {
@@ -137,7 +155,7 @@ pub(crate) fn load(profile: &BitwardenProfile) -> Result<Option<SessionKey>, Str
     }
     let key = read_key(profile.id)?;
     if profile.policy == ReauthPolicy::PerCall {
-        forget(profile.id)?;
+        delete_stored_slot(profile.id)?;
     }
     Ok(key)
 }
@@ -179,6 +197,52 @@ pub(crate) fn store(profile: &BitwardenProfile, key: &SessionKey) -> Result<(), 
     Ok(())
 }
 
+/// Keeps a freshly obtained key for one specific unlock request: under the
+/// Every-call policy the handoff is isolated to `(profile.id, request_id)` so
+/// a concurrent invocation on the same profile cannot claim it first; under
+/// persistent policies it is stored in the profile-wide slot as usual.
+pub(crate) fn store_for_request(
+    profile: &BitwardenProfile,
+    request_id: Uuid,
+    key: &SessionKey,
+) -> Result<(), String> {
+    if profile.policy == ReauthPolicy::PerCall {
+        credentials::store(
+            profile.id,
+            CredentialKind::BitwardenUnlockRequest(request_id),
+            key.expose(),
+        )
+        .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    store(profile, key)
+}
+
+/// Atomically consumes a request-bound Every-call handoff key stored for
+/// `(profile_id, request_id)`, deleting the one-use slot immediately.
+pub(crate) fn take_for_request(
+    profile_id: Uuid,
+    request_id: Uuid,
+) -> Result<Option<SessionKey>, String> {
+    let kind = CredentialKind::BitwardenUnlockRequest(request_id);
+    let stored = credentials::load(profile_id, kind).map_err(|error| error.to_string())?;
+    if stored.is_some() {
+        credentials::delete(profile_id, kind).map_err(|error| error.to_string())?;
+    }
+    Ok(stored
+        .filter(|key| !key.is_empty())
+        .map(|key| SessionKey::new(key.to_string())))
+}
+
+/// Cleans up an unconsumed request-bound Every-call handoff slot on
+/// cancellation, expiry, or profile mismatch.
+pub(crate) fn forget_for_request(profile_id: Uuid, request_id: Uuid) {
+    let _ = credentials::delete(
+        profile_id,
+        CredentialKind::BitwardenUnlockRequest(request_id),
+    );
+}
+
 /// Records that the key served a call, for the idle policy.
 pub(crate) fn touch(profile_id: Uuid) -> Result<(), String> {
     let dir = data_dir(profile_id)?;
@@ -189,13 +253,7 @@ pub(crate) fn touch(profile_id: Uuid) -> Result<(), String> {
 /// master password is entered again.
 pub(crate) fn forget(profile_id: Uuid) -> Result<(), String> {
     super::clear_cached_session(profile_id);
-    credentials::delete(profile_id, CredentialKind::BitwardenSession(profile_id))
-        .map_err(|error| error.to_string())?;
-    if let Ok(dir) = data_dir(profile_id) {
-        remove_stamp(&dir, USED_FILE);
-        remove_stamp(&dir, SCOPE_FILE);
-    }
-    Ok(())
+    delete_stored_slot(profile_id)
 }
 
 /// Removes and returns a key left behind by a window that did not exit
@@ -453,5 +511,38 @@ mod tests {
         let found = leftover_profile_in(&base);
         let _ = fs::remove_dir_all(&base);
         assert_eq!(found, Some(newer));
+    }
+
+    #[test]
+    fn per_call_request_handoff_is_isolated_to_request_uuid() {
+        let _guard = crate::credentials::test_lock();
+        let per_call = profile(ReauthPolicy::PerCall);
+        let req_a = Uuid::new_v4();
+        let req_b = Uuid::new_v4();
+        let key = SessionKey::new("isolated-per-call-key".into());
+        store_for_request(&per_call, req_a, &key).unwrap();
+        // Profile-wide load and another request UUID cannot claim req_a's handoff.
+        assert!(load(&per_call).unwrap().is_none());
+        assert!(take_for_request(per_call.id, req_b).unwrap().is_none());
+        let taken = take_for_request(per_call.id, req_a).unwrap();
+        assert_eq!(
+            taken.as_ref().map(SessionKey::expose),
+            Some("isolated-per-call-key")
+        );
+        // Consuming once removes the one-use slot.
+        assert!(take_for_request(per_call.id, req_a).unwrap().is_none());
+        cleanup(&per_call);
+
+        // Persistent policies still use the profile-wide slot via store_for_request.
+        let persistent = profile(ReauthPolicy::Permanent);
+        let req_c = Uuid::new_v4();
+        store_for_request(&persistent, req_c, &key).unwrap();
+        assert!(take_for_request(persistent.id, req_c).unwrap().is_none());
+        assert!(peek(&persistent).unwrap());
+        assert_eq!(
+            load(&persistent).unwrap().as_ref().map(SessionKey::expose),
+            Some("isolated-per-call-key")
+        );
+        cleanup(&persistent);
     }
 }

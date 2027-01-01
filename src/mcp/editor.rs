@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::editor_contract::{EditorCallback, validate_editor_prefill};
 use crate::ssh::RemoteFailure;
 use crate::tool::SCHEMA_VERSION;
 
@@ -76,13 +77,6 @@ pub(super) struct EditorResult {
     alias: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct Callback {
-    status: String,
-    #[serde(default)]
-    alias: Option<String>,
-}
-
 pub(super) async fn open_host_editor(
     params: OpenHostEditorParams,
 ) -> Result<EditorResult, RemoteFailure> {
@@ -91,6 +85,15 @@ pub(super) async fn open_host_editor(
             "EDITOR_ALIAS_REQUIRED",
             "open_host_editor needs the alias to create or edit.",
         ));
+    }
+    crate::tool::validate_alias(&params.alias)?;
+    if let Ok(store) = crate::storage::HostStore::load() {
+        validate_editor_prefill(
+            &store,
+            &params.alias,
+            params.jump_host.as_deref(),
+            params.observed_fingerprint.as_deref(),
+        )?;
     }
     let exe = super::supervisor::gui_executable()
         .map_err(|error| RemoteFailure::new("EDITOR_LAUNCH_FAILED", error.to_string()))?;
@@ -134,8 +137,24 @@ pub(super) async fn open_host_editor(
             ),
         )
     })?;
-    let callback: Callback = serde_json::from_slice(&bytes)
+    decode_callback(&bytes)
+}
+
+fn decode_callback(bytes: &[u8]) -> Result<EditorResult, RemoteFailure> {
+    let callback: EditorCallback = serde_json::from_slice(bytes)
         .map_err(|error| RemoteFailure::new("EDITOR_RESULT_INVALID", error.to_string()))?;
+    if callback.status == "error" {
+        let code = match callback.error_code.as_deref() {
+            Some("ALIAS_NOT_FOUND") => "ALIAS_NOT_FOUND",
+            Some("HOST_HIDDEN") => "HOST_HIDDEN",
+            _ => "EDITOR_RESULT_INVALID",
+        };
+        let message = callback
+            .error_message
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "The host editor rejected the requested parameters.".to_owned());
+        return Err(RemoteFailure::new(code, message));
+    }
     Ok(EditorResult {
         schema_version: SCHEMA_VERSION,
         status: callback.status,
@@ -311,5 +330,83 @@ mod tests {
                 "web"
             ]
         );
+    }
+
+    #[test]
+    fn jump_host_prefill_rejects_hidden_and_unserved_hops_without_disclosure() {
+        let mut store = crate::storage::HostStore::default();
+        store.bitwarden.enabled = false;
+        let visible = crate::model::HostProfile::new("visible-jump".into());
+        let mut hidden = crate::model::HostProfile::new("hidden-jump".into());
+        hidden.advanced.codex_hidden = true;
+        let mut unserved = crate::model::HostProfile::new("disabled-vault-jump".into());
+        unserved.vault = Some(crate::model::VaultHostRef {
+            item_id: unserved.id,
+            item_name: "disabled-vault-jump".into(),
+            revision_date: "1".into(),
+            provider: crate::model::VaultProvider::Bitwarden,
+            external_id: None,
+            metadata_complete: true,
+        });
+        store.hosts = vec![visible, hidden, unserved];
+
+        assert!(validate_editor_prefill(&store, "new-host", None, None).is_ok());
+        assert!(validate_editor_prefill(&store, "new-host", Some(""), None).is_ok());
+        assert!(validate_editor_prefill(&store, "new-host", Some("visible-jump"), None).is_ok());
+        assert!(
+            validate_editor_prefill(&store, "new-host", Some("hidden-jump"), Some("SHA256:obs"))
+                .is_ok()
+        );
+
+        let hidden_primary =
+            validate_editor_prefill(&store, "hidden-jump", None, None).unwrap_err();
+        assert_eq!(hidden_primary.code, "HOST_HIDDEN");
+
+        let hidden_err =
+            validate_editor_prefill(&store, "new-host", Some("hidden-jump"), None).unwrap_err();
+        let missing_err =
+            validate_editor_prefill(&store, "new-host", Some("missing-jump"), None).unwrap_err();
+        let unserved_err =
+            validate_editor_prefill(&store, "new-host", Some("disabled-vault-jump"), None)
+                .unwrap_err();
+        assert_eq!(hidden_err.code, "ALIAS_NOT_FOUND");
+        assert_eq!(missing_err.code, "ALIAS_NOT_FOUND");
+        assert_eq!(unserved_err.code, "ALIAS_NOT_FOUND");
+        assert_eq!(
+            hidden_err.message.as_ref(),
+            "No saved host is named hidden-jump."
+        );
+        assert_eq!(
+            missing_err.message.as_ref(),
+            "No saved host is named missing-jump."
+        );
+    }
+
+    #[test]
+    fn error_callback_translates_gui_jump_rejection_into_remote_failure() {
+        let err = decode_callback(
+            br#"{"status":"error","error_code":"ALIAS_NOT_FOUND","error_message":"No saved host is named missing-jump."}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ALIAS_NOT_FOUND");
+        assert_eq!(err.message.as_ref(), "No saved host is named missing-jump.");
+
+        let hidden = decode_callback(
+            br#"{"status":"error","error_code":"HOST_HIDDEN","error_message":"The host secret is hidden from Codex in its profile."}"#,
+        )
+        .unwrap_err();
+        assert_eq!(hidden.code, "HOST_HIDDEN");
+        assert_eq!(
+            hidden.message.as_ref(),
+            "The host secret is hidden from Codex in its profile."
+        );
+
+        let saved = decode_callback(br#"{"status":"saved","alias":"web-1"}"#).unwrap();
+        assert_eq!(saved.status, "saved");
+        assert_eq!(saved.alias.as_deref(), Some("web-1"));
+
+        let cancelled = decode_callback(br#"{"status":"cancelled"}"#).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert!(cancelled.alias.is_none());
     }
 }

@@ -265,7 +265,7 @@ impl HostsApp {
         let mut delete_batch = false;
         let mut export_batch = false;
         let mut transfer_batch = false;
-        let can_transfer = self.transfer_stores().len() > 1;
+        let can_transfer = !self.transfer_stores().is_empty();
         let previous_focus = ui
             .ctx()
             .data(|data| data.get_temp::<egui::Id>(egui::Id::new("hosts_previous_focus")));

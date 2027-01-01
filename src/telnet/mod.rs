@@ -8,7 +8,18 @@ use crate::credentials;
 use crate::model::{HostProfile, Protocol};
 use crate::ssh::{OperationLimits, RemoteFailure, RemoteResult, TOTAL_TIMEOUT_CODE};
 
+mod auth;
 pub(crate) mod device;
+#[cfg(test)]
+mod tests;
+
+use auth::{
+    LoginPrompts, active_line_matches, check_login_failure_completed,
+    check_login_failure_with_prompts, crlf_ga_line_matches, login_prompts, render_lines,
+    strip_echoed_request,
+};
+#[cfg(test)]
+use auth::{check_login_failure, matches_prompt_line, render_active_line};
 
 const IAC: u8 = 255;
 const DONT: u8 = 254;
@@ -16,6 +27,7 @@ const DO: u8 = 253;
 const WONT: u8 = 252;
 const WILL: u8 = 251;
 const SB: u8 = 250;
+const GA: u8 = 249;
 const SE: u8 = 240;
 const NAWS: u8 = 31;
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
@@ -46,15 +58,6 @@ impl Markers {
         }
     }
 }
-
-/// Text a login program prints when it rejects the credentials; `login`
-/// delays it by a few seconds, so it can arrive after the command was sent.
-const LOGIN_FAILURE_TEXTS: [&str; 4] = [
-    "login incorrect",
-    "authentication failed",
-    "access denied",
-    "% bad passwords",
-];
 
 /// After the password, `login` discards typed-ahead input, so the command is
 /// sent only once the server has gone quiet (or stayed silent) for this long.
@@ -93,7 +96,12 @@ async fn prepare(
             mut login,
             admission,
         } = crate::vault_hosts::admit(profile).await?;
-        crate::vault_hosts::keep_approved_target(profile, &host, limits.approved)?;
+        crate::vault_hosts::check_admitted_access(
+            profile,
+            &host,
+            limits.enforce_mcp_policy,
+            limits.approved,
+        )?;
         if host.protocol != Protocol::Telnet {
             return Err(RemoteFailure::new(
                 "PROFILE_INVALID",
@@ -112,19 +120,61 @@ async fn prepare(
             admission: Some(admission),
             password,
         })
-    } else {
-        let password =
-        credentials::load(profile.id, credentials::login_password_kind(profile))
+    } else if limits.enforce_mcp_policy {
+        let store = crate::storage::HostStore::load()
+            .map_err(|error| RemoteFailure::new("STORE_READ_FAILED", error.to_string()))?;
+        let current = store
+            .hosts
+            .iter()
+            .find(|candidate| candidate.id == profile.id)
+            .ok_or_else(|| {
+                RemoteFailure::new(
+                    "ALIAS_NOT_FOUND",
+                    format!(
+                        "The host {} was removed from the store before connection completed.",
+                        profile.alias
+                    ),
+                )
+            })?;
+        if current.is_vault_host() || current.protocol != Protocol::Telnet {
+            return Err(RemoteFailure::new(
+                "PROFILE_INVALID",
+                format!(
+                    "The host {} changed protocol or credential store during admission. Retry the call.",
+                    profile.alias
+                ),
+            ));
+        }
+        crate::vault_hosts::check_admitted_access(profile, current, true, limits.approved)?;
+        let password = credentials::load(current.id, credentials::login_password_kind(current))
             .map_err(|error| RemoteFailure::new("CREDENTIAL_READ_FAILED", error.to_string()))?
             .ok_or_else(|| {
                 RemoteFailure::new(
                     "CREDENTIAL_MISSING",
                     format!(
                         "No password is saved for {}; open_host_editor for this alias lets the user add one.",
-                        profile.alias
+                        current.alias
                     ),
                 )
             })?;
+        Ok(Login {
+            profile: std::borrow::Cow::Owned(current.clone()),
+            admission: None,
+            password,
+        })
+    } else {
+        let password =
+            credentials::load(profile.id, credentials::login_password_kind(profile))
+                .map_err(|error| RemoteFailure::new("CREDENTIAL_READ_FAILED", error.to_string()))?
+                .ok_or_else(|| {
+                    RemoteFailure::new(
+                        "CREDENTIAL_MISSING",
+                        format!(
+                            "No password is saved for {}; open_host_editor for this alias lets the user add one.",
+                            profile.alias
+                        ),
+                    )
+                })?;
         Ok(Login {
             profile: std::borrow::Cow::Borrowed(profile),
             admission: None,
@@ -195,33 +245,6 @@ async fn execute_async(
     })
 }
 
-const DEFAULT_LOGIN_PROMPTS: &[&str] = &["login:", "username:", "user:"];
-const DEFAULT_PASSWORD_PROMPTS: &[&str] = &["password:"];
-
-struct LoginPrompts {
-    login: Vec<String>,
-    password: Vec<String>,
-}
-
-/// Profile overrides replace the default prompt list; an empty override keeps
-/// the defaults so a half-filled form never makes a login impossible.
-fn login_prompts(profile: &HostProfile) -> LoginPrompts {
-    let custom = profile.advanced.telnet_prompts.as_ref();
-    let pick = |value: Option<&str>, defaults: &[&str]| -> Vec<String> {
-        match value.map(str::trim).filter(|value| !value.is_empty()) {
-            Some(value) => vec![value.to_owned()],
-            None => defaults.iter().map(|value| (*value).to_owned()).collect(),
-        }
-    };
-    LoginPrompts {
-        login: pick(custom.map(|c| c.login.as_str()), DEFAULT_LOGIN_PROMPTS),
-        password: pick(
-            custom.map(|c| c.password.as_str()),
-            DEFAULT_PASSWORD_PROMPTS,
-        ),
-    }
-}
-
 async fn authenticate(
     stream: &mut TcpStream,
     username: &str,
@@ -264,7 +287,7 @@ async fn run_session(
     let mut parser =
         authenticate(stream, username, password, prompts, TelnetParser::default()).await?;
     let mut transcript = Vec::new();
-    wait_for_shell(stream, &mut parser, &mut transcript).await?;
+    wait_for_shell(stream, &mut parser, &mut transcript, prompts).await?;
 
     let markers = Markers::new();
     let request = request_line(command, &markers);
@@ -279,6 +302,7 @@ async fn run_session(
         &mut transcript,
         request.trim_end(),
         &markers,
+        prompts,
     )
     .await?;
     Ok((
@@ -297,23 +321,69 @@ async fn read_until_output(
     transcript: &mut Vec<u8>,
     request: &str,
     markers: &Markers,
+    prompts: &LoginPrompts,
 ) -> Result<Option<i32>, RemoteFailure> {
     let request = request.to_ascii_lowercase();
     let begin = markers.begin.to_ascii_lowercase();
     let mut begin_seen = false;
+    let mut reprompt_deadline: Option<tokio::time::Instant> = None;
     // Only the unsearched tail (plus a marker's length of overlap) is scanned
     // per read, so a large output costs linear time.
     let mut end_search_from = 0;
     let mut end_at = None;
     let mut raw = [0_u8; 4096];
+    let check_pre_begin_auth = |transcript: &[u8],
+                                begin_seen: bool,
+                                include_partial_echo: bool|
+     -> Result<(), RemoteFailure> {
+        if !begin_seen {
+            let raw_text = String::from_utf8_lossy(transcript);
+            let lowercase = raw_text.to_ascii_lowercase();
+            let before_output = lowercase.find(&begin);
+            let rendered =
+                render_lines(raw_text[..before_output.unwrap_or(raw_text.len())].as_bytes());
+            let server_said = strip_echoed_request(&rendered, &request, include_partial_echo);
+            check_login_failure_with_prompts(server_said.as_bytes(), Some(prompts))?;
+        }
+        Ok(())
+    };
     loop {
-        let count = stream
-            .read(&mut raw)
-            .await
-            .map_err(|error| RemoteFailure::new("TELNET_READ_FAILED", error.to_string()))?;
+        if !begin_seen
+            && let Some(deadline) = reprompt_deadline
+            && tokio::time::Instant::now() >= deadline
+        {
+            check_pre_begin_auth(transcript, begin_seen, true)?;
+            reprompt_deadline = None;
+        }
+        let read_result = if !begin_seen && let Some(deadline) = reprompt_deadline {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => None,
+                res = stream.read(&mut raw) => Some(res),
+            }
+        } else {
+            Some(stream.read(&mut raw).await)
+        };
+        let Some(res) = read_result else {
+            check_pre_begin_auth(transcript, begin_seen, true)?;
+            reprompt_deadline = None;
+            continue;
+        };
+        let count = match res {
+            Ok(count) => count,
+            Err(error) => {
+                check_pre_begin_auth(transcript, begin_seen, false)?;
+                return Err(RemoteFailure::new("TELNET_READ_FAILED", error.to_string()));
+            }
+        };
         if count == 0 {
-            // The status is complete even if the server hung up right after it.
-            if let Some(status) = end_at.and_then(|at| end_status(transcript, at, markers, true)) {
+            check_pre_begin_auth(transcript, begin_seen, false)?;
+            // The status is complete even if the server hung up right after it,
+            // provided the begin marker was actually observed.
+            if begin_seen
+                && let Some(status) =
+                    end_at.and_then(|at| end_status(transcript, at, markers, true))
+            {
                 return Ok(status);
             }
             return Err(RemoteFailure::new(
@@ -328,23 +398,44 @@ async fn read_until_output(
                 .await
                 .map_err(|error| RemoteFailure::new("TELNET_WRITE_FAILED", error.to_string()))?;
         }
+        if parsed.data.is_empty() {
+            // Control-only Telnet traffic (e.g. IAC NOP) adds no display text
+            // and must not postpone re-prompt settlement.
+            continue;
+        }
         let remaining = MAX_CAPTURE_BYTES.saturating_sub(transcript.len());
         transcript.extend_from_slice(&parsed.data[..parsed.data.len().min(remaining)]);
-        if end_at.is_none() {
-            end_at = find_bytes(transcript, markers.end.as_bytes(), end_search_from);
-            end_search_from = transcript.len().saturating_sub(markers.end.len() - 1);
-        }
-        if let Some(status) = end_at.and_then(|at| end_status(transcript, at, markers, false)) {
-            return Ok(status);
-        }
         if !begin_seen {
-            let lowercase = String::from_utf8_lossy(transcript).to_ascii_lowercase();
-            let server_said = lowercase.replacen(&request, "", 1);
-            let before_output = server_said.find(&begin);
-            check_login_failure(
-                &server_said.as_bytes()[..before_output.unwrap_or(server_said.len())],
-            )?;
-            begin_seen = before_output.is_some();
+            let raw_text = String::from_utf8_lossy(transcript);
+            let lowercase = raw_text.to_ascii_lowercase();
+            let before_output = lowercase.find(&begin);
+            let rendered =
+                render_lines(raw_text[..before_output.unwrap_or(raw_text.len())].as_bytes());
+            let server_said = strip_echoed_request(&rendered, &request, true);
+            // Process pre-begin authentication evidence BEFORE accepting any
+            // end marker that arrived in the same chunk. Once `begin` marks the
+            // final boundary of the authentication prefix, evaluate the entire
+            // prefix (including an unterminated failure directly before `begin`).
+            if before_output.is_some() {
+                check_login_failure_with_prompts(server_said.as_bytes(), Some(prompts))?;
+                begin_seen = true;
+                reprompt_deadline = None;
+            } else {
+                check_login_failure_completed(server_said.as_bytes(), Some(prompts))?;
+                reprompt_deadline =
+                    check_login_failure_with_prompts(server_said.as_bytes(), Some(prompts))
+                        .is_err()
+                        .then(|| tokio::time::Instant::now() + PROMPT_SETTLE);
+            }
+        }
+        if begin_seen {
+            if end_at.is_none() {
+                end_at = find_bytes(transcript, markers.end.as_bytes(), end_search_from);
+                end_search_from = transcript.len().saturating_sub(markers.end.len() - 1);
+            }
+            if let Some(status) = end_at.and_then(|at| end_status(transcript, at, markers, false)) {
+                return Ok(status);
+            }
         }
         if transcript.len() >= MAX_CAPTURE_BYTES {
             return Err(RemoteFailure::new(
@@ -382,23 +473,6 @@ fn end_status(
             .ok()
             .and_then(|digits| digits.parse().ok()),
     )
-}
-
-fn check_login_failure(transcript: &[u8]) -> Result<(), RemoteFailure> {
-    let lowercase = String::from_utf8_lossy(transcript).to_ascii_lowercase();
-    if LOGIN_FAILURE_TEXTS
-        .iter()
-        .any(|text| lowercase.contains(text))
-        || lowercase
-            .lines()
-            .any(|line| matches!(line.trim(), "password:" | "username:" | "login:"))
-    {
-        return Err(RemoteFailure::new(
-            "AUTH_FAILED",
-            "The Telnet server rejected the user name or password.",
-        ));
-    }
-    Ok(())
 }
 
 /// One line when possible, so an interactive shell prints no prompt between
@@ -440,41 +514,65 @@ async fn wait_for_shell(
     stream: &mut TcpStream,
     parser: &mut TelnetParser,
     transcript: &mut Vec<u8>,
+    prompts: &LoginPrompts,
 ) -> Result<(), RemoteFailure> {
     let mut raw = [0_u8; 4096];
-    let mut received = false;
+    let mut deadline = tokio::time::Instant::now() + SHELL_SILENT_LIMIT;
     loop {
-        let wait = if received {
-            SHELL_SETTLE
-        } else {
-            SHELL_SILENT_LIMIT
+        if tokio::time::Instant::now() >= deadline {
+            check_login_failure_with_prompts(transcript, Some(prompts))?;
+            return Ok(());
+        }
+        let read_result = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => None,
+            res = stream.read(&mut raw) => Some(res),
         };
-        match tokio::time::timeout(wait, stream.read(&mut raw)).await {
-            Err(_) => return Ok(()),
-            Ok(Err(error)) => {
+        let Some(res) = read_result else {
+            check_login_failure_with_prompts(transcript, Some(prompts))?;
+            return Ok(());
+        };
+        match res {
+            Err(error) => {
+                check_login_failure_with_prompts(transcript, Some(prompts))?;
                 return Err(RemoteFailure::new("TELNET_READ_FAILED", error.to_string()));
             }
-            Ok(Ok(0)) => {
+            Ok(0) => {
+                check_login_failure_with_prompts(transcript, Some(prompts))?;
                 return Err(RemoteFailure::new(
                     "TELNET_CLOSED",
                     "The Telnet server closed the connection after the password.",
                 ));
             }
-            Ok(Ok(count)) => {
-                received = true;
+            Ok(count) => {
                 let parsed = parser.consume(&raw[..count]);
                 if !parsed.replies.is_empty() {
                     stream.write_all(&parsed.replies).await.map_err(|error| {
                         RemoteFailure::new("TELNET_WRITE_FAILED", error.to_string())
                     })?;
                 }
+                if parsed.data.is_empty() {
+                    continue;
+                }
                 let remaining = MAX_CAPTURE_BYTES.saturating_sub(transcript.len());
                 transcript.extend_from_slice(&parsed.data[..parsed.data.len().min(remaining)]);
-                check_login_failure(transcript)?;
+                check_login_failure_completed(transcript, Some(prompts))?;
+                if transcript.len() >= MAX_CAPTURE_BYTES {
+                    return Err(RemoteFailure::new(
+                        "OUTPUT_LIMIT",
+                        "Telnet output exceeded the one-megabyte safety limit.",
+                    ));
+                }
+                deadline = tokio::time::Instant::now() + SHELL_SETTLE;
             }
         }
     }
 }
+
+/// Quiet settling period required after a Telnet login/password prompt match
+/// (matching `SHELL_SETTLE`) so split banner lines (e.g. `Password:` followed
+/// by ` expires in 7 days\r\n`) never trigger premature credential writes.
+const PROMPT_SETTLE: Duration = Duration::from_millis(500);
 
 async fn read_until(
     stream: &mut TcpStream,
@@ -483,11 +581,34 @@ async fn read_until(
     needles: &[&str],
 ) -> Result<(), RemoteFailure> {
     let mut raw = [0_u8; 4096];
+    let mut settled_at: Option<tokio::time::Instant> = None;
     loop {
-        let count = stream
-            .read(&mut raw)
-            .await
-            .map_err(|error| RemoteFailure::new("TELNET_READ_FAILED", error.to_string()))?;
+        if let Some(deadline) = settled_at
+            && tokio::time::Instant::now() >= deadline
+        {
+            if active_line_matches(transcript, needles) {
+                return Ok(());
+            }
+            settled_at = None;
+        }
+        let read_result = if let Some(deadline) = settled_at {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => None,
+                res = stream.read(&mut raw) => Some(res),
+            }
+        } else {
+            Some(stream.read(&mut raw).await)
+        };
+        let Some(res) = read_result else {
+            if active_line_matches(transcript, needles) {
+                return Ok(());
+            }
+            settled_at = None;
+            continue;
+        };
+        let count =
+            res.map_err(|error| RemoteFailure::new("TELNET_READ_FAILED", error.to_string()))?;
         if count == 0 {
             return Err(RemoteFailure::new(
                 "TELNET_CLOSED",
@@ -501,27 +622,43 @@ async fn read_until(
                 .await
                 .map_err(|error| RemoteFailure::new("TELNET_WRITE_FAILED", error.to_string()))?;
         }
+        if parsed.data.is_empty() {
+            // Control-only Telnet traffic (e.g. IAC NOP) adds no display text
+            // and must not postpone settlement of an already matched prompt.
+            // Explicit `IAC GA` confirms readiness immediately.
+            if parsed.saw_ga
+                && (active_line_matches(transcript, needles)
+                    || crlf_ga_line_matches(transcript, needles))
+            {
+                return Ok(());
+            }
+            continue;
+        }
         let remaining = MAX_CAPTURE_BYTES.saturating_sub(transcript.len());
         transcript.extend_from_slice(&parsed.data[..parsed.data.len().min(remaining)]);
-        let lowercase = String::from_utf8_lossy(transcript).to_ascii_lowercase();
-        if needles
-            .iter()
-            .any(|needle| lowercase.contains(&needle.to_ascii_lowercase()))
-        {
-            return Ok(());
-        }
         if transcript.len() >= MAX_CAPTURE_BYTES {
             return Err(RemoteFailure::new(
                 "OUTPUT_LIMIT",
                 "Telnet output exceeded the one-megabyte safety limit.",
             ));
         }
+        if parsed.saw_ga
+            && (active_line_matches(transcript, needles)
+                || crlf_ga_line_matches(transcript, needles))
+        {
+            return Ok(());
+        }
+        settled_at = active_line_matches(transcript, needles)
+            .then(|| tokio::time::Instant::now() + PROMPT_SETTLE);
     }
 }
 
 #[derive(Default)]
 struct TelnetParser {
     state: ParserState,
+    /// True immediately after a data `CR` (`\r`) so RFC 854 `CR NUL` padding
+    /// is consumed cleanly even across TCP packet boundaries or IAC commands.
+    after_cr: bool,
     naws: Option<(u16, u16)>,
     naws_enabled: bool,
 }
@@ -539,12 +676,14 @@ enum ParserState {
 struct ParsedChunk {
     data: Vec<u8>,
     replies: Vec<u8>,
+    saw_ga: bool,
 }
 
 impl TelnetParser {
     fn device() -> Self {
         Self {
             state: ParserState::Data,
+            after_cr: false,
             naws: Some((2048, 512)),
             naws_enabled: false,
         }
@@ -553,15 +692,32 @@ impl TelnetParser {
     fn consume(&mut self, bytes: &[u8]) -> ParsedChunk {
         let mut data = Vec::with_capacity(bytes.len());
         let mut replies = Vec::new();
+        let mut saw_ga = false;
         for byte in bytes.iter().copied() {
             self.state = match self.state {
                 ParserState::Data if byte == IAC => ParserState::Command,
                 ParserState::Data => {
+                    if self.after_cr {
+                        self.after_cr = false;
+                        if byte == 0x00 {
+                            continue;
+                        }
+                    }
+                    saw_ga = false;
+                    if byte == b'\r' {
+                        self.after_cr = true;
+                    }
                     data.push(byte);
                     ParserState::Data
                 }
                 ParserState::Command if byte == IAC => {
+                    self.after_cr = false;
+                    saw_ga = false;
                     data.push(IAC);
+                    ParserState::Data
+                }
+                ParserState::Command if byte == GA => {
+                    saw_ga = true;
                     ParserState::Data
                 }
                 ParserState::Command if matches!(byte, DO | DONT | WILL | WONT) => {
@@ -607,7 +763,11 @@ impl TelnetParser {
                 ParserState::SubnegotiationCommand => ParserState::Subnegotiation,
             };
         }
-        ParsedChunk { data, replies }
+        ParsedChunk {
+            data,
+            replies,
+            saw_ga,
+        }
     }
 }
 
@@ -626,196 +786,5 @@ where
             .map_err(|_| RemoteFailure::new(code, message))?
     } else {
         future.await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn credential_reprompts_and_bad_passwords_are_login_failures() {
-        for response in [
-            "% Bad passwords",
-            "Password: ",
-            "\r\nUsername:\r\n",
-            "login:",
-        ] {
-            assert_eq!(
-                check_login_failure(response.as_bytes()).unwrap_err().code,
-                "AUTH_FAILED"
-            );
-        }
-        assert!(check_login_failure(b"Last login: yesterday\r\nRouter#").is_ok());
-    }
-
-    #[test]
-    fn login_failure_is_only_recognised_before_the_request_echo() {
-        let request = request_line("echo 'Access denied'", &Markers::new());
-        let echoed = format!("$ {request}");
-        let server_said =
-            echoed
-                .to_ascii_lowercase()
-                .replacen(&request.trim_end().to_ascii_lowercase(), "", 1);
-        assert!(check_login_failure(server_said.as_bytes()).is_ok());
-        let late = format!("{request}\r\nLogin incorrect\r\nlogin: ");
-        let server_said =
-            late.to_ascii_lowercase()
-                .replacen(&request.trim_end().to_ascii_lowercase(), "", 1);
-        assert!(check_login_failure(server_said.as_bytes()).is_err());
-        assert_eq!(
-            check_login_failure(b"\r\nLogin incorrect\r\nlogin: ")
-                .unwrap_err()
-                .code,
-            "AUTH_FAILED"
-        );
-    }
-
-    #[test]
-    fn output_is_taken_between_the_printed_markers_even_when_input_is_echoed() {
-        let markers = Markers::with_tag("t1");
-        let Markers {
-            begin,
-            end,
-            begin_source,
-            end_source,
-        } = &markers;
-        let echoed = format!(
-            "$ echo {begin_source}\r\nuname\r\necho {end_source}$?\r\n{begin}\r\nLinux\r\n{end}0\r\n$ "
-        );
-        assert_eq!(extract_output(&echoed, &markers), "Linux");
-        assert!(!echoed.contains(&format!("echo {begin}")));
-        let silent = format!("device> {begin}\r\nhi\r\n{end}0\r\ndevice> ");
-        assert_eq!(extract_output(&silent, &markers), "hi");
-        assert_eq!(
-            request_line("uname -s  ", &markers),
-            format!("echo {begin_source}; uname -s; echo {end_source}$?\r\n")
-        );
-        assert!(
-            request_line("sleep 1 &", &markers).starts_with(&format!("echo {begin_source}\r\n"))
-        );
-        assert!(request_line("ls;", &markers).contains("\r\nls;\r\n"));
-        assert!(request_line("a\nb", &markers).contains("\r\na\nb\r\n"));
-        assert!(request_line("uptime # note", &markers).contains("\r\nuptime # note\r\n"));
-    }
-
-    #[test]
-    fn markers_differ_per_call_so_output_cannot_end_the_capture() {
-        let first = Markers::new();
-        let second = Markers::new();
-        assert_ne!(first.end, second.end);
-        let transcript = format!(
-            "{}\r\nold log: {}0\r\nmore\r\n{}0\r\n",
-            first.begin, second.end, first.end
-        );
-        assert_eq!(
-            extract_output(&transcript, &first),
-            format!("old log: {}0\r\nmore", second.end)
-        );
-    }
-
-    #[test]
-    fn exit_status_is_read_only_once_its_line_is_complete() {
-        let markers = Markers::with_tag("t2");
-        let at = |text: &str| find_bytes(text.as_bytes(), markers.end.as_bytes(), 0).unwrap();
-        let partial = format!("x{}1", markers.end);
-        assert_eq!(
-            end_status(partial.as_bytes(), at(&partial), &markers, false),
-            None
-        );
-        assert_eq!(
-            end_status(partial.as_bytes(), at(&partial), &markers, true),
-            Some(Some(1))
-        );
-        let complete = format!("x{}127\r\n$ ", markers.end);
-        assert_eq!(
-            end_status(complete.as_bytes(), at(&complete), &markers, false),
-            Some(Some(127))
-        );
-        let no_status = format!("{}$?\r\n", markers.end);
-        assert_eq!(
-            end_status(no_status.as_bytes(), at(&no_status), &markers, false),
-            Some(None)
-        );
-    }
-
-    #[test]
-    fn end_marker_is_found_across_read_boundaries() {
-        let marker = b"__END__";
-        let first = b"output __EN";
-        let mut transcript = first.to_vec();
-        assert_eq!(find_bytes(&transcript, marker, 0), None);
-        let resume = transcript.len().saturating_sub(marker.len() - 1);
-        transcript.extend_from_slice(b"D__0\r\n");
-        assert_eq!(find_bytes(&transcript, marker, resume), Some(7));
-        assert_eq!(find_bytes(b"ab", marker, 5), None);
-    }
-
-    #[test]
-    fn profile_prompts_override_defaults_only_when_filled() {
-        let mut profile = HostProfile::default();
-        let defaults = login_prompts(&profile);
-        assert_eq!(defaults.login, ["login:", "username:", "user:"]);
-        assert_eq!(defaults.password, ["password:"]);
-        profile.advanced.telnet_prompts = Some(crate::model::TelnetPrompts {
-            login: " Username: ".into(),
-            password: String::new(),
-        });
-        let custom = login_prompts(&profile);
-        assert_eq!(custom.login, ["Username:"]);
-        assert_eq!(custom.password, ["password:"]);
-    }
-
-    #[test]
-    fn strips_telnet_negotiation_and_refuses_options() {
-        let mut parser = TelnetParser::default();
-        let parsed = parser.consume(&[b'h', b'i', IAC, WILL, 1, b'!']);
-        assert_eq!(parsed.data, b"hi!");
-        assert_eq!(parsed.replies, [IAC, DONT, 1]);
-    }
-
-    #[test]
-    fn parser_preserves_state_between_network_reads() {
-        let mut parser = TelnetParser::default();
-        assert!(parser.consume(&[IAC, DO]).data.is_empty());
-        assert_eq!(parser.consume(&[3]).replies, [IAC, WONT, 3]);
-    }
-
-    #[test]
-    fn telnet_negotiation_is_idempotent_across_packets_and_can_reenable_naws() {
-        let mut parser = TelnetParser::device();
-        let enable = parser.consume(&[IAC, DO, NAWS]).replies;
-        assert!(!enable.is_empty());
-        assert!(parser.consume(&[IAC, DO]).replies.is_empty());
-        assert!(parser.consume(&[NAWS, IAC, WONT, 1]).replies.is_empty());
-        assert_eq!(
-            parser.consume(&[IAC, DONT, NAWS]).replies,
-            [IAC, WONT, NAWS]
-        );
-        assert!(parser.consume(&[IAC, DONT, NAWS]).replies.is_empty());
-        assert_eq!(parser.consume(&[IAC, DO, NAWS]).replies, enable);
-        let mut plain = TelnetParser::default();
-        assert_eq!(plain.consume(&[IAC, DO, NAWS]).replies, [IAC, WONT, NAWS]);
-        assert!(
-            plain
-                .consume(&[IAC, DONT, NAWS, IAC, WONT, NAWS])
-                .replies
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn device_telnet_parser_negotiates_wide_naws_and_refuses_other_options() {
-        let mut parser = TelnetParser::device();
-        let naws = parser.consume(&[IAC, DO, NAWS]);
-        assert!(naws.data.is_empty());
-        assert_eq!(
-            naws.replies,
-            [
-                IAC, WILL, NAWS, IAC, SB, NAWS, 0x08, 0x00, 0x02, 0x00, IAC, SE
-            ]
-        );
-        let other = parser.consume(&[IAC, DO, 3]);
-        assert_eq!(other.replies, [IAC, WONT, 3]);
     }
 }

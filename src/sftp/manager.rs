@@ -65,6 +65,10 @@ pub(crate) struct TransferSnapshot {
     pub(crate) id: Uuid,
     #[serde(skip)]
     audit: super::TransferAudit,
+    #[serde(skip)]
+    chain_host_ids: Vec<Uuid>,
+    #[serde(skip)]
+    chain_host_aliases: Vec<String>,
     host_alias: String,
     direction: Direction,
     kind: TransferKind,
@@ -87,9 +91,31 @@ pub(crate) struct TransferSnapshot {
     sha256: Option<String>,
     duration_ms: u128,
     verified_host_keys: Vec<VerifiedHostKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
 }
 
 impl TransferSnapshot {
+    pub(crate) fn chain_host_ids(&self) -> &[Uuid] {
+        &self.chain_host_ids
+    }
+
+    pub(crate) fn chain_host_aliases(&self) -> &[String] {
+        &self.chain_host_aliases
+    }
+
+    pub(crate) fn host_alias(&self) -> &str {
+        &self.host_alias
+    }
+
+    pub(crate) fn verified_host_keys(&self) -> &[VerifiedHostKey] {
+        &self.verified_host_keys
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.state.is_active()
+    }
+
     fn audit_event(&self, event: &'static str, status: &str, error_code: Option<&str>) {
         crate::logging::record("sftp", event, || {
             let mut metrics = self.audit.metrics(true);
@@ -171,6 +197,7 @@ impl TransferSnapshot {
         self.state = match result {
             Ok(result) => {
                 self.verified_host_keys = result.verified_host_keys().to_vec();
+                self.warning = result.warning().map(str::to_owned);
                 match result {
                     TransferResult::File(file) => {
                         self.resolved_remote_path = Some(file.resolved_remote_path);
@@ -195,7 +222,20 @@ impl TransferSnapshot {
                 self.percent = Some(100.0);
                 TransferState::Completed
             }
-            Err(error) if error.code == "CANCELLED" => TransferState::Cancelled,
+            Err(error) if error.code == "CANCELLED" => {
+                if let Some(detail) = error
+                    .message
+                    .strip_prefix("The SFTP operation was cancelled.")
+                    .map(str::trim)
+                    .filter(|note| !note.is_empty())
+                {
+                    self.warning = Some(match self.warning.take() {
+                        Some(existing) => format!("{existing} {detail}"),
+                        None => detail.to_owned(),
+                    });
+                }
+                TransferState::Cancelled
+            }
             Err(error) => TransferState::Failed {
                 code: error.code,
                 message: error.message,
@@ -253,6 +293,7 @@ impl TransferManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn start<Fut>(
         &self,
         host_alias: String,
@@ -262,7 +303,29 @@ impl TransferManager {
     where
         Fut: Future<Output = Result<TransferResult, RemoteFailure>> + Send + 'static,
     {
+        let ct = CancellationToken::new();
+        self.start_with_hosts(host_alias, Vec::new(), Vec::new(), info, &ct, work)
+    }
+
+    pub(crate) fn start_with_hosts<Fut>(
+        &self,
+        host_alias: String,
+        chain_host_ids: Vec<Uuid>,
+        chain_host_aliases: Vec<String>,
+        info: TransferInfo,
+        request_ct: &CancellationToken,
+        work: impl FnOnce(TransferHandle) -> Fut,
+    ) -> Result<BackgroundTransferStarted, RemoteFailure>
+    where
+        Fut: Future<Output = Result<TransferResult, RemoteFailure>> + Send + 'static,
+    {
         let mut registry = lock(&self.registry);
+        if request_ct.is_cancelled() {
+            return Err(RemoteFailure::new(
+                "CANCELLED",
+                "The SFTP transfer request was cancelled before registration.",
+            ));
+        }
         if registry.active >= MAX_BACKGROUND_TRANSFERS {
             return Err(RemoteFailure::new(
                 "TRANSFER_LIMIT",
@@ -286,6 +349,8 @@ impl TransferManager {
         let (snapshot, _) = watch::channel(TransferSnapshot {
             id,
             audit: info.audit,
+            chain_host_ids,
+            chain_host_aliases,
             host_alias,
             direction: info.direction,
             kind: info.kind,
@@ -308,6 +373,7 @@ impl TransferManager {
             sha256: None,
             duration_ms: 0,
             verified_host_keys: Vec::new(),
+            warning: None,
         });
         let entry = Arc::new(Entry {
             id,
@@ -328,10 +394,14 @@ impl TransferManager {
             finished: false,
         };
         let task = work(TransferHandle(Arc::clone(&publication.entry)));
-        tokio::spawn(async move {
-            let result = task.await;
-            publication.finish(result);
-        });
+        let call_session = crate::bitwarden::detach_call_session();
+        tokio::spawn(crate::bitwarden::with_owned_call_session(
+            call_session,
+            async move {
+                let result = task.await;
+                publication.finish(result);
+            },
+        ));
         Ok(started)
     }
 
@@ -551,6 +621,7 @@ mod tests {
                     sha256: "012345".into(),
                     duration_ms: 1000,
                     verified_host_keys: Vec::new(),
+                    warning: None,
                 }))
             })
             .unwrap();
@@ -668,5 +739,32 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn round17_m14_pre_cancelled_request_never_registers_or_spawns_transfer() {
+        let manager = TransferManager::default();
+        let ct = CancellationToken::new();
+        ct.cancel();
+        let spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&spawned);
+        let err = manager
+            .start_with_hosts(
+                "fixture".into(),
+                vec![Uuid::new_v4()],
+                vec!["fixture".into()],
+                info(),
+                &ct,
+                move |handle| async move {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    until_cancelled(handle).await
+                },
+            )
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "CANCELLED");
+        assert!(manager.list(None).is_empty());
+        tokio::task::yield_now().await;
+        assert!(!spawned.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

@@ -72,6 +72,10 @@ pub struct OperationLimits {
     /// host whose item then moves its endpoint or login fails with
     /// `APPROVAL_TARGET_CHANGED` instead of connecting somewhere unapproved.
     pub approved: bool,
+    /// True for all MCP tool calls (including dedicated non-retained SFTP and
+    /// CLI-config transports) so vault admission always revalidates MCP
+    /// visibility and approval settings; false for direct GUI actions.
+    pub(crate) enforce_mcp_policy: bool,
 }
 
 pub const TOTAL_TIMEOUT_CODE: &str = "OPERATION_TIMEOUT";
@@ -448,13 +452,50 @@ struct PoolState {
     pending_connections: usize,
     blocked_reconnects: HashSet<(uuid::Uuid, SessionKey)>,
     batch_connections: HashSet<(uuid::Uuid, SessionKey)>,
+    /// Optional per-scope set of host IDs shared across the batch (jump hops or
+    /// repeated targets); unretained leaf targets not in this set can be
+    /// evicted immediately upon lease drop to keep pool slots free.
+    batch_shared_hosts: HashMap<uuid::Uuid, HashSet<uuid::Uuid>>,
+    /// Recently finished batch scopes, preventing late worker completions from
+    /// registering or inserting sessions against an already-cancelled scope.
+    finished_batch_scopes: std::collections::VecDeque<uuid::Uuid>,
+    global_revocation: u64,
+    host_revocations: HashMap<uuid::Uuid, u64>,
 }
 
 impl PoolState {
+    fn active_batch_keys(&self) -> HashSet<SessionKey> {
+        self.batch_connections
+            .iter()
+            .map(|(_, key)| key.clone())
+            .collect()
+    }
+
+    fn scope_finished(&self, scope: uuid::Uuid) -> bool {
+        self.finished_batch_scopes.contains(&scope)
+    }
+
+    fn mark_scope_finished(&mut self, scope: uuid::Uuid) {
+        if !self.finished_batch_scopes.contains(&scope) {
+            if self.finished_batch_scopes.len() >= 512 {
+                self.finished_batch_scopes.pop_front();
+            }
+            self.finished_batch_scopes.push_back(scope);
+        }
+    }
+
     /// Removes and returns the entries `include` selects that no call holds,
     /// freeing jump hops together with the children that held them.
     fn drain(&mut self, include: impl Fn(&PoolEntry) -> bool) -> Vec<Arc<PooledSession>> {
+        self.drain_counting_retained(include).0
+    }
+
+    fn drain_counting_retained(
+        &mut self,
+        include: impl Fn(&PoolEntry) -> bool,
+    ) -> (Vec<Arc<PooledSession>>, usize) {
         let mut taken: Vec<Arc<PooledSession>> = Vec::new();
+        let mut retained = 0;
         loop {
             let keys = self
                 .entries
@@ -463,12 +504,16 @@ impl PoolState {
                 .map(|(key, _)| key.clone())
                 .collect::<Vec<_>>();
             if keys.is_empty() {
-                break taken;
+                break (taken, retained);
             }
-            taken.extend(
-                keys.into_iter()
-                    .filter_map(|key| self.entries.remove(&key).map(|entry| entry.session)),
-            );
+            for key in keys {
+                if let Some(entry) = self.entries.remove(&key) {
+                    if entry.retention.is_some() {
+                        retained += 1;
+                    }
+                    taken.push(entry.session);
+                }
+            }
         }
     }
 }
@@ -481,6 +526,8 @@ struct SessionPool {
 
 struct ConnectionReservation {
     pool: Arc<SessionPool>,
+    global_revocation: u64,
+    host_revocations: Vec<(uuid::Uuid, u64)>,
 }
 
 impl Drop for ConnectionReservation {
@@ -497,12 +544,19 @@ impl SessionPool {
             .connection_locks
             .lock()
             .expect("SSH connection lock registry poisoned");
+        locks.retain(|_, weak| weak.strong_count() > 0);
         if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
             return lock;
         }
         let lock = Arc::new(AsyncMutex::new(()));
         locks.insert(key.clone(), Arc::downgrade(&lock));
         lock
+    }
+
+    fn prune_locks(&self) {
+        if let Ok(mut locks) = self.connection_locks.lock() {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
     }
 
     fn ready(
@@ -521,43 +575,63 @@ impl SessionPool {
                 "The shared SSH connection was lost; this batch will not reconnect automatically.",
             ));
         }
-        // The editor and MCP server can be different processes. Retire a
-        // superseded device login before it occupies another VTY.
+        if batch_scope.is_some_and(|scope| state.scope_finished(scope)) {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let active_batch_keys = state.active_batch_keys();
+        // Retire expired sessions (excluding active batch hops), superseded idle
+        // logins (including ordinary SSH profiles whose endpoint, user, or
+        // credential changed), and retained entries whose host policy no longer
+        // permits reuse.
         let obsolete = state.drain(|entry| {
             let old = &entry.session.key;
-            old.host_id == key.host_id
-                && (old.network_device
-                    || key.network_device
-                    || old.allow_legacy_ssh != key.allow_legacy_ssh)
+            let same_scope = old.host_id == key.host_id
                 && old.probe_scope == key.probe_scope
-                && old.tunnel_scope == key.tunnel_scope
-                && entry.retention.is_some()
-                && (old != key
-                    || entry.retention != retention
-                    || entry.idle_expired(Instant::now()))
+                && old.tunnel_scope == key.tunnel_scope;
+            (entry.idle_expired(now) && !active_batch_keys.contains(old))
+                || (same_scope
+                    && entry.retention.is_some()
+                    && (old != key || entry.retention != retention))
         });
         disconnect_sessions(obsolete);
-        let closed = state
-            .entries
-            .get(key)
-            .is_some_and(|entry| entry.session.handle.is_closed());
-        if closed {
-            state.entries.remove(key);
-            if let Some(scope) = batch_scope
-                && state.batch_connections.contains(&(scope, key.clone()))
-            {
-                state.blocked_reconnects.insert((scope, key.clone()));
-                return Err(RemoteFailure::new(
-                    "SSH_BATCH_RECONNECT_BLOCKED",
-                    "The shared SSH connection was lost; this batch will not reconnect automatically.",
-                ));
+        let closed_or_unusable = state.entries.get(key).is_some_and(|entry| {
+            entry.session.handle.is_closed()
+                || (entry.idle_expired(now)
+                    && !active_batch_keys.contains(key)
+                    && entry.free_after(&[]))
+                || (retention.is_none() && entry.retention.is_some())
+        });
+        if closed_or_unusable {
+            if let Some(entry) = state.entries.remove(key) {
+                let was_closed = entry.session.handle.is_closed();
+                let unleased = entry.free_after(&[]);
+                // Never disconnect an active leased session mid-command or mid-tunnel;
+                // once detached here, its last ChainLease will disconnect it cleanly.
+                if was_closed || unleased {
+                    disconnect_sessions(vec![entry.session]);
+                }
+                if was_closed
+                    && let Some(scope) = batch_scope
+                    && state.batch_connections.contains(&(scope, key.clone()))
+                {
+                    state.blocked_reconnects.insert((scope, key.clone()));
+                    return Err(RemoteFailure::new(
+                        "SSH_BATCH_RECONNECT_BLOCKED",
+                        "The shared SSH connection was lost; this batch will not reconnect automatically.",
+                    ));
+                }
             }
+            return Ok(None);
+        }
+        // Non-batch PerCall operations must never share or reuse a pooled session.
+        if retention.is_none() && batch_scope.is_none() {
             return Ok(None);
         }
         let Some(entry) = state.entries.get_mut(key) else {
             return Ok(None);
         };
-        entry.last_used = Instant::now();
+        entry.last_used = now;
         // The profile may have changed since the session was opened; the
         // current call's policy decides whether it stays after this call.
         entry.retention = retention;
@@ -570,14 +644,41 @@ impl SessionPool {
 
     fn begin_connection(
         self: &Arc<Self>,
+        chain_ids: &[uuid::Uuid],
     ) -> Result<(Vec<Arc<PooledSession>>, ConnectionReservation), RemoteFailure> {
         let now = Instant::now();
         let mut state = self.state.lock().map_err(|_| {
             RemoteFailure::new("SSH_POOL_FAILED", "The SSH connection pool lock failed.")
         })?;
-        let mut evicted = state.drain(|entry| entry.idle_expired(now));
+        let active_batch_keys = state.active_batch_keys();
+        let mut evicted = state.drain(|entry| {
+            entry.idle_expired(now) && !active_batch_keys.contains(&entry.session.key)
+        });
 
         while state.entries.len() + state.pending_connections >= DEFAULT_RETAINED_CONNECTIONS {
+            let oldest = state
+                .entries
+                .iter()
+                .filter(|(key, entry)| {
+                    entry.retention.is_none()
+                        && !active_batch_keys.contains(*key)
+                        && entry.free_after(&evicted)
+                })
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            if let Some(entry) = state.entries.remove(&oldest) {
+                evicted.push(entry.session);
+            }
+        }
+
+        // Only if the hard 32-slot ceiling would otherwise block a new
+        // connection, fall back to evicting the oldest free unretained entry
+        // (even if registered in an active batch) so large batches with many
+        // distinct shared hops stay bounded instead of returning POOL_FULL.
+        while state.entries.len() + state.pending_connections >= MAX_RETAINED_CONNECTIONS {
             let oldest = state
                 .entries
                 .iter()
@@ -601,11 +702,18 @@ impl SessionPool {
             ));
         }
         state.pending_connections += 1;
+        let global_revocation = state.global_revocation;
+        let host_revocations = chain_ids
+            .iter()
+            .map(|&id| (id, state.host_revocations.get(&id).copied().unwrap_or(0)))
+            .collect();
         drop(state);
         Ok((
             evicted,
             ConnectionReservation {
                 pool: Arc::clone(self),
+                global_revocation,
+                host_revocations,
             },
         ))
     }
@@ -614,19 +722,57 @@ impl SessionPool {
         &self,
         session: Result<Arc<PooledSession>, RemoteFailure>,
         retention: Option<Retention>,
+        batch_scope: Option<uuid::Uuid>,
+        poolable: bool,
+        reservation: &ConnectionReservation,
     ) -> Result<Arc<PooledSession>, RemoteFailure> {
         let mut state = self.state.lock().map_err(|_| {
             RemoteFailure::new("SSH_POOL_FAILED", "The SSH connection pool lock failed.")
         })?;
-        if let Ok(session) = &session {
-            state.entries.insert(
-                session.key.clone(),
-                PoolEntry {
-                    session: Arc::clone(session),
-                    last_used: Instant::now(),
-                    retention,
-                },
-            );
+        if poolable && let Ok(session) = &session {
+            let scope_finished = batch_scope.is_some_and(|scope| state.scope_finished(scope));
+            let mut ancestor_detached = false;
+            let mut ancestor = session.parent.as_deref();
+            while let Some(parent) = ancestor {
+                let still_pooled = state
+                    .entries
+                    .get(&parent.key)
+                    .is_some_and(|entry| std::ptr::eq(entry.session.as_ref(), parent));
+                if !still_pooled {
+                    ancestor_detached = true;
+                    break;
+                }
+                ancestor = parent.parent.as_deref();
+            }
+            let revoked = scope_finished
+                || ancestor_detached
+                || state.global_revocation != reservation.global_revocation
+                || reservation.host_revocations.iter().any(|&(id, epoch)| {
+                    state.host_revocations.get(&id).copied().unwrap_or(0) != epoch
+                });
+            if !revoked {
+                let keep_for_batch = batch_scope.is_some_and(|scope| {
+                    state
+                        .batch_shared_hosts
+                        .get(&scope)
+                        .is_none_or(|shared| shared.contains(&session.key.host_id))
+                });
+                if retention.is_some() || keep_for_batch {
+                    state.entries.insert(
+                        session.key.clone(),
+                        PoolEntry {
+                            session: Arc::clone(session),
+                            last_used: Instant::now(),
+                            retention,
+                        },
+                    );
+                    if let Some(scope) = batch_scope
+                        && keep_for_batch
+                    {
+                        state.batch_connections.insert((scope, session.key.clone()));
+                    }
+                }
+            }
         }
         session
     }
@@ -658,19 +804,18 @@ impl SessionPool {
         }
     }
 
-    fn block_reconnect(&self, scope: Option<uuid::Uuid>, key: &SessionKey) {
-        if let Some(scope) = scope
-            && let Ok(mut state) = self.state.lock()
-        {
-            state.blocked_reconnects.insert((scope, key.clone()));
+    fn start_batch_scope(&self, scope: uuid::Uuid, shared_hosts: HashSet<uuid::Uuid>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.batch_shared_hosts.insert(scope, shared_hosts);
         }
     }
 
-    fn record_batch_connection(&self, scope: Option<uuid::Uuid>, key: &SessionKey) {
+    fn block_reconnect(&self, scope: Option<uuid::Uuid>, key: &SessionKey) {
         if let Some(scope) = scope
             && let Ok(mut state) = self.state.lock()
+            && !state.scope_finished(scope)
         {
-            state.batch_connections.insert((scope, key.clone()));
+            state.blocked_reconnects.insert((scope, key.clone()));
         }
     }
 
@@ -682,6 +827,8 @@ impl SessionPool {
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
+        state.mark_scope_finished(scope);
+        state.batch_shared_hosts.remove(&scope);
         state
             .blocked_reconnects
             .retain(|(blocked_scope, _)| *blocked_scope != scope);
@@ -696,11 +843,18 @@ impl SessionPool {
             .retain(|(batch_scope, _)| *batch_scope != scope);
         let mut released = Vec::new();
         for key in keys {
+            let still_in_other_batch = state
+                .batch_connections
+                .iter()
+                .any(|(_, other_key)| other_key == &key);
             let unretained = state
                 .entries
                 .get(&key)
                 .is_some_and(|entry| entry.retention.is_none());
-            if unretained && let Some(entry) = state.entries.remove(&key) {
+            if !still_in_other_batch
+                && unretained
+                && let Some(entry) = state.entries.remove(&key)
+            {
                 released.push(entry.session);
             }
         }
@@ -710,17 +864,23 @@ impl SessionPool {
     /// Removes the sessions a finished call must not leave behind: those
     /// whose hop is not retained. Explicit, so a worker still holding a
     /// reference (an aborted task, an in-flight disconnect) cannot keep the
-    /// session available to the next call.
+    /// session available to the next call. Sessions owned by an active batch
+    /// scope stay pooled until that batch scope finishes.
     fn evict(&self, sessions: &[Arc<PooledSession>]) -> Vec<Arc<PooledSession>> {
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
         let mut released = Vec::new();
         for session in sessions {
-            let pooled = state
-                .entries
-                .get(&session.key)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.session, session));
+            let in_active_batch = state
+                .batch_connections
+                .iter()
+                .any(|(_, key)| key == &session.key);
+            let pooled = !in_active_batch
+                && state
+                    .entries
+                    .get(&session.key)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.session, session));
             if pooled && let Some(entry) = state.entries.remove(&session.key) {
                 released.push(entry.session);
             }
@@ -730,28 +890,48 @@ impl SessionPool {
 
     /// Idle sessions whose chain includes the host (every session when
     /// `host_id` is `None`), removed from the pool; sessions a call still uses
-    /// lose their retention instead and are counted.
+    /// are also detached from future lookup so another call cannot re-retain
+    /// them before the active call finishes.
     fn release(&self, host_id: Option<uuid::Uuid>) -> (Vec<Arc<PooledSession>>, usize) {
         let Ok(mut state) = self.state.lock() else {
             return (Vec::new(), 0);
         };
+        match host_id {
+            Some(id) => {
+                let entry = state.host_revocations.entry(id).or_insert(0);
+                *entry = entry.wrapping_add(1);
+            }
+            None => {
+                state.global_revocation = state.global_revocation.wrapping_add(1);
+            }
+        }
         let matches = |entry: &PoolEntry| {
             host_id.is_none_or(|host_id| entry.session.chain_ids.contains(&host_id))
         };
-        let idle = state.drain(matches);
+        let (idle, retained_idle) = state.drain_counting_retained(matches);
+        let active_keys = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| matches(entry))
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
         let mut in_use = 0;
-        for entry in state.entries.values_mut() {
-            if matches(entry) && entry.retention.take().is_some() {
+        for key in active_keys {
+            if let Some(entry) = state.entries.remove(&key)
+                && entry.retention.is_some()
+            {
                 in_use += 1;
             }
         }
-        (idle, in_use)
+        (idle, retained_idle + in_use)
     }
 
     fn invalidate_host(&self, host_id: uuid::Uuid) -> Vec<Arc<PooledSession>> {
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
+        let entry = state.host_revocations.entry(host_id).or_insert(0);
+        *entry = entry.wrapping_add(1);
         let keys = state
             .entries
             .iter()
@@ -767,7 +947,14 @@ impl SessionPool {
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
-        state.drain(|entry| entry.retention.is_none())
+        let active_batch_keys: HashSet<SessionKey> = state
+            .batch_connections
+            .iter()
+            .map(|(_, key)| key.clone())
+            .collect();
+        state.drain(|entry| {
+            entry.retention.is_none() && !active_batch_keys.contains(&entry.session.key)
+        })
     }
 
     fn idle_sessions(&self) -> Vec<Arc<PooledSession>> {
@@ -775,7 +962,10 @@ impl SessionPool {
             return Vec::new();
         };
         let now = Instant::now();
-        state.drain(|entry| entry.idle_expired(now))
+        let active_batch_keys = state.active_batch_keys();
+        state.drain(|entry| {
+            entry.idle_expired(now) && !active_batch_keys.contains(&entry.session.key)
+        })
     }
 }
 
@@ -820,6 +1010,7 @@ fn session_pool() -> &'static Arc<SessionPool> {
                         .disconnect(Disconnect::ByApplication, "idle timeout", "")
                         .await;
                 }
+                pool.prune_locks();
             }
         });
         pool
@@ -831,16 +1022,23 @@ fn hardware_auth_lock() -> &'static AsyncMutex<()> {
     LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
+/// Keeps Windows named-mutex ownership (`WaitForSingleObject` and
+/// `ReleaseMutex`) pinned to the exact same OS thread across async `.await`
+/// points and task cancellations.
 #[cfg(windows)]
-struct CrossProcessHardwareGuard(usize);
+struct CrossProcessHardwareGuard {
+    release: Option<std::sync::mpsc::SyncSender<()>>,
+    released: Option<std::sync::mpsc::Receiver<()>>,
+}
 
 #[cfg(windows)]
 impl Drop for CrossProcessHardwareGuard {
     fn drop(&mut self) {
-        let handle = self.0 as windows_sys::Win32::Foundation::HANDLE;
-        unsafe {
-            ReleaseMutex(handle);
-            CloseHandle(handle);
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+        if let Some(released) = self.released.take() {
+            let _ = released.recv_timeout(Duration::from_secs(2));
         }
     }
 }
@@ -863,40 +1061,83 @@ async fn acquire_cross_process_hardware_lock() -> Result<CrossProcessHardwareGua
     }
     let abandoned = Arc::new(AtomicBool::new(false));
     let _interest = Interest(Arc::clone(&abandoned));
-    tokio::task::spawn_blocking(move || {
-        let name = "Local\\codex-hosts-hardware-auth-v1\0"
-            .encode_utf16()
-            .collect::<Vec<_>>();
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() {
-            return Err(RemoteFailure::new(
-                "HARDWARE_AUTH_LOCK_FAILED",
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
-        loop {
-            let wait = unsafe { WaitForSingleObject(handle, HARDWARE_LOCK_WAIT_SLICE_MS) };
-            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
-                return Ok(CrossProcessHardwareGuard(handle as usize));
+    type ReadyPayload = (
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+    let (ready_tx, ready_rx) =
+        tokio::sync::oneshot::channel::<Result<ReadyPayload, RemoteFailure>>();
+    std::thread::Builder::new()
+        .name("codex-hosts-hw-lock".to_owned())
+        .spawn(move || {
+            let mutex_name = crate::storage::sandbox_mutex_name("codex-hosts-hardware-auth-v1");
+            let name = mutex_name
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>();
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                let _ = ready_tx.send(Err(RemoteFailure::new(
+                    "HARDWARE_AUTH_LOCK_FAILED",
+                    std::io::Error::last_os_error().to_string(),
+                )));
+                return;
             }
-            if wait == WAIT_TIMEOUT && !abandoned.load(Ordering::Acquire) {
-                continue;
+            loop {
+                let wait = unsafe { WaitForSingleObject(handle, HARDWARE_LOCK_WAIT_SLICE_MS) };
+                if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                    if abandoned.load(Ordering::Acquire) {
+                        unsafe {
+                            ReleaseMutex(handle);
+                            CloseHandle(handle);
+                        }
+                        return;
+                    }
+                    let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    let (released_tx, released_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                    if ready_tx.send(Ok((release_tx, released_rx))).is_ok() {
+                        // Wait until CrossProcessHardwareGuard drops (or ready_rx
+                        // drops on cancellation), then release on this same OS thread.
+                        let _ = release_rx.recv();
+                    }
+                    unsafe {
+                        ReleaseMutex(handle);
+                        CloseHandle(handle);
+                    }
+                    let _ = released_tx.send(());
+                    return;
+                }
+                if wait == WAIT_TIMEOUT && !abandoned.load(Ordering::Acquire) {
+                    continue;
+                }
+                unsafe {
+                    CloseHandle(handle);
+                }
+                let _ = ready_tx.send(Err(RemoteFailure::new(
+                    "HARDWARE_AUTH_LOCK_FAILED",
+                    if wait == WAIT_TIMEOUT {
+                        "The caller stopped waiting for the hardware-authentication lock."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Windows hardware-authentication lock wait failed with code {wait}."
+                        )
+                    },
+                )));
+                return;
             }
-            unsafe {
-                CloseHandle(handle);
-            }
-            return Err(RemoteFailure::new(
-                "HARDWARE_AUTH_LOCK_FAILED",
-                if wait == WAIT_TIMEOUT {
-                    "The caller stopped waiting for the hardware-authentication lock.".to_owned()
-                } else {
-                    format!("Windows hardware-authentication lock wait failed with code {wait}.")
-                },
-            ));
-        }
+        })
+        .map_err(|error| RemoteFailure::new("HARDWARE_AUTH_LOCK_FAILED", error.to_string()))?;
+    let (release, released) = ready_rx.await.map_err(|_| {
+        RemoteFailure::new(
+            "HARDWARE_AUTH_LOCK_FAILED",
+            "The hardware-authentication lock thread exited unexpectedly.",
+        )
+    })??;
+    Ok(CrossProcessHardwareGuard {
+        release: Some(release),
+        released: Some(released),
     })
-    .await
-    .map_err(|error| RemoteFailure::new("HARDWARE_AUTH_LOCK_FAILED", error.to_string()))?
 }
 
 #[cfg(not(windows))]
@@ -917,8 +1158,14 @@ pub fn invalidate_profile(host_id: uuid::Uuid) {
     }
 }
 
+pub fn start_batch_scope(scope: uuid::Uuid, shared_hosts: HashSet<uuid::Uuid>) {
+    session_pool().start_batch_scope(scope, shared_hosts);
+}
+
 pub fn finish_batch_scope(scope: uuid::Uuid) {
-    disconnect_sessions(session_pool().finish_batch_scope(scope));
+    let pool = session_pool();
+    disconnect_sessions(pool.finish_batch_scope(scope));
+    pool.prune_locks();
 }
 
 fn host_may_require_interaction(host: &HostProfile) -> bool {
@@ -1048,8 +1295,9 @@ pub(crate) fn disconnect_all() -> usize {
 /// retention instead and closes when that call ends, so an explicit
 /// disconnect never cuts a running command.
 pub(crate) fn disconnect_host(host_id: Option<uuid::Uuid>) -> usize {
-    let (idle, in_use) = session_pool().release(host_id);
-    disconnect_sessions(idle) + in_use + crate::telnet::device::disconnect(host_id)
+    let (idle, retained_count) = session_pool().release(host_id);
+    disconnect_sessions(idle);
+    retained_count + crate::telnet::device::disconnect(host_id)
 }
 
 fn disconnect_sessions(sessions: Vec<Arc<PooledSession>>) -> usize {
@@ -1203,12 +1451,13 @@ async fn execute_operation_async(
                     cli::query(target.handle.as_ref(), command, &capture_budget).await
                 }
                 Command::Sudo(launch) => {
+                    let effective_profile = sessions.target_profile.as_ref().unwrap_or(profile);
                     run_sudo_with(
                         target.handle.as_ref(),
                         launch,
                         &capture_budget,
                         ProfilePasswords {
-                            profile,
+                            profile: effective_profile,
                             method: PrivilegeMethod::Sudo,
                             vault_password: sessions.target_vault_password.as_ref(),
                         },
@@ -1216,12 +1465,13 @@ async fn execute_operation_async(
                     .await
                 }
                 Command::Su(launch) => {
+                    let effective_profile = sessions.target_profile.as_ref().unwrap_or(profile);
                     run_sudo_with(
                         target.handle.as_ref(),
                         launch,
                         &capture_budget,
                         ProfilePasswords {
-                            profile,
+                            profile: effective_profile,
                             method: PrivilegeMethod::Su,
                             vault_password: sessions.target_vault_password.as_ref(),
                         },
@@ -1276,7 +1526,10 @@ async fn execute_operation_async(
         output_truncated: command_result.output_truncated,
         sudo_user,
         su_user,
-        host_fingerprint: profile.host_fingerprint.clone(),
+        host_fingerprint: verified_host_keys
+            .last()
+            .map(|item| item.fingerprint.clone())
+            .or_else(|| profile.host_fingerprint.clone()),
         host_key_algorithm: verified_host_keys.last().map(|item| item.algorithm.clone()),
         auth_key_fingerprint: auth_key_fingerprints.last().cloned().flatten(),
         verified_host_keys,
@@ -1383,7 +1636,10 @@ async fn execute_many_async(
         status,
         alias: profile.alias.clone(),
         results,
-        host_fingerprint: profile.host_fingerprint.clone(),
+        host_fingerprint: verified_host_keys
+            .last()
+            .map(|item| item.fingerprint.clone())
+            .or_else(|| profile.host_fingerprint.clone()),
         host_key_algorithm: verified_host_keys.last().map(|item| item.algorithm.clone()),
         auth_key_fingerprint: auth_key_fingerprints.last().cloned().flatten(),
         verified_host_keys,
@@ -1408,6 +1664,9 @@ struct ChainLease {
     /// under "every call" would ask for the master password a second time).
     /// Lives only as long as the lease, never in the pool.
     target_vault_password: Option<zeroize::Zeroizing<String>>,
+    /// The freshly admitted target profile returned by `connect_chain` so
+    /// post-connect sudo/su checks observe any revoked permissions.
+    target_profile: Option<HostProfile>,
 }
 
 impl ChainLease {
@@ -1420,21 +1679,43 @@ impl Drop for ChainLease {
     fn drop(&mut self) {
         let pool = session_pool();
         pool.touch(self.hops.iter().map(|(session, _)| session));
-        if self.batch_scope.is_some() {
-            return;
+        let mut dropped = if self.batch_scope.is_some() {
+            Vec::new()
+        } else {
+            let released = self
+                .hops
+                .iter()
+                .filter(|(_, retention)| retention.is_none())
+                .map(|(session, _)| Arc::clone(session))
+                .collect::<Vec<_>>();
+            pool.evict(&released)
+        };
+        // Drain in reverse (target before jump) and atomically detect detached
+        // sessions whose last Arc just dropped (no TOCTOU race, and zero refs
+        // remain held by this lease before `take_unretained` runs).
+        let mut handles_to_disconnect = Vec::new();
+        for (session, _) in self.hops.drain(..).rev() {
+            let mut current = session;
+            while let Some(mut inner) = Arc::into_inner(current) {
+                let next = inner.parent.take();
+                handles_to_disconnect.push(inner.handle);
+                match next {
+                    Some(parent) => current = parent,
+                    None => break,
+                }
+            }
         }
-        let released = self
-            .hops
-            .iter()
-            .filter(|(_, retention)| retention.is_none())
-            .map(|(session, _)| Arc::clone(session))
-            .collect::<Vec<_>>();
-        let mut dropped = pool.evict(&released);
-        // Drop this lease's references before reaping sessions whose retention
-        // was revoked by `disconnect` while the call or tunnel was active.
-        self.hops.clear();
-        dropped.extend(pool.take_unretained());
+        if self.batch_scope.is_none() {
+            dropped.extend(pool.take_unretained());
+        }
         disconnect_sessions(dropped);
+        for handle in handles_to_disconnect {
+            ssh_runtime().spawn(async move {
+                let _ = handle
+                    .disconnect(Disconnect::ByApplication, "session released", "")
+                    .await;
+            });
+        }
     }
 }
 
@@ -1454,7 +1735,14 @@ impl ConnectedChain {
     pub(crate) async fn close_device_terminal(&self) -> Result<(), RemoteFailure> {
         let mut slot = self.target.terminal.lock().await;
         if let Some(shell) = slot.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), shell.close()).await;
+            tokio::time::timeout(Duration::from_secs(1), shell.close())
+                .await
+                .map_err(|_| {
+                    RemoteFailure::new(
+                        "CLI_CLOSE_FAILED",
+                        "Timed out closing the previous device terminal.",
+                    )
+                })??;
         }
         Ok(())
     }
@@ -1522,28 +1810,25 @@ async fn connect_chain(
         batch_scope: limits.batch_scope,
         reused_target: false,
         target_vault_password: None,
+        target_profile: None,
     };
+    let mut admitted_chain: Vec<HostProfile> = Vec::with_capacity(chain.len());
     let mut verified_host_keys = Vec::with_capacity(chain.len());
     let mut auth_key_fingerprints = Vec::with_capacity(chain.len());
     let tunnel_scope = limits.keepalive.then(uuid::Uuid::new_v4);
 
     for (index, host) in chain.iter().enumerate() {
-        let retention = if limits.retain_sessions {
-            chain_retention(chain[..=index].iter().copied())
-        } else {
-            None
-        };
         let parent = sessions.last().cloned();
         let hop_audit = crate::logging::Span::new("ssh", "connect_hop", Some(&host.alias));
         let mut timings = HopTimings::default();
-        let outcome = pooled_connection(
+        let outcome = Box::pin(pooled_connection(
             host,
+            &admitted_chain,
             parent.as_ref(),
             limits,
-            retention,
             tunnel_scope,
             &mut timings,
-        )
+        ))
         .await;
         reused += usize::from(timings.pool_reused);
         hop_audit.finish(&outcome, || {
@@ -1554,7 +1839,12 @@ async fn connect_chain(
                 "legacy_ssh_fallback": timings.legacy_ssh_fallback,
             })
         });
-        let (session, vault_password) = match outcome {
+        let ConnectedHop {
+            session,
+            vault_password,
+            profile: admitted_host,
+            retention,
+        } = match outcome {
             Ok(connected) => connected,
             Err(mut error) => {
                 if let Some(details) = &mut error.legacy_ssh_needed {
@@ -1566,8 +1856,12 @@ async fn connect_chain(
             }
         };
         sessions.target_vault_password = vault_password;
+        sessions.target_profile = Some(admitted_host.clone());
         sessions.reused_target = timings.pool_reused;
-        verified_host_keys.push(session.verified_host_key.clone());
+        let mut verified = session.verified_host_key.clone();
+        verified.alias = admitted_host.alias.clone();
+        admitted_chain.push(admitted_host);
+        verified_host_keys.push(verified);
         auth_key_fingerprints.push(session.auth_key_fingerprint.clone());
         sessions.hops.push((session, retention));
     }
@@ -1576,28 +1870,118 @@ async fn connect_chain(
     outcome
 }
 
-async fn pooled_connection(
+struct ConnectedHop {
+    session: Arc<PooledSession>,
+    vault_password: Option<zeroize::Zeroizing<String>>,
+    profile: HostProfile,
+    retention: Option<Retention>,
+}
+
+struct AdmittedHop {
+    profile: HostProfile,
+    admission: Option<vault_hosts::Admission>,
+    vault_login: Option<vault_hosts::VaultLogin>,
+    vault_password: Option<zeroize::Zeroizing<String>>,
+    retention: Option<Retention>,
+    key: SessionKey,
+}
+
+fn same_hop_transport_config(a: &HostProfile, b: &HostProfile) -> bool {
+    a.protocol == b.protocol
+        && a.address.trim().eq_ignore_ascii_case(b.address.trim())
+        && a.port == b.port
+        && a.username.trim() == b.username.trim()
+        && a.ssh_auth == b.ssh_auth
+        && a.private_key_path.trim() == b.private_key_path.trim()
+        && a.agent_key_fingerprint.trim() == b.agent_key_fingerprint.trim()
+        && a.host_fingerprint == b.host_fingerprint
+        && a.host_key_algorithm == b.host_key_algorithm
+        && a.login_password_id == b.login_password_id
+        && crate::model::same_vault_ref(a.vault.as_ref(), b.vault.as_ref())
+        && a.advanced.allow_legacy_ssh == b.advanced.allow_legacy_ssh
+        && a.advanced.network_device == b.advanced.network_device
+        && a.auth_persistence == b.auth_persistence
+}
+
+fn validate_upstream_hops(
+    store: &crate::storage::HostStore,
+    admitted_prefix: &[HostProfile],
+    limits: OperationLimits,
+) -> Result<(), RemoteFailure> {
+    for upstream in admitted_prefix {
+        let current = store
+            .hosts
+            .iter()
+            .find(|candidate| candidate.id == upstream.id)
+            .ok_or_else(|| {
+                RemoteFailure::new(
+                    "ALIAS_NOT_FOUND",
+                    format!(
+                        "The jump host {} was removed from the store before connection completed.",
+                        upstream.alias
+                    ),
+                )
+            })?;
+        if !store.serves(current) {
+            let (code, name) = match current.vault_provider() {
+                Some(crate::model::VaultProvider::OnePassword) => {
+                    ("ONEPASSWORD_DISABLED", "1Password")
+                }
+                _ => ("BITWARDEN_DISABLED", "Bitwarden"),
+            };
+            return Err(RemoteFailure::new(
+                code,
+                format!("{name} was disabled in host settings before connection completed."),
+            ));
+        }
+        if current.is_vault_host() != upstream.is_vault_host() {
+            return Err(RemoteFailure::new(
+                "PROFILE_INVALID",
+                format!(
+                    "The jump host {} changed credential store during admission. Retry the call.",
+                    upstream.alias
+                ),
+            ));
+        }
+        vault_hosts::check_admitted_access(upstream, current, true, limits.approved)?;
+        if !same_hop_transport_config(upstream, current) {
+            return Err(RemoteFailure::new(
+                "HOST_CHANGED",
+                format!(
+                    "The jump host {} changed while waiting for a connection. Retry the call.",
+                    upstream.alias
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn admit_hop(
     host: &HostProfile,
+    admitted_prefix: &[HostProfile],
     parent: Option<&Arc<PooledSession>>,
     limits: OperationLimits,
-    retention: Option<Retention>,
     tunnel_scope: Option<uuid::Uuid>,
-    timings: &mut HopTimings,
-) -> Result<(Arc<PooledSession>, Option<zeroize::Zeroizing<String>>), RemoteFailure> {
-    // A vault-backed host is admitted before the pool is consulted: the item
-    // is read afresh (synced per the configured window), so the key and the
-    // connection use the endpoint and account the vault holds now, and a
-    // retained session is only reused while the vault is still unlocked and
-    // the item unchanged.
+) -> Result<Box<AdmittedHop>, RemoteFailure> {
     let mut admission = None;
     let mut vault_login = None;
     let mut vault_password = None;
-    let refreshed;
-    let host: &HostProfile = if host.is_vault_host() {
+    let profile = if host.is_vault_host() {
         let admitted = vault_hosts::admit(host).await?;
-        vault_hosts::keep_approved_target(host, &admitted.host, limits.approved)?;
+        vault_hosts::check_admitted_access(
+            host,
+            &admitted.host,
+            limits.enforce_mcp_policy,
+            limits.approved,
+        )?;
+        if limits.enforce_mcp_policy && !admitted_prefix.is_empty() {
+            let store = crate::storage::HostStore::load()
+                .map_err(|error| RemoteFailure::new("STORE_READ_FAILED", error.to_string()))?;
+            validate_upstream_hops(&store, admitted_prefix, limits)?;
+        }
         admission = Some(admitted.admission);
-        refreshed = admitted.host;
+        let refreshed = admitted.host;
         let login = admitted.login;
         // Handed to sudo/su only for the account the call was made for; an
         // item whose username moved meanwhile goes back to the vault check.
@@ -1605,54 +1989,270 @@ async fn pooled_connection(
             vault_password = login.password().cloned();
         }
         vault_login = Some(login);
-        &refreshed
+        refreshed
+    } else if limits.enforce_mcp_policy {
+        let store = crate::storage::HostStore::load()
+            .map_err(|error| RemoteFailure::new("STORE_READ_FAILED", error.to_string()))?;
+        validate_upstream_hops(&store, admitted_prefix, limits)?;
+        let current = store
+            .hosts
+            .iter()
+            .find(|candidate| candidate.id == host.id)
+            .ok_or_else(|| {
+                RemoteFailure::new(
+                    "ALIAS_NOT_FOUND",
+                    format!(
+                        "The host {} was removed from the store before connection completed.",
+                        host.alias
+                    ),
+                )
+            })?;
+        if current.is_vault_host() {
+            return Err(RemoteFailure::new(
+                "PROFILE_INVALID",
+                format!(
+                    "The host {} moved to a password manager during admission. Retry the call.",
+                    host.alias
+                ),
+            ));
+        }
+        vault_hosts::check_admitted_access(host, current, true, limits.approved)?;
+        current.clone()
     } else {
-        host
+        host.clone()
     };
-    let mut key = SessionKey::new(host, parent.map(|session| &session.key), admission.as_ref());
+    let retention = if limits.retain_sessions {
+        chain_retention(admitted_prefix.iter().chain(std::iter::once(&profile)))
+    } else {
+        None
+    };
+    let mut key = SessionKey::new(
+        &profile,
+        parent.map(|session| &session.key),
+        admission.as_ref(),
+    );
     // A per-call tunnel holds its chain beyond the originating call. Isolate
     // those hops so another call can neither reuse nor release their sessions.
     key.tunnel_scope = tunnel_scope.filter(|_| retention.is_none());
-    let connection_lock = if key.tunnel_scope.is_none() {
-        if let Some(session) = session_pool().ready(&key, limits.batch_scope, retention)? {
-            timings.pool_reused = true;
-            return Ok((session, vault_password));
+    Ok(Box::new(AdmittedHop {
+        profile,
+        admission,
+        vault_login,
+        vault_password,
+        retention,
+        key,
+    }))
+}
+
+enum RevalidationOutcome {
+    Valid,
+    ReAdmit(Box<HostProfile>),
+}
+
+/// Re-checks local store policy, upstream jump hops, trust pins, and vault
+/// mirror endpoints after awaiting `connection_lock` without triggering a
+/// second vault unlock prompt unless the vault endpoint or revision changed.
+fn revalidate_hop_after_wait(
+    shown: &HostProfile,
+    hop: &mut AdmittedHop,
+    admitted_prefix: &[HostProfile],
+    parent: Option<&Arc<PooledSession>>,
+    limits: OperationLimits,
+    tunnel_scope: Option<uuid::Uuid>,
+) -> Result<RevalidationOutcome, RemoteFailure> {
+    let store = crate::storage::HostStore::load()
+        .map_err(|error| RemoteFailure::new("STORE_READ_FAILED", error.to_string()))?;
+    validate_upstream_hops(&store, admitted_prefix, limits)?;
+    let current = store
+        .hosts
+        .iter()
+        .find(|candidate| candidate.id == shown.id)
+        .ok_or_else(|| {
+            RemoteFailure::new(
+                "ALIAS_NOT_FOUND",
+                format!(
+                    "The host {} was removed from the store before connection completed.",
+                    shown.alias
+                ),
+            )
+        })?;
+    if !store.serves(current) {
+        let (code, name) = match current.vault_provider() {
+            Some(crate::model::VaultProvider::OnePassword) => ("ONEPASSWORD_DISABLED", "1Password"),
+            _ => ("BITWARDEN_DISABLED", "Bitwarden"),
+        };
+        return Err(RemoteFailure::new(
+            code,
+            format!("{name} was disabled in host settings before connection completed."),
+        ));
+    }
+    if current.is_vault_host() != shown.is_vault_host() {
+        return Err(RemoteFailure::new(
+            "PROFILE_INVALID",
+            format!(
+                "The host {} changed credential store during admission. Retry the call.",
+                shown.alias
+            ),
+        ));
+    }
+    vault_hosts::check_admitted_access(shown, current, true, limits.approved)?;
+    if shown.is_vault_host() {
+        let vault_target_changed = current.protocol != hop.profile.protocol
+            || !current
+                .address
+                .trim()
+                .eq_ignore_ascii_case(hop.profile.address.trim())
+            || current.port != hop.profile.port
+            || current.username.trim() != hop.profile.username.trim()
+            || !crate::model::same_vault_ref(current.vault.as_ref(), hop.profile.vault.as_ref());
+        if vault_target_changed {
+            return Ok(RevalidationOutcome::ReAdmit(Box::new(current.clone())));
         }
-        Some(session_pool().connection_lock(&key))
+    }
+    hop.profile = current.clone();
+    hop.retention = if limits.retain_sessions {
+        chain_retention(admitted_prefix.iter().chain(std::iter::once(&hop.profile)))
     } else {
         None
     };
-    let _guard = if let Some(lock) = &connection_lock {
-        let guard = lock.lock().await;
-        if let Some(session) = session_pool().ready(&key, limits.batch_scope, retention)? {
-            timings.pool_reused = true;
-            return Ok((session, vault_password));
+    hop.key = SessionKey::new(
+        &hop.profile,
+        parent.map(|session| &session.key),
+        hop.admission.as_ref(),
+    );
+    hop.key.tunnel_scope = tunnel_scope.filter(|_| hop.retention.is_none());
+    Ok(RevalidationOutcome::Valid)
+}
+
+async fn pooled_connection(
+    host: &HostProfile,
+    admitted_prefix: &[HostProfile],
+    parent: Option<&Arc<PooledSession>>,
+    limits: OperationLimits,
+    tunnel_scope: Option<uuid::Uuid>,
+    timings: &mut HopTimings,
+) -> Result<ConnectedHop, RemoteFailure> {
+    // A vault-backed host is admitted before the pool is consulted: the item
+    // is read afresh (synced per the configured window), so the key and the
+    // connection use the endpoint and account the vault holds now, and a
+    // retained session is only reused while the vault is still unlocked and
+    // the item unchanged.
+    let mut hop = Box::pin(admit_hop(
+        host,
+        admitted_prefix,
+        parent,
+        limits,
+        tunnel_scope,
+    ))
+    .await?;
+    let mut readmissions = 0usize;
+    let mut key_changes = 0usize;
+    let _guard = loop {
+        if hop.key.tunnel_scope.is_some() {
+            break None;
         }
-        Some(guard)
-    } else {
-        None
+        if let Some(session) = session_pool().ready(&hop.key, limits.batch_scope, hop.retention)? {
+            timings.pool_reused = true;
+            return Ok(ConnectedHop {
+                session,
+                vault_password: hop.vault_password,
+                profile: hop.profile,
+                retention: hop.retention,
+            });
+        }
+        let lock = session_pool().connection_lock(&hop.key);
+        let guard = lock.lock_owned().await;
+        if limits.enforce_mcp_policy {
+            let previous_key = hop.key.clone();
+            match revalidate_hop_after_wait(
+                host,
+                &mut hop,
+                admitted_prefix,
+                parent,
+                limits,
+                tunnel_scope,
+            )? {
+                RevalidationOutcome::ReAdmit(fresh_host) => {
+                    drop(guard);
+                    if readmissions >= 2 {
+                        return Err(RemoteFailure::new(
+                            "HOST_CHANGED",
+                            format!(
+                                "The vault host {} kept changing while waiting for a connection. Retry the call.",
+                                host.alias
+                            ),
+                        ));
+                    }
+                    readmissions += 1;
+                    hop = Box::pin(admit_hop(
+                        &fresh_host,
+                        admitted_prefix,
+                        parent,
+                        limits,
+                        tunnel_scope,
+                    ))
+                    .await?;
+                    vault_hosts::check_admitted_access(
+                        host,
+                        &hop.profile,
+                        limits.enforce_mcp_policy,
+                        limits.approved,
+                    )?;
+                    continue;
+                }
+                RevalidationOutcome::Valid if hop.key != previous_key => {
+                    drop(guard);
+                    if key_changes >= 8 {
+                        return Err(RemoteFailure::new(
+                            "HOST_CHANGED",
+                            format!(
+                                "The host {} kept changing while waiting for a connection. Retry the call.",
+                                host.alias
+                            ),
+                        ));
+                    }
+                    key_changes += 1;
+                    continue;
+                }
+                RevalidationOutcome::Valid => {}
+            }
+        }
+        if let Some(session) = session_pool().ready(&hop.key, limits.batch_scope, hop.retention)? {
+            timings.pool_reused = true;
+            return Ok(ConnectedHop {
+                session,
+                vault_password: hop.vault_password,
+                profile: hop.profile,
+                retention: hop.retention,
+            });
+        }
+        break Some(guard);
     };
 
+    let mut chain_ids = parent
+        .map(|session| session.chain_ids.clone())
+        .unwrap_or_default();
+    chain_ids.push(hop.profile.id);
     let pool = Arc::clone(session_pool());
-    let (evicted, reservation) = pool.begin_connection()?;
+    let (evicted, reservation) = pool.begin_connection(&chain_ids)?;
     for session in evicted {
         let _ = session
             .handle
             .disconnect(Disconnect::ByApplication, "LRU eviction", "")
             .await;
     }
-    let connected = connect_one(
-        host,
+    let connected = Box::pin(connect_one(
+        &hop.profile,
         parent,
-        key.clone(),
+        hop.key.clone(),
         limits,
-        retention,
-        vault_login.take(),
+        hop.retention,
+        hop.vault_login.take(),
         timings,
-    )
+    ))
     .await;
     if let Err(error) = &connected {
-        session_pool().block_reconnect(limits.batch_scope, &key);
+        session_pool().block_reconnect(limits.batch_scope, &hop.key);
         if error.code == "JUMP_CHANNEL_FAILED"
             && let Some(parent) = parent.filter(|parent| parent.handle.is_closed())
         {
@@ -1660,12 +2260,21 @@ async fn pooled_connection(
             session_pool().block_reconnect(limits.batch_scope, &parent.key);
         }
     }
-    let result = pool.finish_connection(connected, retention);
-    if let Ok(session) = &result {
-        pool.record_batch_connection(limits.batch_scope, &session.key);
-    }
+    let poolable = hop.retention.is_some() || limits.batch_scope.is_some();
+    let result = pool.finish_connection(
+        connected,
+        hop.retention,
+        limits.batch_scope,
+        poolable,
+        &reservation,
+    );
     drop(reservation);
-    result.map(|session| (session, vault_password))
+    result.map(|session| ConnectedHop {
+        session,
+        vault_password: hop.vault_password,
+        profile: hop.profile,
+        retention: hop.retention,
+    })
 }
 
 #[derive(Default)]

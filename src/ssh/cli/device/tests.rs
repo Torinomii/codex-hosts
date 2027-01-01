@@ -338,6 +338,8 @@ fn only_framed_vendor_notifications_are_ignored() {
         "2026-12-14 17:55:31 lab %SYS-5-LOGIN_OK: signed in",
         "Dec 14 2026 17:55:31 lab %%01SHELL/4/LOGIN: signed in",
         "%%01SHELL/4/LOGIN: signed in",
+        "%Dec 28 01:36:39:123 2026 H3C %%10SHELL/5/SHELL_LOGIN: admin logged in",
+        "%%10SHELL/5/SHELL_LOGIN: admin logged in",
         "2026-12-14 17:55:31, Alarm CRITICAL@AUTH: failed",
         "2026-12-14 17:55:31, Threat INFO@MODULE_1: event",
     ] {
@@ -347,6 +349,10 @@ fn only_framed_vendor_notifications_are_ignored() {
         "% Invalid input",
         "foo %LINK-3-UPDOWN: changed",
         "Error: invalid argument %%01SHELL/4/LOGIN: rejected",
+        "%%01SHELL/9/BAD_SEVERITY: test",
+        "%%99SHELL/5/UNSUPPORTED: test",
+        "%%10SHELL/5/: empty mnemonic",
+        "%%xxSHELL/4/BAD_CODE: test",
         "%BAD-8-LOG: test",
         "2026-12-14 17:55:31, Event warning@MGMT: test",
         "2026-12-14 17:55:31, Event WARNING@: test",
@@ -416,15 +422,39 @@ fn credential_questions_require_prompt_syntax_and_view_aliases_are_explicit() {
         "Username:",
         "Confirm (yes/no)",
         "Continue [y/n/c]",
+        "Overwrite file? [Y/N/A]:",
+        "Do you want to continue? (y/n) [n]:",
+        "Press any key to continue...",
+        "Press Enter to continue.",
     ] {
-        assert!(needs_reply(prompt.as_bytes()));
+        assert!(needs_reply(prompt.as_bytes()), "{prompt}");
     }
-    for command in ["sys", "system-view immediately"] {
+    for command in ["sys", "system-view immediately", "system-view share"] {
         check_transition("<Core>", "<Core>", "[Core]", command).unwrap();
     }
-    for command in ["conf", "configure term"] {
+    for command in [
+        "conf",
+        "conf t",
+        "conf term",
+        "config t",
+        "config terminal",
+        "configure term",
+        "configure  terminal",
+        "configure exclusive",
+        "configure private",
+    ] {
         check_transition("lab#", "lab#", "lab(config)#", command).unwrap();
     }
+    // Double-space commands cannot bypass transition validation.
+    assert!(check_transition("lab#", "lab#", "lab#", "configure  terminal").is_err());
+    // Cisco `configure terminal` from user EXEC `>` must not accept privileged EXEC `#`.
+    assert!(check_transition("edge>", "edge>", "edge#", "configure terminal").is_err());
+    // Juniper Junos & Palo Alto PAN-OS transition `user@host>` -> `user@host#` -> `user@host>`.
+    for command in ["configure", "configure private", "configure exclusive"] {
+        check_transition("admin@edge>", "admin@edge>", "admin@edge#", command).unwrap();
+    }
+    check_transition("admin@edge>", "admin@edge#", "admin@edge>", "exit").unwrap();
+    check_transition("edge>", "edge>", "edge#", "en").unwrap();
 }
 
 #[test]
@@ -810,6 +840,22 @@ async fn network_device_vendor_modes_require_explicit_returns() {
                 ("end", "Ruijie#"),
             ],
         ),
+        (
+            "admin@junos>",
+            vec![
+                ("configure", "admin@junos#"),
+                ("set system host-name junos", "admin@junos#"),
+                ("exit", "admin@junos>"),
+            ],
+        ),
+        (
+            "[admin@MikroTik] >",
+            vec![
+                ("/ip address", "[admin@MikroTik] /ip address>"),
+                ("print", "[admin@MikroTik] /ip address>"),
+                ("/", "[admin@MikroTik] >"),
+            ],
+        ),
     ] {
         let mut fixture = Fixture::default();
         let mut commands = Vec::new();
@@ -829,6 +875,16 @@ async fn network_device_vendor_modes_require_explicit_returns() {
                 .collect::<Vec<_>>()
         );
     }
+
+    // Standard Junos `configure` response emits `[edit]` before `admin@junos#`.
+    let mut junos = Fixture::default();
+    junos.reply(&["configure\r\nEntering configuration mode\r\n[edit]\r\nadmin@junos# "]);
+    junos.reply(&["exit\r\nExiting configuration mode\r\nadmin@junos> "]);
+    let cmds = ["configure", "exit"].map(String::from);
+    let batch = transact(&mut junos, "admin@junos>", Request::Many(&cmds), limits())
+        .await
+        .unwrap();
+    assert!(batch.reusable, "junos [edit] banner: {:?}", batch.results);
 }
 
 #[tokio::test]
@@ -864,8 +920,24 @@ async fn network_device_stops_without_answering_or_sending_later_lines() {
             "test\r\nContinue? [Y/N]: ",
             "CLI_INTERACTION_REQUIRED",
         ),
+        (
+            "test",
+            "test\r\nContinue? [Y/N]:\r\nedge#",
+            "CLI_INTERACTION_REQUIRED",
+        ),
+        (
+            "show logging",
+            "show logging\r\nContinue? [Y/N]:\r\nedge# ",
+            "CLI_INTERACTION_REQUIRED",
+        ),
         ("test", "test\r\n[confirm]", "CLI_INTERACTION_REQUIRED"),
         ("test", "test\r\nwrong#", "CLI_PROMPT_MISMATCH"),
+        ("test", "test\r\nwrong#\r\nedge# ", "CLI_PROMPT_MISMATCH"),
+        (
+            "test",
+            "test\r\nedge(config)#\r\nedge#",
+            "CLI_PROMPT_MISMATCH",
+        ),
         (
             "configure terminal",
             "configure terminal\r\nedge#",
@@ -897,9 +969,13 @@ async fn network_device_stops_without_answering_or_sending_later_lines() {
 async fn network_device_reports_vendor_errors_even_beyond_capture_limit() {
     for diagnostic in [
         "Error: Unrecognized command found at '^' position.",
+        "Error:Incomplete command found at '^' position.",
         "% Wrong parameter found at '^' position.",
         "% Invalid input detected at '^' marker.",
         "% Command authorization failed.",
+        "                      ^-----unrecognized keyword bad_cmd",
+        "                     ^-----incomplete command",
+        "                      ^-----ambiguous keyword c",
     ] {
         let mut io = Fixture::default();
         io.reply(&["display foo\r\n123456789\r\n", diagnostic, "\r\n<Lab>"]);
@@ -931,6 +1007,7 @@ fn network_device_rejects_control_input_and_unexpected_login_modes() {
     assert!(validate("show version", Some("")).is_err());
     assert!(validate("display interface brief | include UP", None).is_ok());
     assert!(login_prompt(b"[~HUAWEI]").is_err());
+    assert!(login_prompt(b"[edit protocols ospf]\r\nadmin@edge#").is_err());
     assert!(login_prompt(b"Switch(config-if)#").is_err());
     assert!(login_prompt(b"Continue? [Y/N]").is_err());
     assert_eq!(
@@ -941,6 +1018,28 @@ fn network_device_rejects_control_input_and_unexpected_login_modes() {
     assert_eq!(
         login_prompt(b"\x1b[32m<Core>\x1b[0m").unwrap().as_deref(),
         Some("<Core>")
+    );
+    // Bracketed or parenthesized login banner prose must not be misclassified as a config view.
+    assert_eq!(
+        login_prompt(b"[WARNING: Authorized Access Only]\r\n<Core>")
+            .unwrap()
+            .as_deref(),
+        Some("<Core>")
+    );
+    assert_eq!(
+        login_prompt(b"[NOTICE]\r\nRouter#").unwrap().as_deref(),
+        Some("Router#")
+    );
+    assert!(login_prompt(b"[HUAWEI]").is_err());
+    assert_eq!(
+        login_prompt(b"# (Authorized Users Only) #\r\nRouter#")
+            .unwrap()
+            .as_deref(),
+        Some("Router#")
+    );
+    assert_eq!(
+        login_prompt(b"[admin@MikroTik] >").unwrap().as_deref(),
+        Some("[admin@MikroTik] >")
     );
 }
 
@@ -1059,6 +1158,76 @@ async fn unsolicited_notices_do_not_rearm_a_stuck_pager() {
 }
 
 #[tokio::test]
+async fn piped_log_queries_preserve_matching_rows_and_runtime_failures_flag_uncertainty() {
+    let row = "2026-12-28 12:00:00, Event INFO@TEST: entry";
+    let mut io = Fixture::default();
+    io.reply(&["show logging|include 2026-12-28\r\n", row, "\r\nlab#"]);
+    let batch = transact(
+        &mut io,
+        "lab#",
+        Request::Exec("show logging|include 2026-12-28"),
+        limits(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.results[0].status, "ok");
+    assert_eq!(batch.results[0].stdout, row);
+
+    let mut io = Fixture::default();
+    io.reply(&["resolve foo\r\nfailure: dns name does not exist\r\n[admin@MikroTik] >"]);
+    let cmds = ["resolve foo", "print"].map(String::from);
+    let batch = transact(
+        &mut io,
+        "[admin@MikroTik] >",
+        Request::Many(&cmds),
+        limits(),
+    )
+    .await
+    .unwrap();
+    assert!(!batch.reusable);
+    assert_eq!(batch.results[0].status, "remote_error");
+    assert_eq!(batch.results[0].error_code, Some("CLI_REJECTED"));
+    let exec = batch.results[0].execution.unwrap();
+    assert_eq!(exec.execution_state, "possibly_executed");
+    assert!(exec.may_have_applied);
+    assert_eq!(batch.results[1].status, "cancelled");
+
+    // Completed newline-terminated interactive challenges must still fail closed.
+    for chunks in [
+        vec!["test\r\nContinue? [Y/N]:\r\nedge# "],
+        vec!["test\r\nContinue?", " [Y/N]:\r\n", "edge# "],
+    ] {
+        let mut io = Fixture::default();
+        io.reply(&chunks);
+        let err = transact(&mut io, "edge#", Request::Exec("test"), limits())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "CLI_INTERACTION_REQUIRED");
+    }
+
+    // Allowlisted pager ending in "press any key to continue" advances with Space rather than failing interaction.
+    let mut io = Fixture::default();
+    io.reply(&["show clock\r\nrow 1\r\n--More-- press any key to continue"]);
+    io.reply(&["\r\x1b[2Krow 2\r\nlab# "]);
+    let batch = transact(&mut io, "lab#", Request::Exec("show clock"), limits())
+        .await
+        .unwrap();
+    assert_eq!(batch.results[0].status, "ok");
+    assert_eq!(batch.results[0].stdout, "row 1\nrow 2");
+    assert_eq!(io.writes, [b"show clock\r".to_vec(), b" ".to_vec()]);
+
+    // Numeric CLI diagnostics such as `Command parse error: 1` are never discarded as counters.
+    let mut io = Fixture::default();
+    io.reply(&["test\r\nCommand parse error: 1\r\nedge# "]);
+    let batch = transact(&mut io, "edge#", Request::Exec("test"), limits())
+        .await
+        .unwrap();
+    assert_eq!(batch.results[0].status, "remote_error");
+    assert_eq!(batch.results[0].error_code, Some("CLI_REJECTED"));
+}
+
+#[tokio::test]
 async fn silent_pager_stall_fails_promptly_instead_of_waiting_for_command_timeout() {
     let mut io = Fixture::default();
     io.reply(&["display log\r\nline 1\r\n---- More ----"]);
@@ -1073,4 +1242,61 @@ async fn silent_pager_stall_fails_promptly_instead_of_waiting_for_command_timeou
     assert_eq!(err.code, "CLI_PAGER_STALLED");
     assert!(started.elapsed() < Duration::from_secs(6));
     assert_eq!(io.writes, [b"display log\r".to_vec(), b" ".to_vec()]);
+}
+
+#[tokio::test]
+async fn round17_m12_exchange_enforces_absolute_missing_echo_and_space_redraw_deadlines() {
+    // 1. Unsampled query receiving only `lab#\r\n` and silence fails promptly
+    // with CLI_ECHO_MISSING instead of waiting for the 10-second command timeout.
+    let mut io = Fixture::default();
+    io.reply(&["lab#\r\n"]);
+    let mut opts = limits();
+    opts.command_timeout = Some(Duration::from_secs(10));
+    let started = Instant::now();
+    let err = transact(&mut io, "lab#", Request::Exec("show version"), opts)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "CLI_ECHO_MISSING");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // 2. Repeated space redraws after `Login` do not renew interaction
+    // settlement indefinitely.
+    struct SpaceRedrawTerminal {
+        sent_initial: bool,
+    }
+    impl Terminal for SpaceRedrawTerminal {
+        async fn read(&mut self) -> Result<Vec<u8>, RemoteFailure> {
+            if !self.sent_initial {
+                self.sent_initial = true;
+                return Ok(b"lab#\r\nLogin".to_vec());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(b" ".to_vec())
+        }
+        async fn read_response(
+            &mut self,
+            _: &ReadProgress,
+        ) -> Result<Option<Vec<u8>>, RemoteFailure> {
+            self.read().await.map(Some)
+        }
+        async fn write(&mut self, _: &[u8]) -> Result<(), RemoteFailure> {
+            Ok(())
+        }
+        fn ending(&self) -> &'static str {
+            "\r"
+        }
+    }
+    let mut redraw = SpaceRedrawTerminal {
+        sent_initial: false,
+    };
+    let mut opts2 = limits();
+    opts2.command_timeout = Some(Duration::from_secs(10));
+    let started2 = Instant::now();
+    let err2 = transact(&mut redraw, "lab#", Request::Exec("show version"), opts2)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err2.code, "CLI_INTERACTION_REQUIRED");
+    assert!(started2.elapsed() < Duration::from_secs(2));
 }

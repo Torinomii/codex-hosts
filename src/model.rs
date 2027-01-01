@@ -264,6 +264,8 @@ pub struct AdvancedSettings {
     pub codex_hidden: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub require_call_approval: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_empty_vault_password: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub telnet_prompts: Option<TelnetPrompts>,
     #[serde(skip_serializing_if = "no_sudo_settings")]
@@ -397,6 +399,108 @@ pub struct VaultHostRef {
     /// `revisionDate` at the last refresh; a changed item is a new pool key.
     #[serde(default)]
     pub revision_date: String,
+    /// True once a full item read (or save) has loaded complete remote
+    /// metadata (description and tags). Absent in older stores and false on
+    /// 1Password summary listings so legacy/summary mirrors never erase remote
+    /// metadata until a full item read lands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub metadata_complete: bool,
+}
+
+impl VaultHostRef {
+    /// Whether this mirror may be missing remote description or tags (e.g. a
+    /// 1Password summary listing or pre-upgrade mirror before its first full read).
+    pub fn metadata_is_incomplete(&self) -> bool {
+        self.provider == VaultProvider::OnePassword && !self.metadata_complete
+    }
+
+    /// Whether `self` and `other` reference the same provider item at the same
+    /// identity, alias, and revision, ignoring local `metadata_complete` state.
+    pub fn same_remote_state(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.item_id == other.item_id
+            && self.external_id == other.external_id
+            && self.item_name == other.item_name
+            && self.revision_date == other.revision_date
+    }
+}
+
+/// Compares two optional vault item references on their remote identity, alias,
+/// and revision while ignoring local `metadata_complete` bookkeeping.
+pub fn same_vault_ref(a: Option<&VaultHostRef>, b: Option<&VaultHostRef>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same_remote_state(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl HostProfile {
+    /// Full profile equality except ignoring local `VaultHostRef::metadata_complete`
+    /// bookkeeping, so promoting a summary mirror to complete at the same
+    /// revision with unchanged description and tags never triggers false conflicts.
+    pub fn matches_ignoring_metadata_completeness(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let mut a = self.clone();
+        let mut b = other.clone();
+        if let Some(vault) = a.vault.as_mut() {
+            vault.metadata_complete = false;
+        }
+        if let Some(vault) = b.vault.as_mut() {
+            vault.metadata_complete = false;
+        }
+        a == b
+    }
+
+    /// Like [`Self::matches_ignoring_metadata_completeness`], additionally
+    /// normalizing the four background verification-only fields (`verified`,
+    /// `host_key_algorithm`, `host_key_first_seen_unix`,
+    /// `host_key_last_verified_unix`) while still requiring identical endpoint,
+    /// pinned `host_fingerprint`, vault revision, and all substantive settings.
+    pub fn matches_ignoring_verification_and_metadata(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let mut a = self.clone();
+        let mut b = other.clone();
+        for host in [&mut a, &mut b] {
+            host.verified = false;
+            host.host_key_algorithm = None;
+            host.host_key_first_seen_unix = None;
+            host.host_key_last_verified_unix = None;
+        }
+        a.matches_ignoring_metadata_completeness(&b)
+    }
+
+    /// Canonical substantive equality guard shared across editor save, delete,
+    /// transfer, mirror cleanup, and admission checks: ignores only the four
+    /// background verification fields plus `metadata_complete`, while strictly
+    /// requiring identical pinned `host_fingerprint`, endpoint, credentials
+    /// identity, vault revision, and profile settings.
+    pub fn matches_substantive(&self, other: &Self) -> bool {
+        self.matches_ignoring_verification_and_metadata(other)
+    }
+
+    /// Copies only the four non-substantive background verification fields
+    /// (`verified`, `host_key_algorithm`, `host_key_first_seen_unix`,
+    /// `host_key_last_verified_unix`) from `source`, never overwriting a
+    /// pinned `host_fingerprint`.
+    pub fn sync_background_verification(&mut self, source: &Self) {
+        self.verified = source.verified;
+        self.host_key_algorithm
+            .clone_from(&source.host_key_algorithm);
+        self.host_key_first_seen_unix = source.host_key_first_seen_unix;
+        self.host_key_last_verified_unix = source.host_key_last_verified_unix;
+    }
+
+    /// Copies all verification fields including `host_fingerprint` when
+    /// explicitly adopting a newly trusted or mirrored host key.
+    pub fn sync_all_verification(&mut self, source: &Self) {
+        self.host_fingerprint.clone_from(&source.host_fingerprint);
+        self.sync_background_verification(source);
+    }
 }
 
 /// How long an unlocked Bitwarden session may serve calls before the master
@@ -650,6 +754,13 @@ impl Default for HostProfile {
     }
 }
 
+pub const MAX_ALIAS_BYTES: usize = 256;
+
+pub fn valid_alias(alias: &str) -> bool {
+    let trimmed = alias.trim();
+    !trimmed.is_empty() && alias.len() <= MAX_ALIAS_BYTES && !alias.chars().any(char::is_control)
+}
+
 impl HostProfile {
     pub fn new(alias: String) -> Self {
         Self {
@@ -661,6 +772,9 @@ impl HostProfile {
     pub fn validation_issue(&self) -> Option<ValidationIssue> {
         if self.alias.trim().is_empty() {
             return Some(ValidationIssue::Alias);
+        }
+        if !valid_alias(&self.alias) {
+            return Some(ValidationIssue::AliasInvalid);
         }
         if self.address.trim().is_empty() {
             return Some(ValidationIssue::Address);
@@ -747,6 +861,7 @@ impl HostProfile {
             && self.protocol == other.protocol
             && self.advanced.network_device == other.advanced.network_device
             && self.advanced.allow_legacy_ssh == other.advanced.allow_legacy_ssh
+            && self.advanced.allow_empty_vault_password == other.advanced.allow_empty_vault_password
             && self.ssh_auth == other.ssh_auth
             && self.private_key_path.trim() == other.private_key_path.trim()
             && self.agent_key_fingerprint.trim() == other.agent_key_fingerprint.trim()
@@ -824,6 +939,7 @@ impl HostProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationIssue {
     Alias,
+    AliasInvalid,
     Address,
     Username,
     Port,
@@ -840,6 +956,7 @@ impl ValidationIssue {
     pub fn tool_label(self) -> &'static str {
         match self {
             Self::Alias => "alias is empty",
+            Self::AliasInvalid => "alias must be 1 to 256 UTF-8 bytes without control characters",
             Self::Address => "address is empty",
             Self::Username => "username is empty",
             Self::Port => "port is 0",
@@ -855,6 +972,7 @@ impl ValidationIssue {
     pub fn translation_key(self) -> &'static str {
         match self {
             Self::Alias => "validation_alias",
+            Self::AliasInvalid => "validation_alias_invalid",
             Self::Address => "validation_address",
             Self::Username => "validation_username",
             Self::Port => "validation_port",
@@ -894,6 +1012,11 @@ pub fn find_alias<'a>(hosts: &'a [HostProfile], alias: &str) -> Option<&'a HostP
     hosts
         .iter()
         .find(|host| host.alias.eq_ignore_ascii_case(alias))
+}
+
+/// Unicode-canonical tag comparison matching [`normalize_tags`].
+pub fn same_tag(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 pub fn normalize_tags(tags: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {

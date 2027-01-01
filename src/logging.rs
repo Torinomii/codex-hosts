@@ -763,24 +763,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn isolated(test: &str) -> bool {
-        if std::env::var_os("CODEX_HOSTS_LOG_TEST").is_some() {
-            return true;
-        }
-        let dir = TempDir::new();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--test-threads=1"])
-            .env("CODEX_HOSTS_LOG_TEST", "1")
-            .env("CODEX_HOSTS_DATA_DIR", &dir.0)
-            .env_remove("CODEX_HOSTS_LOG")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout} {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        false
+        crate::test_support::run_isolated(test)
     }
 
     pub(crate) fn wait_for(predicate: impl Fn() -> bool) {

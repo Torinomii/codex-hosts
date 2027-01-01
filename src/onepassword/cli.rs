@@ -80,6 +80,9 @@ impl OpExecutable {
 /// (scoop `shims`, Chocolatey `bin`) are skipped: the real `op.exe` is the
 /// process the 1Password app authorizes.
 pub(crate) fn detect() -> Option<PathBuf> {
+    if crate::storage::test_sandbox_active() && std::env::var_os("CODEX_HOSTS_OP_LIVE").is_none() {
+        return None;
+    }
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let mut candidates = Vec::new();
     if let Some(local) = var("LOCALAPPDATA") {
@@ -387,6 +390,9 @@ pub(crate) enum OpError {
     /// The app is locked, or the user declined or ignored the prompt.
     #[error("1Password did not authorize the call")]
     NotAuthorized,
+    /// The `op` process did not finish before the timeout.
+    #[error("1Password did not answer in time")]
+    TimedOut,
     /// The item does not exist in the vault.
     #[error("1Password item missing")]
     ItemMissing,
@@ -417,7 +423,7 @@ impl OpError {
             Self::NotOp => "ONEPASSWORD_CLI_UNSUPPORTED",
             Self::IntegrationOff => "ONEPASSWORD_NOT_CONFIGURED",
             Self::AppUnavailable => "ONEPASSWORD_UNAVAILABLE",
-            Self::NotAuthorized => "ONEPASSWORD_LOCKED",
+            Self::NotAuthorized | Self::TimedOut => "ONEPASSWORD_LOCKED",
             Self::ItemMissing => "ONEPASSWORD_ITEM_MISSING",
             Self::BadId | Self::BadName | Self::Parse | Self::Cli { .. } | Self::Run(_) => {
                 "ONEPASSWORD_UNAVAILABLE"
@@ -477,7 +483,7 @@ pub(crate) fn outcome(output: BwOutput) -> Result<Zeroizing<Vec<u8>>, OpError> {
 /// timeout.
 pub(crate) fn run_failure(error: BwRunError) -> OpError {
     match error {
-        BwRunError::Timeout(_) => OpError::NotAuthorized,
+        BwRunError::Timeout(_) | BwRunError::TimeoutBeforeSpawn(_) => OpError::TimedOut,
         other => OpError::Run(other),
     }
 }
@@ -610,7 +616,7 @@ fn is_codex_field(field: &Value, label: &str) -> bool {
         .and_then(|section| section.get("label"))
         .and_then(Value::as_str)
         == Some(SECTION_LABEL)
-        && field.get("type").and_then(Value::as_str) != Some("CONCEALED")
+        && field.get("type").and_then(Value::as_str) == Some("STRING")
         && field.get("label").and_then(Value::as_str) == Some(label)
 }
 
@@ -749,21 +755,71 @@ impl OpItem {
             }
             (codex_hosts_bw::FieldEdit::Clear | codex_hosts_bw::FieldEdit::Keep, _) => {}
         }
-        for (label, value) in fields.section {
-            let value = value.trim();
-            let existing = list.iter().position(|field| is_codex_field(field, label));
-            match (existing, value.is_empty()) {
-                (Some(index), true) => {
-                    list.remove(index);
-                }
-                (Some(index), false) => list[index]["value"] = Value::from(value),
-                (None, true) => {}
-                (None, false) => list.push(section_field(&section_id, label, value)),
-            }
-        }
+        apply_codex_section_updates(list, &section_id, fields.section);
         let json = Zeroizing::new(serde_json::to_vec(&item).map_err(|_| OpError::Parse)?);
         drop(item);
         Ok(json)
+    }
+
+    /// Patches only the codex-hosts custom section fields of an existing item,
+    /// leaving its title, URLs, username, password, and other sections intact.
+    pub(crate) fn patched_codex_fields(
+        &self,
+        section: &[(&str, String)],
+    ) -> Result<Zeroizing<Vec<u8>>, OpError> {
+        let mut item: Value = serde_json::from_slice(&self.raw).map_err(|_| OpError::Parse)?;
+        let object = item.as_object_mut().ok_or(OpError::Parse)?;
+        let sections = array_entry(object, "sections")?;
+        let section_id = match sections
+            .iter()
+            .find(|section| section.get("label").and_then(Value::as_str) == Some(SECTION_LABEL))
+            .and_then(|section| section.get("id").and_then(Value::as_str))
+        {
+            Some(id) => id.to_owned(),
+            None => {
+                sections.push(serde_json::json!({"id": SECTION_ID, "label": SECTION_LABEL}));
+                SECTION_ID.to_owned()
+            }
+        };
+        let list = array_entry(object, "fields")?;
+        apply_codex_section_updates(list, &section_id, section);
+        let json = Zeroizing::new(serde_json::to_vec(&item).map_err(|_| OpError::Parse)?);
+        drop(item);
+        Ok(json)
+    }
+}
+
+/// Replaces or clears every matching owned `codex-hosts` text field for each
+/// label so duplicated `tags` or `description` fields cannot leave behind a
+/// stale secondary copy after an edit or clear.
+fn apply_codex_section_updates(
+    list: &mut Vec<Value>,
+    section_id: &str,
+    section: &[(&str, String)],
+) {
+    for (label, value) in section {
+        if value.trim().is_empty() {
+            list.retain(|field| !is_codex_field(field, label));
+            continue;
+        }
+        let mut replaced = false;
+        let mut i = 0;
+        while i < list.len() {
+            if is_codex_field(&list[i], label) {
+                if !replaced {
+                    list[i]["value"] = Value::from(value.as_str());
+                    replaced = true;
+                    i += 1;
+                } else {
+                    list.remove(i);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if !replaced {
+            list.push(section_field(section_id, label, value.as_str()));
+        }
     }
 }
 
@@ -1277,5 +1333,38 @@ mod tests {
         .unwrap();
         assert_eq!(accounts[0].account_uuid, ACCOUNT);
         assert!(matches!(parse_vaults(b"null"), Err(OpError::Parse)));
+
+        // Clearing or updating duplicated `codex-hosts` metadata
+        // fields removes every duplicate copy so a hidden secondary value never resurfaces.
+        let mut dup_raw: Value =
+            serde_json::from_str(&item_json(ITEM, "p0-fake-host", 3, "pw")).unwrap();
+        dup_raw["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "dup_tags_2",
+                "type": "STRING",
+                "label": "tags",
+                "value": "old",
+                "section": { "id": "codex_hosts", "label": "codex-hosts" }
+            }));
+        let dup_item = parse_item(Zeroizing::new(dup_raw.to_string().into_bytes())).unwrap();
+        let cleared = dup_item
+            .patched_codex_fields(&[("tags", String::new())])
+            .unwrap();
+        let cleared_item = parse_item(cleared).unwrap();
+        assert_eq!(cleared_item.codex_field("tags").unwrap(), None);
+        let replaced = dup_item
+            .patched_codex_fields(&[("tags", "fresh".to_owned())])
+            .unwrap();
+        let replaced_json: Value = serde_json::from_slice(&replaced).unwrap();
+        let remaining_tags: Vec<&Value> = replaced_json["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| is_codex_field(f, "tags"))
+            .collect();
+        assert_eq!(remaining_tags.len(), 1);
+        assert_eq!(remaining_tags[0]["value"], "fresh");
     }
 }

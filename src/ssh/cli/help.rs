@@ -182,6 +182,9 @@ impl HelpResponse {
                         || super::query_error(line)
                         || line.starts_with('%')
                         || line.ends_with('#')
+                        || (!line.starts_with('<')
+                            && super::device_prompt(line.as_bytes()).is_some())
+                        || super::device::is_unambiguous_config_view_prompt(line)
                         || pager_prompt(line.as_bytes())
                         || super::device::needs_reply(line.as_bytes())
                         || line.to_ascii_lowercase().starts_with("error:")
@@ -305,5 +308,15 @@ mod tests {
                     .is_err()
             );
         }
+        // Foreign completed prompt alongside a valid option must be rejected.
+        assert!(
+            HelpResponse::new()
+                .push(
+                    b"login(config)# clear isakmp sa ?\r\nother>\r\n  A.B.C.D  Peer IP\r\nlogin(config)#",
+                    "login(config)#",
+                    "clear isakmp sa"
+                )
+                .is_err()
+        );
     }
 }

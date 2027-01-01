@@ -6,10 +6,7 @@ use super::*;
 use crate::vault_hosts::probe::{Entries, Prepared};
 
 pub(crate) async fn load(hosts: &[HostProfile]) -> Result<Entries, RemoteFailure> {
-    let _turn = CLI_GATE.lock().await;
-    let settings = settings()?;
-    let account = Account::from_settings(&settings)?;
-    let mut vault = unlocked_or_prompt(&account).await?;
+    let (_turn, settings, account, mut vault) = acquire_gated_vault().await?;
     ensure_fresh(&account, &mut vault, settings.sync_max_age_seconds).await?;
     let items = vault
         .read_items(folder_of(&account)?)
@@ -37,6 +34,11 @@ pub(crate) async fn load(hosts: &[HostProfile]) -> Result<Entries, RemoteFailure
                 }
                 let facts = hosts::facts(item.summary())
                     .map_err(|problem| problem_failure(&host.alias, &problem))?;
+                let stored_rev = host
+                    .vault()
+                    .map(|vault| vault.revision_date.as_str())
+                    .unwrap_or_default();
+                vault_hosts::check_incoming_revision_fresh(stored_rev, &facts.revision)?;
                 let password = item
                     .login_password()
                     .map_err(|error| unavailable(error.to_string()))?;

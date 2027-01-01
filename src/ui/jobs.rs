@@ -1,5 +1,6 @@
 //! Credential-worker lifecycle, progress and user-controlled cancellation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -10,8 +11,9 @@ use crate::i18n::Catalog;
 
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
 
-pub(super) struct Job<T> {
-    receiver: Receiver<Result<T, String>>,
+pub(super) struct Job<T: Send + 'static> {
+    receiver: Option<Receiver<Result<T, String>>>,
+    received: AtomicBool,
     control: Control,
     catalog: Catalog,
 }
@@ -45,28 +47,50 @@ fn stopped_text(catalog: &Catalog, snapshot: &Snapshot) -> Option<String> {
     Some(text)
 }
 
-impl<T> Job<T> {
+impl<T: Send + 'static> Job<T> {
     pub(super) fn cancel(&self) {
         self.control.stop(Stop::Cancelled);
     }
     pub(super) fn poll(&self) -> Option<Result<T, String>> {
         self.control.check_timeout();
-        match self.receiver.try_recv() {
-            Ok(result) => Some(
-                match stopped_text(&self.catalog, &self.control.snapshot()) {
-                    Some(error) => Err(error),
-                    None => result,
-                },
-            ),
+        let receiver = self.receiver.as_ref()?;
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.received.store(true, Ordering::Relaxed);
+                Some(
+                    match stopped_text(&self.catalog, &self.control.snapshot()) {
+                        Some(error) => {
+                            // Dispose of cancelled/timed-out payloads off the GUI
+                            // thread so uncommitted rollback drops never block UI rendering.
+                            std::thread::spawn(move || drop(result));
+                            Err(error)
+                        }
+                        None => result,
+                    },
+                )
+            }
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(self
-                .catalog
-                .text("vault_job_worker_stopped")
-                .to_owned())),
+            Err(TryRecvError::Disconnected) => {
+                self.received.store(true, Ordering::Relaxed);
+                Some(Err(self
+                    .catalog
+                    .text("vault_job_worker_stopped")
+                    .to_owned()))
+            }
         }
     }
 
     pub(super) fn show(&self, ui: &mut egui::Ui, catalog: &Catalog, service: &str) {
+        self.show_with_cancel(ui, catalog, service, true);
+    }
+
+    pub(super) fn show_with_cancel(
+        &self,
+        ui: &mut egui::Ui,
+        catalog: &Catalog,
+        service: &str,
+        cancellable: bool,
+    ) {
         let snapshot = self.control.snapshot();
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         ui.horizontal(|ui| {
@@ -89,12 +113,13 @@ impl<T> Job<T> {
                 ],
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        snapshot.stopped.is_none(),
-                        egui::Button::new(catalog.text("cancel")),
-                    )
-                    .clicked()
+                if cancellable
+                    && ui
+                        .add_enabled(
+                            snapshot.stopped.is_none(),
+                            egui::Button::new(catalog.text("cancel")),
+                        )
+                        .clicked()
                 {
                     self.cancel();
                 }
@@ -105,9 +130,17 @@ impl<T> Job<T> {
     }
 }
 
-impl<T> Drop for Job<T> {
+impl<T: Send + 'static> Drop for Job<T> {
     fn drop(&mut self) {
         self.control.stop(Stop::Cancelled);
+        if !self.received.load(Ordering::Relaxed)
+            && let Some(receiver) = self.receiver.take()
+        {
+            // Transfer ownership of the Receiver itself off the GUI thread so
+            // even a payload sent concurrently with `drop()` can never run a
+            // blocking Drop synchronously on the GUI thread.
+            std::thread::spawn(move || drop(receiver));
+        }
     }
 }
 
@@ -124,12 +157,21 @@ pub(super) fn spawn_job<T: Send + 'static>(
         let result = work();
         worker.check_timeout();
         worker.finish();
+        if worker.snapshot().stopped.is_some() {
+            // Drop stopped results directly on the worker thread before waking
+            // the UI so any rollback drop stays completely off the GUI thread.
+            drop(result);
+            let _ = sender.send(Err(String::new()));
+            repaint.request_repaint();
+            return;
+        }
         if sender.send(result).is_ok() {
             repaint.request_repaint();
         }
     });
     Job {
-        receiver,
+        receiver: Some(receiver),
+        received: AtomicBool::new(false),
         control,
         catalog,
     }
@@ -143,8 +185,17 @@ mod tests {
     fn stopped_writes_are_localized_and_never_claim_to_have_rolled_back() {
         for locale in ["en", "ja", "zh-CN", "zh-TW"] {
             let catalog = Catalog::for_locale(Some(locale));
+            // Pre-spawn cancellation during Stage::Writing does not claim write uncertainty.
+            let prespawn = Control::new(JOB_TIMEOUT);
+            prespawn.stage(Stage::Writing);
+            prespawn.stop(Stop::Cancelled);
+            let pre_text = stopped_text(&catalog, &prespawn.snapshot()).unwrap();
+            assert!(!pre_text.contains(catalog.text("vault_job_write_uncertain")));
+
+            // Post-spawn cancellation appends localized write uncertainty.
             let control = Control::new(JOB_TIMEOUT);
             control.stage(Stage::Writing);
+            control.mark_dispatched(Stage::Writing);
             control.stop(Stop::Cancelled);
             let text = stopped_text(&catalog, &control.snapshot()).unwrap();
             assert!(text.contains(catalog.text("vault_job_write_uncertain")));
@@ -162,7 +213,8 @@ mod tests {
             let control = Control::new(JOB_TIMEOUT);
             control.stage(Stage::Syncing);
             let job = Job {
-                receiver,
+                receiver: Some(receiver),
+                received: AtomicBool::new(false),
                 control: control.clone(),
                 catalog: catalog.clone(),
             };
@@ -219,5 +271,52 @@ mod tests {
             sender.send(Ok(())).unwrap();
             assert!(job.poll().unwrap().is_err());
         }
+    }
+
+    #[test]
+    fn round18_m7_cancelled_job_disposes_payload_off_calling_thread() {
+        let caller = std::thread::current().id();
+        let (drop_tx, drop_rx) = mpsc::channel();
+        struct DropTracker(mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (sender, receiver) = mpsc::channel();
+        let control = Control::new(JOB_TIMEOUT);
+        control.stop(Stop::Cancelled);
+        control.finish();
+        sender.send(Ok(DropTracker(drop_tx))).unwrap();
+        let job = Job {
+            receiver: Some(receiver),
+            received: AtomicBool::new(false),
+            control,
+            catalog: Catalog::for_locale(Some("en")),
+        };
+        assert!(job.poll().unwrap().is_err());
+        let dropped_on = drop_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("payload should be dropped");
+        assert_ne!(dropped_on, caller);
+
+        // Dropping an abandoned Job moves the Receiver itself off
+        // the calling thread so a payload sent right as Drop runs never blocks it.
+        let (drop_tx2, drop_rx2) = mpsc::channel();
+        let (sender2, receiver2) = mpsc::channel();
+        let control2 = Control::new(JOB_TIMEOUT);
+        control2.finish();
+        sender2.send(Ok(DropTracker(drop_tx2))).unwrap();
+        let job2 = Job {
+            receiver: Some(receiver2),
+            received: AtomicBool::new(false),
+            control: control2,
+            catalog: Catalog::for_locale(Some("en")),
+        };
+        drop(job2);
+        let dropped_on2 = drop_rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("abandoned receiver payload should be dropped off thread");
+        assert_ne!(dropped_on2, caller);
     }
 }

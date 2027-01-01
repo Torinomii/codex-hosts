@@ -144,6 +144,7 @@ pub(crate) fn remote_address(host: &str, port: u16) -> String {
 struct TunnelEntry {
     id: Uuid,
     chain_host_ids: Mutex<Vec<Uuid>>,
+    chain_host_aliases: Mutex<Vec<String>>,
     cancel: CancellationToken,
     done: watch::Sender<bool>,
     // During SSH setup, there is no published snapshot.
@@ -258,7 +259,7 @@ impl TunnelManager {
         let bound = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(cancelled()),
-            bound = self.bind(host, spec) => bound?,
+            bound = self.bind(host, hosts, spec) => bound?,
         };
         bound.connect(hosts, limits, cancellation).await
     }
@@ -266,10 +267,11 @@ impl TunnelManager {
     pub(crate) async fn bind<'a>(
         &'a self,
         host: &'a HostProfile,
+        hosts: &[HostProfile],
         spec: TunnelSpec,
     ) -> Result<BoundTunnel<'a>, RemoteFailure> {
         let audit = crate::logging::Span::new("tunnel", "tunnel_start", Some(&host.alias));
-        let mut outcome = self.bind_listener(host, spec).await;
+        let mut outcome = self.bind_listener(host, hosts, spec).await;
         match &mut outcome {
             Ok(bound) => bound.audit = Some(audit),
             Err(_) => audit.finish(&outcome, || serde_json::Value::Null),
@@ -280,11 +282,23 @@ impl TunnelManager {
     async fn bind_listener<'a>(
         &'a self,
         host: &'a HostProfile,
+        hosts: &[HostProfile],
         spec: TunnelSpec,
     ) -> Result<BoundTunnel<'a>, RemoteFailure> {
         let (bind_addr, remote_host) = spec.validate()?;
         require_ssh(host)?;
-        let (reservation, permit) = self.reserve(host.id)?;
+        let (chain_ids, chain_aliases) = resolve_ssh_chain(host, hosts)
+            .map(|chain| {
+                (
+                    chain.iter().map(|hop| hop.id).collect(),
+                    chain
+                        .iter()
+                        .map(|hop| hop.alias.trim().to_ascii_lowercase())
+                        .collect(),
+                )
+            })
+            .unwrap_or_else(|_| (vec![host.id], vec![host.alias.trim().to_ascii_lowercase()]));
+        let (reservation, permit) = self.reserve(chain_ids, chain_aliases)?;
         let listener = TcpListener::bind(bind_addr).await.map_err(|_| {
             RemoteFailure::new(
                 "TUNNEL_BIND_FAILED",
@@ -312,7 +326,8 @@ impl TunnelManager {
 
     fn reserve(
         &self,
-        host_id: Uuid,
+        chain_host_ids: Vec<Uuid>,
+        chain_host_aliases: Vec<String>,
     ) -> Result<(Reservation<'_>, OwnedSemaphorePermit), RemoteFailure> {
         let mut entries = lock(&self.entries);
         let permit = Arc::clone(&self.capacity)
@@ -336,7 +351,8 @@ impl TunnelManager {
         let (done, _) = watch::channel(false);
         let entry = Arc::new(TunnelEntry {
             id: Uuid::new_v4(),
-            chain_host_ids: Mutex::new(vec![host_id]),
+            chain_host_ids: Mutex::new(chain_host_ids),
+            chain_host_aliases: Mutex::new(chain_host_aliases),
             cancel: CancellationToken::new(),
             done,
             snapshot: Mutex::new(None),
@@ -359,6 +375,18 @@ impl TunnelManager {
         lock(&self.entries)
             .iter()
             .filter_map(|entry| entry.snapshot())
+            .collect()
+    }
+
+    pub(crate) fn list_with_hosts(&self) -> Vec<(Vec<Uuid>, Vec<String>, TunnelSnapshot)> {
+        lock(&self.entries)
+            .iter()
+            .filter_map(|entry| {
+                let snapshot = entry.snapshot()?;
+                let hosts = lock(&entry.chain_host_ids).clone();
+                let aliases = lock(&entry.chain_host_aliases).clone();
+                Some((hosts, aliases, snapshot))
+            })
             .collect()
     }
 
@@ -402,8 +430,8 @@ impl TunnelManager {
         self.stop_matching(|entry| entry.involves(host_id))
     }
 
-    pub(crate) async fn stop_for_host_async(&self, host_id: Uuid) -> usize {
-        self.stop_matching_async(|entry| entry.involves(host_id))
+    pub(crate) async fn stop_for_host_ids_async(&self, host_id: Uuid) -> Vec<Uuid> {
+        self.stop_matching_ids_async(|entry| entry.involves(host_id))
             .await
     }
 
@@ -417,6 +445,10 @@ impl TunnelManager {
 
     pub(crate) async fn stop_all_async(&self) -> usize {
         self.stop_matching_async(|_| true).await
+    }
+
+    pub(crate) async fn stop_all_ids_async(&self) -> Vec<Uuid> {
+        self.stop_matching_ids_async(|_| true).await
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -435,6 +467,10 @@ impl TunnelManager {
     }
 
     async fn stop_matching_async(&self, matches: impl Fn(&TunnelEntry) -> bool) -> usize {
+        self.stop_matching_ids_async(matches).await.len()
+    }
+
+    async fn stop_matching_ids_async(&self, matches: impl Fn(&TunnelEntry) -> bool) -> Vec<Uuid> {
         let matched: Vec<_> = {
             let entries = lock(&self.entries);
             entries
@@ -446,14 +482,18 @@ impl TunnelManager {
                 })
                 .collect()
         };
-        let stopped = matched.iter().filter(|(_, newly)| *newly).count();
-        if stopped > 0 {
+        let stopped_ids: Vec<Uuid> = matched
+            .iter()
+            .filter(|(_, newly)| *newly)
+            .map(|(entry, _)| entry.id)
+            .collect();
+        if !stopped_ids.is_empty() {
             self.notify();
         }
         for (entry, _) in matched {
             entry.wait_done().await;
         }
-        stopped
+        stopped_ids
     }
 
     pub(crate) fn dismiss(&self, id: Uuid) {
@@ -498,7 +538,12 @@ impl BoundTunnel<'_> {
     ) -> Result<TunnelSnapshot, RemoteFailure> {
         if let Ok(resolved) = resolve_ssh_chain(self.host, hosts) {
             let mut ids = lock(&self.reservation.entry.chain_host_ids);
-            *ids = resolved.into_iter().map(|hop| hop.id).collect();
+            *ids = resolved.iter().map(|hop| hop.id).collect();
+            let mut aliases = lock(&self.reservation.entry.chain_host_aliases);
+            *aliases = resolved
+                .iter()
+                .map(|hop| hop.alias.trim().to_ascii_lowercase())
+                .collect();
         }
         limits.keepalive = true;
         limits.command_timeout = None;

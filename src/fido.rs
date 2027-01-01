@@ -585,8 +585,10 @@ struct WindowsHardwareOperationGuard(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 impl WindowsHardwareOperationGuard {
     fn acquire() -> Result<Self, FidoError> {
-        let name = "Local\\codex-hosts-hardware-auth-v1\0"
+        let mutex_name = storage::sandbox_mutex_name("codex-hosts-hardware-auth-v1");
+        let name = mutex_name
             .encode_utf16()
+            .chain(std::iter::once(0))
             .collect::<Vec<_>>();
         let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if handle.is_null() {
@@ -997,7 +999,9 @@ fn handle_directories() -> Vec<PathBuf> {
     if let Ok(directory) = storage::data_directory() {
         directories.push(directory.join("keys"));
     }
-    if let Some(profile) = env::var_os("USERPROFILE") {
+    if !storage::test_sandbox_active()
+        && let Some(profile) = env::var_os("USERPROFILE")
+    {
         directories.push(PathBuf::from(profile).join(".ssh"));
     }
     directories

@@ -1,9 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Write};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -26,7 +23,7 @@ pub(crate) const MAX_BATCH_HOSTS: usize = 256;
 pub(crate) const MAX_BATCH_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SINGLE_RESULT_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_EXEC_MANY_COMMANDS: usize = 64;
-const MAX_ALIAS_BYTES: usize = 256;
+pub(crate) const MAX_ALIAS_BYTES: usize = crate::model::MAX_ALIAS_BYTES;
 pub(crate) const MAX_TOOL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Serialize)]
@@ -199,6 +196,55 @@ struct BatchWorkResult {
     verified_host_keys: Vec<VerifiedHostKey>,
 }
 
+/// Visibility filter for active/historical tunnels and SFTP transfers.
+/// Fails closed: a chain is hidden unless every hop UUID is currently present
+/// in the store, served by an enabled provider, and not marked `codex_hidden`,
+/// and no hop alias matches a currently hidden profile.
+pub(crate) struct VisibleHostSet {
+    visible_ids: HashSet<uuid::Uuid>,
+    hidden_aliases: HashSet<String>,
+}
+
+impl VisibleHostSet {
+    pub(crate) fn from_store(store: &HostStore) -> Self {
+        let mut visible_ids = HashSet::new();
+        let mut hidden_aliases = HashSet::new();
+        for host in &store.hosts {
+            if host.advanced.codex_hidden {
+                hidden_aliases.insert(host.alias.trim().to_ascii_lowercase());
+            } else if store.serves(host) {
+                visible_ids.insert(host.id);
+            }
+        }
+        Self {
+            visible_ids,
+            hidden_aliases,
+        }
+    }
+
+    pub(crate) fn hides_chain(
+        &self,
+        chain_ids: &[uuid::Uuid],
+        chain_aliases: &[String],
+        primary_alias: &str,
+        verified_keys: &[VerifiedHostKey],
+    ) -> bool {
+        chain_ids.is_empty()
+            || chain_ids.iter().any(|id| !self.visible_ids.contains(id))
+            || chain_aliases.iter().any(|alias| {
+                self.hidden_aliases
+                    .contains(&alias.trim().to_ascii_lowercase())
+            })
+            || self
+                .hidden_aliases
+                .contains(&primary_alias.trim().to_ascii_lowercase())
+            || verified_keys.iter().any(|key| {
+                self.hidden_aliases
+                    .contains(&key.alias.trim().to_ascii_lowercase())
+            })
+    }
+}
+
 pub(crate) fn list_hosts(
     store: &HostStore,
     tags: Vec<String>,
@@ -237,7 +283,11 @@ pub(crate) fn list_hosts(
             .then(|| host.agent_key_fingerprint.clone()),
             jump_host: host
                 .jump_host
-                .and_then(|id| store.hosts.iter().find(|item| item.id == id))
+                .and_then(|id| {
+                    store
+                        .served_hosts()
+                        .find(|item| item.id == id && !item.advanced.codex_hidden)
+                })
                 .map(|item| item.alias.clone()),
             verified: host.verified,
             auth_persistence: host.effective_auth_persistence(),
@@ -296,6 +346,7 @@ pub(crate) struct BatchOptions {
     pub(crate) timeouts: BatchTimeouts,
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) continue_on_error: bool,
+    pub(crate) request_id: rmcp::model::RequestId,
 }
 
 /// Runs every host as a task on the caller's runtime. Dropping the returned
@@ -314,6 +365,7 @@ pub(crate) async fn execute_batch(
         timeouts,
         timeout_ms,
         continue_on_error,
+        request_id,
     } = options;
     let hosts = resolve_batch_hosts(&store, &aliases)?;
     let snapshot = Arc::new(store.hosts);
@@ -343,6 +395,23 @@ pub(crate) async fn execute_batch(
     let per_host_output_bytes =
         (MAX_BATCH_OUTPUT_BYTES / hosts.len()).min(MAX_SINGLE_RESULT_OUTPUT_BYTES);
     let batch_scope = uuid::Uuid::new_v4();
+    // Register shared batch hosts (any host referenced as a jump hop by a host
+    // in the batch or appearing multiple times) so completed single-use PerCall
+    // leaf hops free their pool slots immediately while shared jumps stay
+    // protected from capacity eviction for the full batch lifetime.
+    let mut shared_hosts = std::collections::HashSet::new();
+    let mut seen_targets = std::collections::HashSet::new();
+    for host in &hosts {
+        if !seen_targets.insert(host.id) {
+            shared_hosts.insert(host.id);
+        }
+        if let Ok(chain) = crate::model::resolve_ssh_chain(host, &snapshot) {
+            for hop in chain.iter().take(chain.len().saturating_sub(1)) {
+                shared_hosts.insert(hop.id);
+            }
+        }
+    }
+    ssh::start_batch_scope(batch_scope, shared_hosts);
     // Clears the scope's pool bookkeeping even when the batch is cancelled.
     struct ScopeGuard(uuid::Uuid);
     impl Drop for ScopeGuard {
@@ -350,111 +419,134 @@ pub(crate) async fn execute_batch(
             ssh::finish_batch_scope(self.0);
         }
     }
-    let _scope_guard = ScopeGuard(batch_scope);
+    let scope_guard = Arc::new(ScopeGuard(batch_scope));
     let started_at = Instant::now();
     activity.running();
     let deadline = timeout_ms.map(|millis| started_at + timeout_duration(millis));
-    let queue = Arc::new(Mutex::new(
-        hosts
+    struct BatchQueue {
+        pending: VecDeque<(usize, HostProfile)>,
+        stopped: bool,
+    }
+    let queue = Arc::new(Mutex::new(BatchQueue {
+        pending: hosts
             .into_iter()
             .enumerate()
             .collect::<VecDeque<(usize, HostProfile)>>(),
-    ));
+        stopped: false,
+    }));
     let results = Arc::new(Mutex::new(
         (0..aliases.len())
             .map(|_| None)
             .collect::<Vec<Option<BatchWorkResult>>>(),
     ));
-    let stop = Arc::new(AtomicBool::new(false));
     let action = Arc::new(action);
 
+    let call_session = crate::bitwarden::current_call_session();
     let mut workers = JoinSet::new();
     for _ in 0..concurrency {
         let queue = Arc::clone(&queue);
         let results = Arc::clone(&results);
-        let stop = Arc::clone(&stop);
         let snapshot = Arc::clone(&snapshot);
         let action = Arc::clone(&action);
         let timeouts = Arc::clone(&timeouts);
-        workers.spawn(async move {
-            loop {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let Some((index, host)) = queue.lock().ok().and_then(|mut queue| queue.pop_front())
-                else {
-                    break;
-                };
-                let total_timeout =
-                    deadline.map(|value| value.saturating_duration_since(Instant::now()));
-                let outcome = if total_timeout == Some(Duration::ZERO) {
-                    Err(failure_for_alias(
-                        &host.alias,
-                        "BATCH_TIMEOUT",
-                        "The whole-batch deadline expired before this host started.",
-                    ))
-                } else {
-                    let (connect_timeout_ms, command_timeout_ms) = timeouts(&host);
-                    let mut operation_limits =
-                        limits(connect_timeout_ms, command_timeout_ms, total_timeout);
-                    operation_limits.output_bytes = Some(per_host_output_bytes);
-                    operation_limits.batch_scope = Some(batch_scope);
-                    operation_limits.retain_sessions = true;
-                    operation_limits.approved = approved;
-                    match action.as_ref() {
-                        BatchAction::Probe => {
-                            connection::probe_async(&host, snapshot.as_slice(), operation_limits)
+        let worker_session = call_session.clone();
+        let worker_scope = Arc::clone(&scope_guard);
+        workers.spawn(crate::bitwarden::with_call_session(
+            worker_session,
+            async move {
+                let _worker_scope = worker_scope;
+                loop {
+                    let Some((index, host)) = queue.lock().ok().and_then(|mut state| {
+                        if state.stopped {
+                            None
+                        } else {
+                            state.pending.pop_front()
+                        }
+                    }) else {
+                        break;
+                    };
+                    let total_timeout =
+                        deadline.map(|value| value.saturating_duration_since(Instant::now()));
+                    let outcome = if total_timeout == Some(Duration::ZERO) {
+                        Err(failure_for_alias(
+                            &host.alias,
+                            "BATCH_TIMEOUT",
+                            "The whole-batch deadline expired before this host started.",
+                        ))
+                    } else {
+                        let (connect_timeout_ms, command_timeout_ms) = timeouts(&host);
+                        let mut operation_limits =
+                            limits(connect_timeout_ms, command_timeout_ms, total_timeout);
+                        operation_limits.output_bytes = Some(per_host_output_bytes);
+                        operation_limits.batch_scope = Some(batch_scope);
+                        operation_limits.retain_sessions = true;
+                        operation_limits.approved = approved;
+                        match action.as_ref() {
+                            BatchAction::Probe => {
+                                connection::probe_async(
+                                    &host,
+                                    snapshot.as_slice(),
+                                    operation_limits,
+                                )
                                 .await
-                        }
-                        BatchAction::Exec(command) => {
-                            connection::execute_with_input_async(
-                                &host,
-                                snapshot.as_slice(),
-                                command,
-                                None,
-                                operation_limits,
-                            )
-                            .await
-                        }
-                        BatchAction::CliQuery(command) => {
-                            if host.protocol != Protocol::Ssh {
-                                Err(RemoteFailure::new(
-                                    "SSH_REQUIRED",
-                                    "The device CLI query mode requires an SSH host.",
-                                ))
-                            } else {
-                                ssh::execute_cli_query(&host, &snapshot, command, operation_limits)
+                            }
+                            BatchAction::Exec(command) => {
+                                connection::execute_with_input_async(
+                                    &host,
+                                    snapshot.as_slice(),
+                                    command,
+                                    None,
+                                    operation_limits,
+                                )
+                                .await
+                            }
+                            BatchAction::CliQuery(command) => {
+                                if host.protocol != Protocol::Ssh {
+                                    Err(RemoteFailure::new(
+                                        "SSH_REQUIRED",
+                                        "The device CLI query mode requires an SSH host.",
+                                    ))
+                                } else {
+                                    ssh::execute_cli_query(
+                                        &host,
+                                        &snapshot,
+                                        command,
+                                        operation_limits,
+                                    )
                                     .await
+                                }
                             }
                         }
-                    }
-                };
-                let work_result = match outcome {
-                    Ok(mut result) => {
-                        limit_result_output(&mut result, per_host_output_bytes);
-                        BatchWorkResult {
-                            verified_host_keys: result.verified_host_keys.clone(),
-                            item: BatchItem::Success(result),
+                    };
+                    let work_result = match outcome {
+                        Ok(mut result) => {
+                            limit_result_output(&mut result, per_host_output_bytes);
+                            BatchWorkResult {
+                                verified_host_keys: result.verified_host_keys.clone(),
+                                item: BatchItem::Success(result),
+                            }
                         }
-                    }
-                    Err(mut error) => {
-                        if error.host_alias.is_none() {
-                            error.host_alias = Some(host.alias.clone().into_boxed_str());
+                        Err(mut error) => {
+                            if error.host_alias.is_none() {
+                                error.host_alias = Some(host.alias.clone().into_boxed_str());
+                            }
+                            BatchWorkResult {
+                                item: BatchItem::Failure(error),
+                                verified_host_keys: Vec::new(),
+                            }
                         }
-                        BatchWorkResult {
-                            item: BatchItem::Failure(error),
-                            verified_host_keys: Vec::new(),
-                        }
+                    };
+                    if stops_batch(&work_result.item, continue_on_error)
+                        && let Ok(mut state) = queue.lock()
+                    {
+                        state.stopped = true;
                     }
-                };
-                if stops_batch(&work_result.item, continue_on_error) {
-                    stop.store(true, Ordering::Release);
+                    if let Ok(mut slots) = results.lock() {
+                        slots[index] = Some(work_result);
+                    }
                 }
-                if let Ok(mut slots) = results.lock() {
-                    slots[index] = Some(work_result);
-                }
-            }
-        });
+            },
+        ));
     }
     while let Some(joined) = workers.join_next().await {
         if let Err(error) = joined {
@@ -521,7 +613,7 @@ pub(crate) async fn execute_batch(
         results: values,
         summary,
     };
-    fit_batch_result_budget(&mut result, MAX_BATCH_OUTPUT_BYTES)?;
+    fit_batch_result_budget(&mut result, MAX_BATCH_OUTPUT_BYTES, &request_id)?;
     Ok(result)
 }
 
@@ -551,20 +643,120 @@ impl Write for CountingWriter {
     }
 }
 
-fn serialized_pretty_len(value: &impl Serialize) -> Result<usize, RemoteFailure> {
-    let mut writer = CountingWriter::default();
-    serde_json::to_writer_pretty(&mut writer, value)
+/// Measures the exact `rmcp` wire JSON-RPC response frame (including the
+/// `JsonRpcResponse` wrapper with the actual echoed `request_id`, the transport
+/// newline, `resultType: "complete"`, `structuredContent`, and JSON-encoded
+/// `content[0].text`) so budgets never undercount on stdio for any valid ID.
+fn serialized_mcp_len(
+    value: &impl Serialize,
+    request_id: &rmcp::model::RequestId,
+) -> Result<usize, RemoteFailure> {
+    let mut json = serde_json::to_value(value)
         .map_err(|error| RemoteFailure::new("SERIALIZE_FAILED", error.to_string()))?;
-    Ok(writer.bytes)
+    if let serde_json::Value::Object(fields) = &mut json {
+        fields
+            .entry("schema_version")
+            .or_insert_with(|| serde_json::json!(SCHEMA_VERSION));
+    }
+    let text = json.to_string();
+    let mut call_result =
+        rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]);
+    call_result.structured_content = Some(json);
+    call_result.result_type = Some(rmcp::model::ResultType::COMPLETE);
+    let rpc = rmcp::model::JsonRpcResponse {
+        jsonrpc: rmcp::model::JsonRpcVersion2_0,
+        id: request_id.clone(),
+        result: rmcp::model::ServerResult::CallToolResult(call_result),
+    };
+    let mut writer = CountingWriter::default();
+    serde_json::to_writer(&mut writer, &rpc)
+        .map_err(|error| RemoteFailure::new("SERIALIZE_FAILED", error.to_string()))?;
+    Ok(writer.bytes + 1)
 }
 
-fn fit_batch_result_budget(result: &mut BatchResult, limit: usize) -> Result<(), RemoteFailure> {
+/// Exact byte contribution of one UTF-8 byte across BOTH `structuredContent`
+/// (one JSON string encoding) and `content[0].text` (a second JSON string
+/// encoding of that JSON document).
+fn mcp_wire_byte_weight(byte: u8) -> usize {
+    match byte {
+        b'"' | b'\\' => 6,
+        b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 5,
+        0x00..=0x1f => 13,
+        _ => 2,
+    }
+}
+
+fn mcp_wire_str_len(value: &str) -> usize {
+    value.bytes().map(mcp_wire_byte_weight).sum()
+}
+
+/// Computes fair water-filling target wire lengths across non-empty output
+/// fields so the total wire reduction across one pass is at least `excess`.
+fn plan_wire_budget_targets(weights: &[usize], excess: usize) -> Vec<usize> {
+    let n = weights.len();
+    let mut targets = weights.to_vec();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]));
+    let mut remaining = excess;
+    for k in 0..n {
+        let cur = weights[order[k]];
+        let next = if k + 1 < n { weights[order[k + 1]] } else { 0 };
+        let width = k + 1;
+        let band = cur.saturating_sub(next).saturating_mul(width);
+        if remaining <= band {
+            let drop_each = remaining / width;
+            let extra = remaining % width;
+            for (j, &idx) in order.iter().take(width).enumerate() {
+                targets[idx] = cur
+                    .saturating_sub(drop_each)
+                    .saturating_sub(usize::from(j < extra));
+            }
+            return targets;
+        }
+        remaining = remaining.saturating_sub(band);
+    }
+    targets.fill(0);
+    targets
+}
+
+/// Truncates `value` in one pass to the longest valid UTF-8 prefix whose exact
+/// double-encoded MCP wire contribution is at most `target_wire`.
+fn truncate_utf8_to_wire_len(value: &mut String, target_wire: usize) -> bool {
+    if target_wire == 0 {
+        if value.is_empty() {
+            return false;
+        }
+        value.clear();
+        return true;
+    }
+    let mut wire = 0usize;
+    let mut end = 0usize;
+    let mut buf = [0u8; 4];
+    for (idx, ch) in value.char_indices() {
+        let encoded = ch.encode_utf8(&mut buf);
+        let step: usize = encoded.bytes().map(mcp_wire_byte_weight).sum();
+        if wire.saturating_add(step) > target_wire {
+            value.truncate(end);
+            return true;
+        }
+        wire = wire.saturating_add(step);
+        end = idx + encoded.len();
+    }
+    false
+}
+
+fn fit_batch_result_budget(
+    result: &mut BatchResult,
+    limit: usize,
+    request_id: &rmcp::model::RequestId,
+) -> Result<(), RemoteFailure> {
     loop {
-        let serialized = serialized_pretty_len(result)?;
+        let serialized = serialized_mcp_len(result, request_id)?;
         if serialized <= limit {
             return Ok(());
         }
-        if !trim_largest_batch_output(result, serialized - limit) {
+        let excess = serialized - limit;
+        if !trim_batch_outputs_once(result, excess) {
             return Err(RemoteFailure::new(
                 "BATCH_RESULT_TOO_LARGE",
                 "Batch metadata exceeded the final serialized-output budget.",
@@ -573,47 +765,56 @@ fn fit_batch_result_budget(result: &mut BatchResult, limit: usize) -> Result<(),
     }
 }
 
-fn trim_largest_batch_output(result: &mut BatchResult, requested: usize) -> bool {
-    let mut largest = None;
+fn trim_batch_outputs_once(result: &mut BatchResult, excess: usize) -> bool {
+    let mut fields: Vec<(usize, bool, usize)> = Vec::new();
     for (index, item) in result.results.iter().enumerate() {
         let BatchItem::Success(item) = item else {
             continue;
         };
         for (stderr, value) in [(false, &item.stdout), (true, &item.stderr)] {
-            if largest
-                .as_ref()
-                .is_none_or(|(_, _, length)| value.len() > *length)
-            {
-                largest = Some((index, stderr, value.len()));
+            if !value.is_empty() {
+                fields.push((index, stderr, mcp_wire_str_len(value)));
             }
         }
     }
-    let Some((index, stderr, length)) = largest.filter(|(_, _, length)| *length > 0) else {
+    if fields.is_empty() {
         return false;
-    };
-    let BatchItem::Success(item) = &mut result.results[index] else {
-        unreachable!();
-    };
-    let value = if stderr {
-        &mut item.stderr
-    } else {
-        &mut item.stdout
-    };
-    truncate_utf8(value, length.saturating_sub(requested.min(length)));
-    item.output_truncated = true;
-    true
+    }
+    let weights: Vec<usize> = fields.iter().map(|(_, _, weight)| *weight).collect();
+    let targets = plan_wire_budget_targets(&weights, excess);
+    let mut trimmed = false;
+    for ((index, stderr, weight), target) in fields.into_iter().zip(targets) {
+        if target >= weight {
+            continue;
+        }
+        let BatchItem::Success(item) = &mut result.results[index] else {
+            unreachable!();
+        };
+        let value = if stderr {
+            &mut item.stderr
+        } else {
+            &mut item.stdout
+        };
+        if truncate_utf8_to_wire_len(value, target) {
+            item.output_truncated = true;
+            trimmed = true;
+        }
+    }
+    trimmed
 }
 
 pub(crate) fn fit_many_result_budget(
     result: &mut crate::ssh::RemoteManyResult,
     limit: usize,
+    request_id: &rmcp::model::RequestId,
 ) -> Result<(), RemoteFailure> {
     loop {
-        let serialized = serialized_pretty_len(result)?;
+        let serialized = serialized_mcp_len(result, request_id)?;
         if serialized <= limit {
             return Ok(());
         }
-        if !trim_largest_many_output(result, serialized - limit) {
+        let excess = serialized - limit;
+        if !trim_many_outputs_once(result, excess) {
             return Err(RemoteFailure::new(
                 "EXEC_MANY_RESULT_TOO_LARGE",
                 "Multi-command metadata exceeded the final serialized-output budget.",
@@ -622,30 +823,37 @@ pub(crate) fn fit_many_result_budget(
     }
 }
 
-fn trim_largest_many_output(result: &mut crate::ssh::RemoteManyResult, requested: usize) -> bool {
-    let mut largest = None;
+fn trim_many_outputs_once(result: &mut crate::ssh::RemoteManyResult, excess: usize) -> bool {
+    let mut fields: Vec<(usize, bool, usize)> = Vec::new();
     for (index, item) in result.results.iter().enumerate() {
         for (stderr, value) in [(false, &item.stdout), (true, &item.stderr)] {
-            if largest
-                .as_ref()
-                .is_none_or(|(_, _, length)| value.len() > *length)
-            {
-                largest = Some((index, stderr, value.len()));
+            if !value.is_empty() {
+                fields.push((index, stderr, mcp_wire_str_len(value)));
             }
         }
     }
-    let Some((index, stderr, length)) = largest.filter(|(_, _, length)| *length > 0) else {
+    if fields.is_empty() {
         return false;
-    };
-    let item = &mut result.results[index];
-    let value = if stderr {
-        &mut item.stderr
-    } else {
-        &mut item.stdout
-    };
-    truncate_utf8(value, length.saturating_sub(requested.min(length)));
-    item.output_truncated = true;
-    true
+    }
+    let weights: Vec<usize> = fields.iter().map(|(_, _, weight)| *weight).collect();
+    let targets = plan_wire_budget_targets(&weights, excess);
+    let mut trimmed = false;
+    for ((index, stderr, weight), target) in fields.into_iter().zip(targets) {
+        if target >= weight {
+            continue;
+        }
+        let item = &mut result.results[index];
+        let value = if stderr {
+            &mut item.stderr
+        } else {
+            &mut item.stdout
+        };
+        if truncate_utf8_to_wire_len(value, target) {
+            item.output_truncated = true;
+            trimmed = true;
+        }
+    }
+    trimmed
 }
 
 fn truncate_utf8(value: &mut String, limit: usize) {
@@ -802,6 +1010,7 @@ pub(crate) fn limits(
         retain_sessions: false,
         keepalive: false,
         approved: false,
+        enforce_mcp_policy: true,
     }
 }
 
@@ -905,10 +1114,12 @@ pub(crate) fn find_host_in<'a>(
 }
 
 pub(crate) fn validate_alias(alias: &str) -> Result<(), RemoteFailure> {
-    if alias.trim().is_empty() || alias.len() > MAX_ALIAS_BYTES {
+    if !crate::model::valid_alias(alias) {
         return Err(RemoteFailure::new(
             "ALIAS_INVALID",
-            format!("A host alias must contain 1 to {MAX_ALIAS_BYTES} UTF-8 bytes."),
+            format!(
+                "A host alias must contain 1 to {MAX_ALIAS_BYTES} UTF-8 bytes without control characters."
+            ),
         ));
     }
     Ok(())
@@ -1154,12 +1365,27 @@ mod tests {
                 cancelled: 0,
             },
         };
-        fit_batch_result_budget(&mut result, 4096).unwrap();
-        assert!(serialized_pretty_len(&result).unwrap() <= 4096);
+        let request_id = rmcp::model::NumberOrString::Number(1);
+        fit_batch_result_budget(&mut result, 4096, &request_id).unwrap();
+        assert!(serialized_mcp_len(&result, &request_id).unwrap() <= 4096);
         assert!(result.results.iter().any(|item| matches!(
             item,
             BatchItem::Success(output) if output.output_truncated
         )));
+    }
+
+    #[test]
+    fn list_hosts_redacts_hidden_jump_aliases() {
+        let mut jump = HostProfile::new("secret-jump".into());
+        jump.advanced.codex_hidden = true;
+        let mut target = HostProfile::new("visible-target".into());
+        target.jump_host = Some(jump.id);
+        let mut store = HostStore::default();
+        store.hosts = vec![jump, target];
+        let listed = list_hosts(&store, Vec::new()).unwrap();
+        assert_eq!(listed.hosts.len(), 1);
+        assert_eq!(listed.hosts[0].alias, "visible-target");
+        assert_eq!(listed.hosts[0].jump_host, None);
     }
 
     #[test]
@@ -1183,5 +1409,142 @@ mod tests {
             timeout_duration(u64::MAX),
             Duration::from_millis(MAX_TOOL_TIMEOUT_MS)
         );
+    }
+
+    #[test]
+    fn budget_estimator_never_undercounts_rmcp_complete_envelope() {
+        for request_id in [
+            rmcp::model::NumberOrString::Number(1),
+            rmcp::model::NumberOrString::String(std::sync::Arc::from("\0".repeat(128))),
+        ] {
+            let mut many = crate::ssh::RemoteManyResult {
+                status: "ok",
+                alias: "lab".into(),
+                failure: None,
+                trace_warning: None,
+                results: vec![crate::ssh::RemoteCommandResult {
+                    index: 0,
+                    status: "ok",
+                    execution: None,
+                    exit_code: Some(0),
+                    stdout: "x".repeat(4000),
+                    stderr: String::new(),
+                    output_truncated: false,
+                    error_code: None,
+                    error_message: None,
+                }],
+                host_fingerprint: None,
+                host_key_algorithm: None,
+                auth_key_fingerprint: None,
+                verified_host_keys: Vec::new(),
+            };
+            let limit = 2048;
+            fit_many_result_budget(&mut many, limit, &request_id).unwrap();
+            let mut json = serde_json::to_value(&many).unwrap();
+            json.as_object_mut()
+                .unwrap()
+                .insert("schema_version".into(), serde_json::json!(SCHEMA_VERSION));
+            let mut call_result =
+                rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                    json.to_string(),
+                )]);
+            call_result.structured_content = Some(json);
+            call_result.result_type = Some(rmcp::model::ResultType::COMPLETE);
+            let rpc = rmcp::model::JsonRpcResponse {
+                jsonrpc: rmcp::model::JsonRpcVersion2_0,
+                id: request_id,
+                result: rmcp::model::ServerResult::CallToolResult(call_result),
+            };
+            let wire = serde_json::to_vec(&rpc).unwrap();
+            assert!(
+                wire.len() < limit,
+                "actual JSON-RPC wire frame length {} exceeded limit {limit}",
+                wire.len() + 1
+            );
+        }
+    }
+
+    #[test]
+    fn visible_host_set_fails_closed_for_hidden_removed_or_unserved_hops() {
+        let mut store = HostStore::default();
+        let visible = HostProfile::new("web".into());
+        let mut hidden = HostProfile::new("secret".into());
+        hidden.advanced.codex_hidden = true;
+        store.hosts.push(visible.clone());
+        store.hosts.push(hidden.clone());
+        let set = VisibleHostSet::from_store(&store);
+        assert!(!set.hides_chain(&[visible.id], &["web".into()], "web", &[]));
+        assert!(set.hides_chain(&[hidden.id], &["secret".into()], "secret", &[]));
+        // Moved hidden host whose old UUID is no longer in store (e.g. Keep Both -> web-2)
+        // must remain hidden instead of re-exposing historical snapshots.
+        assert!(set.hides_chain(&[uuid::Uuid::new_v4()], &["old-web".into()], "old-web", &[],));
+        // An alias discovered during vault admission inside
+        // verified_host_keys that now matches a hidden profile hides the snapshot.
+        let hidden_key = VerifiedHostKey {
+            host_id: visible.id,
+            alias: "secret".into(),
+            fingerprint: "SHA256:abc".into(),
+            algorithm: "ssh-ed25519".into(),
+            verified_at_unix: 1,
+        };
+        assert!(set.hides_chain(
+            &[visible.id],
+            &["web".into()],
+            "web",
+            std::slice::from_ref(&hidden_key),
+        ));
+    }
+
+    #[test]
+    fn batch_budget_trims_256_hosts_in_one_pass_within_exact_wire_limit() {
+        let request_id = rmcp::model::NumberOrString::Number(7);
+        let mut results = Vec::with_capacity(MAX_BATCH_HOSTS);
+        for i in 0..MAX_BATCH_HOSTS {
+            results.push(BatchItem::Success(crate::ssh::RemoteResult {
+                trace_warning: None,
+                log_filter_result: None,
+                status: "ok",
+                alias: format!("host-{i:03}"),
+                exit_code: 0,
+                stdout: "a".repeat(32_768),
+                stderr: String::new(),
+                output_truncated: false,
+                sudo_user: None,
+                su_user: None,
+                host_fingerprint: None,
+                host_key_algorithm: None,
+                auth_key_fingerprint: None,
+                verified_host_keys: Vec::new(),
+            }));
+        }
+        let mut batch = BatchResult {
+            schema_version: SCHEMA_VERSION,
+            status: "ok",
+            action: "batch_exec",
+            duration_ms: 100,
+            results,
+            summary: BatchSummary {
+                requested: MAX_BATCH_HOSTS,
+                succeeded: MAX_BATCH_HOSTS,
+                remote_errors: 0,
+                failed: 0,
+                cancelled: 0,
+            },
+        };
+        let before = serialized_mcp_len(&batch, &request_id).unwrap();
+        assert!(before > MAX_BATCH_OUTPUT_BYTES);
+        assert!(trim_batch_outputs_once(
+            &mut batch,
+            before - MAX_BATCH_OUTPUT_BYTES
+        ));
+        let after = serialized_mcp_len(&batch, &request_id).unwrap();
+        assert!(
+            after <= MAX_BATCH_OUTPUT_BYTES,
+            "single pass must fit within budget: {after} > {MAX_BATCH_OUTPUT_BYTES}"
+        );
+        assert!(batch.results.iter().all(|item| match item {
+            BatchItem::Success(s) => s.output_truncated,
+            BatchItem::Failure(_) => false,
+        }));
     }
 }

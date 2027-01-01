@@ -109,7 +109,7 @@ async fn fake_cli_retries_an_initial_connection_failure_then_lists_and_reads_hos
             .unwrap()
             .is_some_and(|p| p.as_str() == PASSWORD)
     );
-    assert_eq!(item_facts(&item).unwrap().description, "P0 fake host");
+    assert_eq!(item_facts(&item).unwrap().description, "P0 fake host\nmore");
     assert_eq!(
         op.get_item(CREATED).await.unwrap_err().code(),
         "ONEPASSWORD_ITEM_MISSING"
@@ -127,6 +127,9 @@ fn write() -> HostWrite {
         password: FieldEdit::Set(Zeroizing::new(PASSWORD.into())),
         description: "saved by fake-op".into(),
         tags: vec!["offline".into()],
+        preserve_existing_description: false,
+        tag_delta: None,
+        tags_only: false,
         expected_revision: String::new(),
     }
 }

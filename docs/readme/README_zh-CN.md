@@ -3,7 +3,7 @@
 <p align="center">保存主机，掌握凭据，让 Codex 完成远程任务。</p>
 
 <p align="center">
-  <a href="../../Cargo.toml"><img src="https://img.shields.io/badge/version-0.4.6-2563eb" alt="v0.4.6" /></a>
+  <a href="../../Cargo.toml"><img src="https://img.shields.io/static/v1?label=version&message=0.4.6&color=2563eb" alt="v0.4.6" /></a>
   <a href="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml"><img src="https://github.com/Torinomii/codex-hosts/actions/workflows/release.yml/badge.svg" alt="Build release" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-D22128.svg" alt="Apache 2.0 许可证" /></a>
   <img src="https://img.shields.io/badge/Windows-10%2B-0078D4?logo=windows&logoColor=white" alt="Windows 10 或更高版本" />

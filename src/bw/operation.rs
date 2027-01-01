@@ -105,7 +105,23 @@ impl Control {
             progress.stage = stage;
             progress.since = Instant::now();
         }
-        progress.may_have_written |= stage == Stage::Writing;
+    }
+
+    /// Latches write uncertainty once a mutating CLI child process has
+    /// actually been spawned (preserving any uncertainty from earlier commands).
+    pub fn mark_dispatched(&self, stage: Stage) {
+        if stage != Stage::Writing {
+            return;
+        }
+        let mut progress = self
+            .0
+            .progress
+            .lock()
+            .expect("operation progress lock is not poisoned");
+        if progress.finished.is_some() {
+            return;
+        }
+        progress.may_have_written = true;
     }
 
     pub fn stop(&self, reason: Stop) {
@@ -202,7 +218,12 @@ mod tests {
         {
             let _scope = control.enter();
             let current = Control::current().unwrap();
-            current.begin(["item", "edit"].into_iter());
+            let stage = current.begin(["item", "edit"].into_iter());
+            assert!(
+                !current.snapshot().may_have_written,
+                "stage reporting before spawn must not latch write uncertainty"
+            );
+            current.mark_dispatched(stage);
             current.stage(Stage::Reading);
             current.stop(Stop::Cancelled);
             let snapshot = current.snapshot();
@@ -211,6 +232,15 @@ mod tests {
             assert_eq!(snapshot.stopped, Some(Stop::Cancelled));
         }
         assert!(Control::current().is_none());
+
+        // Stopping a control before a mutating command spawns
+        // returns CancelledBeforeSpawn without setting may_have_written.
+        let prespawn = Control::new(Duration::from_secs(10));
+        prespawn.stop(Stop::Cancelled);
+        let _scope = prespawn.enter();
+        let stage = prespawn.begin(["item", "edit"].into_iter());
+        assert_eq!(stage, Stage::Writing);
+        assert!(!prespawn.snapshot().may_have_written);
     }
 
     #[test]

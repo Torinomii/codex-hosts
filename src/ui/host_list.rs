@@ -935,18 +935,24 @@ impl HostsApp {
                                 quick_action = Some(QuickAction::Copy(host.alias.clone()));
                                 ui.close();
                             }
-                            let targets: Vec<HostGroup> = stores
+                            let copy_targets = stores.as_slice();
+                            let move_targets: Vec<HostGroup> = stores
                                 .iter()
                                 .copied()
                                 .filter(|group| *group != HostGroup::of(host))
                                 .collect();
-                            for (label, mode) in [
-                                (&copy_label, TransferMode::Copy),
-                                (&move_label, TransferMode::Move),
+                            for (label, mode, targets) in [
+                                (&copy_label, TransferMode::Copy, copy_targets),
+                                (&move_label, TransferMode::Move, move_targets.as_slice()),
                             ] {
                                 ui.add_enabled_ui(!targets.is_empty(), |ui| {
-                                    ui.menu_button(label, |ui| {
-                                        for target in &targets {
+                                    // egui's default SubMenuButton uses U+23F5 ("⏵"), which is
+                                    // absent from Windows UI fonts and falls back to "?".
+                                    egui::containers::menu::SubMenuButton::from_button(
+                                        egui::Button::new(label).right_text("›"),
+                                    )
+                                    .ui(ui, |ui| {
+                                        for target in targets {
                                             if ui
                                                 .button(self.catalog.text(target.label_key()))
                                                 .clicked()
@@ -956,7 +962,7 @@ impl HostsApp {
                                             }
                                         }
                                     })
-                                    .response
+                                    .0
                                     .on_disabled_hover_text(&no_target_hint);
                                 });
                             }
@@ -1550,6 +1556,7 @@ mod tests {
                 external_id: None,
                 item_name: alias.into(),
                 revision_date: "1".into(),
+                metadata_complete: false,
             });
             host
         };
@@ -1612,6 +1619,128 @@ mod tests {
             "test comes first, then copy and move"
         );
         assert!(moving.bottom() <= delete.top(), "delete comes last");
+    }
+
+    #[test]
+    fn context_menu_copy_includes_current_store_and_uses_renderable_submenu_arrow() {
+        for locale in ["en", "zh-CN", "zh-TW", "ja"] {
+            let context = egui::Context::default();
+            super::super::theme::configure_fonts(&context, locale);
+            let host = all_badges_profile();
+            let host_id = host.id;
+            let mut app = metadata_test_app(&context, locale, host);
+            app.store.bitwarden.cli_path = Some(std::path::PathBuf::from("C:/bw/bw.exe"));
+            app.store.bitwarden.profile = Some(crate::model::BitwardenProfile::default());
+            let menu = open_menu(&mut app, &context, "example");
+            let painted = super::super::tests::painted_texts(&menu.shapes);
+            assert!(
+                !painted
+                    .iter()
+                    .any(|(text, _, _)| text.contains('⏵') || text.contains('?')),
+                "{locale}: submenu indicator must not use missing glyph or '?': {painted:?}"
+            );
+            assert!(
+                painted.iter().any(|(text, _, _)| text.contains('›')),
+                "{locale}: expected renderable submenu chevron"
+            );
+            // Verify actual glyph availability in the configured font stack, not just text.
+            let has_chevron = context.fonts_mut(|fonts| {
+                let font = egui::FontId::proportional(14.0);
+                let chevron = fonts.layout_no_wrap("›".to_owned(), font.clone(), Color32::WHITE);
+                let question = fonts.layout_no_wrap("?".to_owned(), font, Color32::WHITE);
+                let glyph_uv = |g: &egui::Galley| {
+                    g.rows
+                        .first()
+                        .and_then(|row| row.glyphs.first())
+                        .map(|glyph| glyph.uv_rect)
+                };
+                glyph_uv(&chevron) != glyph_uv(&question)
+            });
+            assert!(
+                has_chevron,
+                "{locale}: '›' must resolve to a real glyph in the configured Windows fonts"
+            );
+
+            // Hovering "Copy to" shows the host's own store (Local) as well as Bitwarden.
+            let copy = find_text_rect(&menu.shapes, app.catalog.text("transfer_menu_copy"))
+                .unwrap_or_else(|| panic!("{locale}: copy menu"));
+            list_frame(
+                &mut app,
+                &context,
+                340.0,
+                vec![egui::Event::PointerMoved(copy.center())],
+            );
+            let copy_sub = list_frame(
+                &mut app,
+                &context,
+                340.0,
+                vec![egui::Event::PointerMoved(copy.center())],
+            );
+            let local_label = app.catalog.text("group_local").to_owned();
+            let bw_label = app.catalog.text("group_bitwarden").to_owned();
+            let copy_targets: Vec<_> = super::super::tests::painted_texts(&copy_sub.shapes)
+                .into_iter()
+                .filter(|(_, rect, _)| rect.left() > copy.right())
+                .collect();
+            let local_item = copy_targets
+                .iter()
+                .find(|(text, _, _)| text == &local_label)
+                .map(|(_, rect, _)| *rect)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{locale}: Copy to missing current store {local_label:?}: {copy_targets:?}"
+                    )
+                });
+            assert!(
+                copy_targets.iter().any(|(text, _, _)| text == &bw_label),
+                "{locale}: Copy to missing Bitwarden: {copy_targets:?}"
+            );
+
+            // Clicking Local opens the transfer dialog in Copy mode targeting Local.
+            list_frame(
+                &mut app,
+                &context,
+                340.0,
+                click(local_item.center(), egui::PointerButton::Primary),
+            );
+            let prompt = app
+                .transfer_prompt
+                .as_ref()
+                .unwrap_or_else(|| panic!("{locale}: expected copy dialog"));
+            assert_eq!(prompt.ids, vec![host_id]);
+            assert_eq!(prompt.mode, TransferMode::Copy);
+            assert_eq!(prompt.target, HostGroup::Local);
+            app.transfer_prompt = None;
+
+            // Hovering "Move to" excludes Local and offers only Bitwarden.
+            let menu = open_menu(&mut app, &context, "example");
+            let moving = find_text_rect(&menu.shapes, app.catalog.text("transfer_menu_move"))
+                .unwrap_or_else(|| panic!("{locale}: move menu"));
+            list_frame(
+                &mut app,
+                &context,
+                340.0,
+                vec![egui::Event::PointerMoved(moving.center())],
+            );
+            let move_sub = list_frame(
+                &mut app,
+                &context,
+                340.0,
+                vec![egui::Event::PointerMoved(moving.center())],
+            );
+            let move_targets: Vec<_> = super::super::tests::painted_texts(&move_sub.shapes)
+                .into_iter()
+                .filter(|(_, rect, _)| rect.left() > moving.right())
+                .collect();
+            assert!(
+                !move_targets.iter().any(|(text, _, _)| text == &local_label),
+                "{locale}: Move to must exclude current store: {move_targets:?}"
+            );
+            assert!(
+                move_targets.iter().any(|(text, _, _)| text == &bw_label),
+                "{locale}: Move to missing Bitwarden: {move_targets:?}"
+            );
+        }
     }
 
     #[test]

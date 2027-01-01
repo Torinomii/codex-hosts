@@ -75,6 +75,8 @@ fn parse(check: Check, prompt: &str, bytes: &[u8]) -> Result<bool, RemoteFailure
             || line.starts_with('%')
             || line.ends_with(['#', '>'])
             || pager_prompt(line.as_bytes())
+            || super::device::needs_reply_completed(line.as_bytes())
+            || super::device::is_unambiguous_config_view_prompt(line)
             || line.ends_with('?')
         {
             return Err(incomplete());
@@ -113,25 +115,101 @@ fn prompt_received(bytes: &[u8], prompt: &str) -> Result<bool, RemoteFailure> {
     Ok(false)
 }
 
+enum TailDisposition {
+    Normal,
+    PendingPromptPrefix,
+    Reject,
+}
+
+fn classify_trace_tail(tail: &[u8], prompt: &str) -> TailDisposition {
+    if std::str::from_utf8(tail).is_ok_and(super::device::is_unsolicited_notification) {
+        return TailDisposition::Normal;
+    }
+    if pager_prompt(tail)
+        || tail.ends_with(b"?")
+        || (tail.ends_with(b"#") && tail != prompt.as_bytes())
+    {
+        return TailDisposition::Reject;
+    }
+    if super::device::needs_reply_completed(tail) {
+        if !tail.is_empty() && tail.len() < prompt.len() && prompt.as_bytes().starts_with(tail) {
+            return TailDisposition::PendingPromptPrefix;
+        }
+        // An unterminated credential-looking suffix ending in `:` (such as
+        // `Login:` before ` enabled\r\n`) may be ordinary output split across
+        // packets; arm the short pending-tail deadline instead of rejecting
+        // immediately, while completed challenges still fail on settlement.
+        if tail.ends_with(b":")
+            && std::str::from_utf8(tail).is_ok_and(super::device::is_credential_challenge_line)
+        {
+            return TailDisposition::PendingPromptPrefix;
+        }
+        return TailDisposition::Reject;
+    }
+    if super::device::needs_reply(tail) {
+        // Bare credential words (`Login`, `Password`, `Username`, `Passcode`)
+        // without a colon or newline may be ordinary text split across packets;
+        // settle briefly before rejecting as an interactive challenge.
+        return TailDisposition::PendingPromptPrefix;
+    }
+    TailDisposition::Normal
+}
+
+trait TraceReader {
+    async fn wait(&mut self) -> Option<ChannelMsg>;
+}
+
+impl TraceReader for russh::ChannelReadHalf {
+    async fn wait(&mut self) -> Option<ChannelMsg> {
+        russh::ChannelReadHalf::wait(self).await
+    }
+}
+
 async fn check(shell: &mut Shell, kind: Check) -> Result<bool, RemoteFailure> {
     shell
         .writer
         .data(format!("{}\r", kind.command()).as_bytes())
         .await
         .map_err(|_| incomplete())?;
+    check_messages(&shell.prompt, kind, &mut shell.reader).await
+}
+
+async fn check_messages(
+    prompt: &str,
+    kind: Check,
+    reader: &mut impl TraceReader,
+) -> Result<bool, RemoteFailure> {
     let mut bytes = Vec::<u8>::new();
+    let mut prompt_deadline: Option<tokio::time::Instant> = None;
+    let mut prefix_deadline: Option<tokio::time::Instant> = None;
+    let mut pending_tail: Option<Vec<u8>> = None;
     loop {
-        let message = if prompt_received(&bytes, &shell.prompt)? {
-            // A split error, a premature EOF or more text invalidates the prompt.
-            match tokio::time::timeout(Duration::from_millis(150), shell.reader.wait()).await {
-                Err(_) => return parse(kind, &shell.prompt, &bytes),
-                Ok(message) => message,
+        let message = if let Some(at) = prompt_deadline {
+            if tokio::time::Instant::now() >= at {
+                return parse(kind, prompt, &bytes);
+            }
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(at) => return parse(kind, prompt, &bytes),
+                message = reader.wait() => message,
+            }
+        } else if let Some(at) = prefix_deadline {
+            if tokio::time::Instant::now() >= at {
+                return Err(incomplete());
+            }
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(at) => return Err(incomplete()),
+                message = reader.wait() => message,
             }
         } else {
-            shell.reader.wait().await
+            reader.wait().await
         };
         match message {
             Some(ChannelMsg::Data { data }) => {
+                if data.is_empty() {
+                    continue;
+                }
                 if bytes.len().saturating_add(data.len()) > 16 * 1024 {
                     return Err(incomplete());
                 }
@@ -143,17 +221,29 @@ async fn check(shell: &mut Shell, kind: Check) -> Result<bool, RemoteFailure> {
                     }
                     bytes.push(byte);
                 }
+                prompt_deadline = None;
                 let tail = bytes
                     .rsplit(|b| *b == b'\n')
                     .next()
                     .unwrap_or_default()
                     .trim_ascii();
-                if !std::str::from_utf8(tail).is_ok_and(super::device::is_unsolicited_notification)
-                    && (pager_prompt(tail)
-                        || tail.ends_with(b"?")
-                        || (tail.ends_with(b"#") && tail != shell.prompt.as_bytes()))
-                {
-                    return Err(incomplete());
+                match classify_trace_tail(tail, prompt) {
+                    TailDisposition::Normal => {
+                        prefix_deadline = None;
+                        pending_tail = None;
+                        if prompt_received(&bytes, prompt)? {
+                            prompt_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(150));
+                        }
+                    }
+                    TailDisposition::PendingPromptPrefix => {
+                        if pending_tail.as_deref() != Some(tail) {
+                            pending_tail = Some(tail.to_vec());
+                            prefix_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(150));
+                        }
+                    }
+                    TailDisposition::Reject => return Err(incomplete()),
                 }
             }
             Some(ChannelMsg::Success | ChannelMsg::WindowAdjusted { .. }) => {}
@@ -178,3 +268,128 @@ pub(crate) async fn baseline(
 
 #[cfg(test)]
 mod simulation;
+
+#[cfg(test)]
+mod round2_tests {
+    use super::*;
+
+    #[test]
+    fn trace_parser_rejects_completed_interactive_confirmations() {
+        assert!(
+            parse(Check::Debug, "lab#", b"show debug\r\n[confirm]\r\nlab#").is_err(),
+            "confirmation challenge must not be interpreted as active debug state"
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_accepts_prompt_named_login_split_across_messages_and_rejects_stall() {
+        use std::collections::VecDeque;
+
+        struct QueueReader(VecDeque<Vec<u8>>);
+        impl TraceReader for QueueReader {
+            async fn wait(&mut self) -> Option<ChannelMsg> {
+                match self.0.pop_front() {
+                    Some(bytes) => Some(ChannelMsg::Data { data: bytes.into() }),
+                    None => {
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    }
+                }
+            }
+        }
+
+        let mut split = QueueReader(VecDeque::from([
+            b"show debug\r\nlogin".to_vec(),
+            b"# ".to_vec(),
+        ]));
+        assert!(
+            check_messages("login#", Check::Debug, &mut split)
+                .await
+                .unwrap()
+        );
+
+        let mut stalled = QueueReader(VecDeque::from([b"show debug\r\nlogin".to_vec()]));
+        let err = check_messages("login#", Check::Debug, &mut stalled)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "CLI_TRACE_INCOMPLETE");
+
+        // Repeated non-data channel messages must not restart the
+        // prefix-settlement deadline.
+        struct NoisyPrefixReader {
+            sent_data: bool,
+        }
+        impl TraceReader for NoisyPrefixReader {
+            async fn wait(&mut self) -> Option<ChannelMsg> {
+                if !self.sent_data {
+                    self.sent_data = true;
+                    return Some(ChannelMsg::Data {
+                        data: b"show debug\r\nlogin".as_slice().into(),
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Some(ChannelMsg::WindowAdjusted { new_size: 65_536 })
+            }
+        }
+        let mut noisy = NoisyPrefixReader { sent_data: false };
+        let err = tokio::time::timeout(
+            Duration::from_millis(600),
+            check_messages("login#", Check::Debug, &mut noisy),
+        )
+        .await
+        .expect("window adjustments must not postpone CLI_TRACE_INCOMPLETE")
+        .unwrap_err();
+        assert_eq!(err.code, "CLI_TRACE_INCOMPLETE");
+
+        // Bare credential word split across packets in ordinary
+        // output (`Login` + ` events enabled\r\nlab#`) settles and parses
+        // identically to single-packet delivery.
+        let mut split_output = QueueReader(VecDeque::from([
+            b"show debug\r\nLogin".to_vec(),
+            b" events enabled\r\nlab# ".to_vec(),
+        ]));
+        assert!(
+            !check_messages("lab#", Check::Debug, &mut split_output)
+                .await
+                .unwrap(),
+            "non-empty debug output starting with split 'Login' should parse cleanly"
+        );
+
+        // Credential-looking prefix ending in `:` split across
+        // packets (`Login:` + ` enabled\r\nlab# `) settles and parses
+        // identically to single-packet delivery, while a stalled `Login:`
+        // still fails closed with CLI_TRACE_INCOMPLETE.
+        let mut split_colon = QueueReader(VecDeque::from([
+            b"show debug\r\nLogin:".to_vec(),
+            b" enabled\r\nlab# ".to_vec(),
+        ]));
+        assert!(
+            !check_messages("lab#", Check::Debug, &mut split_colon)
+                .await
+                .unwrap(),
+            "split 'Login:' followed by ordinary output should parse cleanly"
+        );
+        let mut stalled_colon = QueueReader(VecDeque::from([b"show debug\r\nLogin:".to_vec()]));
+        assert_eq!(
+            check_messages("lab#", Check::Debug, &mut stalled_colon)
+                .await
+                .unwrap_err()
+                .code,
+            "CLI_TRACE_INCOMPLETE"
+        );
+
+        // Compound words ending in a credential keyword such as
+        // `AutoLogin:` split across packets must parse identically to a single
+        // packet without failing as an interactive challenge.
+        let mut split_compound = QueueReader(VecDeque::from([
+            b"show debug\r\nAutoLogin:".to_vec(),
+            b" enabled\r\nlab# ".to_vec(),
+        ]));
+        assert!(
+            !check_messages("lab#", Check::Debug, &mut split_compound)
+                .await
+                .unwrap(),
+            "split 'AutoLogin:' must not be rejected as a credential challenge"
+        );
+    }
+}

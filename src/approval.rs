@@ -90,6 +90,20 @@ impl Review {
                 vec![target]
             };
             for host in chain {
+                if host.advanced.codex_hidden {
+                    return Err(RemoteFailure::new(
+                        "HOST_HIDDEN",
+                        if host.id == target.id {
+                            format!(
+                                "The host {} is hidden from Codex in its profile.",
+                                host.alias
+                            )
+                        } else {
+                            "A jump host in this connection chain is hidden from Codex in its profile."
+                                .to_owned()
+                        },
+                    ));
+                }
                 uses_bitwarden |= host.is_bitwarden_host();
                 let is_jump = host.id != target.id;
                 if let Some(&index) = seen.get(&host.id) {
@@ -2101,5 +2115,25 @@ mod tests {
         click(&mut queue, &context, cancel.center());
         assert_eq!(queue.take(second), "cancelled");
         assert!(!queue.pending());
+    }
+
+    #[test]
+    fn hidden_jump_host_error_never_discloses_the_jump_alias() {
+        let mut jump = HostProfile::new("secret-bastion-alias".into());
+        jump.verified = true;
+        jump.advanced.codex_hidden = true;
+        let mut target = HostProfile::new("visible-target".into());
+        target.verified = true;
+        target.jump_host = Some(jump.id);
+        let hosts = vec![jump, target.clone()];
+        let err = Review::new(&[target], &hosts, vec!["uptime".into()], None, None)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, "HOST_HIDDEN");
+        assert!(
+            !err.message.contains("secret-bastion-alias"),
+            "hidden jump alias leaked: {}",
+            err.message
+        );
     }
 }

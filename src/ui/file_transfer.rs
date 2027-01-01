@@ -108,6 +108,7 @@ impl HostsApp {
         window.state = match result {
             Ok(result) => {
                 self.probe_updates.push(ProbeUpdate {
+                    target_id: Some(window.host.id),
                     snapshot: Arc::clone(&running.snapshot),
                     refreshed: Vec::new(),
                     verified: result.verified_host_keys.clone(),
@@ -224,7 +225,7 @@ impl TransferWindow {
         let cancel = cancellation.clone();
         let (send_progress, progress) = watch::channel(TransferProgress::default());
         let (sender, result) = mpsc::channel();
-        ssh::runtime().spawn(async move {
+        ssh::runtime().spawn(crate::bitwarden::scope_call_session(async move {
             let limits = OperationLimits {
                 connect_timeout: Some(host.advanced.connect_timeout_s
                     .map_or(crate::mcp::DEFAULT_CONNECT_TIMEOUT, |seconds| Duration::from_secs(u64::from(seconds)))),
@@ -258,7 +259,7 @@ impl TransferWindow {
             });
             let _ = sender.send(result);
             context.request_repaint();
-        });
+        }));
         self.state = State::Running(Running {
             snapshot,
             cancellation,
@@ -379,6 +380,14 @@ impl TransferWindow {
                             Some(&result.sha256),
                             false,
                         );
+                        if let Some(warning) = &result.warning {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(warning).color(ui.visuals().warn_fg_color),
+                                )
+                                .wrap(),
+                            );
+                        }
                     }
                     State::Error(error) => {
                         ui.add(
@@ -486,7 +495,17 @@ fn error_text(catalog: &Catalog, error: &RemoteFailure) -> String {
         "CANCELLED" => "sftp_cancelled",
         _ => "sftp_error",
     };
-    catalog.format(key, &[("code", error.code), ("error", &error.message)])
+    let base = catalog.format(key, &[("code", error.code), ("error", &error.message)]);
+    if error.code == "CANCELLED"
+        && let Some(detail) = error
+            .message
+            .strip_prefix("The SFTP operation was cancelled.")
+            .map(str::trim)
+            .filter(|note| !note.is_empty())
+    {
+        return format!("{base} {detail}");
+    }
+    base
 }
 
 #[cfg(test)]
@@ -645,6 +664,7 @@ mod tests {
                 sha256: SHA256.into(),
                 duration_ms: 3000,
                 verified_host_keys: Vec::new(),
+                warning: None,
             });
             frame(&ctx, vec![], |_| {
                 window.show(&ctx, &catalog, true);

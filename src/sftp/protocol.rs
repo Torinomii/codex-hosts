@@ -82,13 +82,41 @@ pub(super) struct Sftp {
     incoming: Vec<u8>,
     received: usize,
     stage: Option<Stage>,
+    published_backups: Vec<Vec<u8>>,
+    pending_backup_remove: Option<(u32, Vec<u8>)>,
+    warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StagePhase {
+    MovingAside,
+    Publishing,
+    Restoring,
+    Other,
 }
 
 #[derive(Clone)]
 struct Stage {
     path: Vec<u8>,
     pending_open: Option<u32>,
+    pending_request: Option<(u32, StagePhase)>,
     handle: Option<Vec<u8>>,
+    /// `(destination, backup)` recorded before sending `RENAME(dest -> backup)`
+    /// during a non-POSIX overwrite fallback so cancellation or publish failure
+    /// restores the original file or reports the preserved backup path.
+    backup: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+fn sibling_backup_path(path: &[u8]) -> Vec<u8> {
+    let suffix = format!(".codex-hosts-backup-{}", uuid::Uuid::new_v4().simple());
+    match path.iter().rposition(|byte| *byte == b'/') {
+        Some(index) => {
+            let mut backup = path[..=index].to_vec();
+            backup.extend_from_slice(suffix.as_bytes());
+            backup
+        }
+        None => suffix.into_bytes(),
+    }
 }
 
 impl Sftp {
@@ -152,10 +180,21 @@ impl Sftp {
             incoming: Vec::new(),
             received: 0,
             stage: None,
+            published_backups: Vec::new(),
+            pending_backup_remove: None,
+            warnings: Vec::new(),
         })
     }
 
-    pub(super) async fn send(&mut self, kind: u8, payload: &[u8]) -> Result<u32, RemoteFailure> {
+    pub(super) fn take_warning(&mut self) -> Option<String> {
+        if self.warnings.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.warnings).join(" "))
+        }
+    }
+
+    fn queue_packet(&mut self, kind: u8, payload: &[u8]) -> Result<u32, RemoteFailure> {
         if payload.len() >= MAX_PACKET_SIZE - 4 {
             return Err(failed("The outgoing SFTP packet exceeds 4 MiB."));
         }
@@ -165,8 +204,13 @@ impl Sftp {
         self.outgoing.push(kind);
         self.outgoing.extend_from_slice(&self.next_id.to_be_bytes());
         self.outgoing.extend_from_slice(payload);
-        self.flush_frame().await?;
         Ok(self.next_id)
+    }
+
+    pub(super) async fn send(&mut self, kind: u8, payload: &[u8]) -> Result<u32, RemoteFailure> {
+        let id = self.queue_packet(kind, payload)?;
+        self.flush_frame().await?;
+        Ok(id)
     }
 
     // Retain partial frame offsets so cancellation can clean up on this same channel.
@@ -217,14 +261,39 @@ impl Sftp {
         Ok(std::mem::take(&mut self.incoming))
     }
 
-    async fn response(&mut self, kind: u8, payload: &[u8]) -> Result<Vec<u8>, RemoteFailure> {
-        let id = self.send(kind, payload).await?;
+    async fn await_reply(&mut self, id: u32) -> Result<Vec<u8>, RemoteFailure> {
         let packet = self.receive().await?;
         let (_, received, _) = reply_fields(&packet)?;
         if id != received {
             return Err(malformed());
         }
         Ok(packet)
+    }
+
+    async fn stage_response(
+        &mut self,
+        kind: u8,
+        payload: &[u8],
+        phase: StagePhase,
+    ) -> Result<Vec<u8>, RemoteFailure> {
+        let id = self.queue_packet(kind, payload)?;
+        if let Some(stage) = &mut self.stage {
+            stage.pending_request = Some((id, phase));
+        }
+        self.flush_frame().await?;
+        let packet = self.await_reply(id).await?;
+        if let Some(stage) = &mut self.stage {
+            stage.pending_request = None;
+        }
+        Ok(packet)
+    }
+
+    async fn response(&mut self, kind: u8, payload: &[u8]) -> Result<Vec<u8>, RemoteFailure> {
+        if self.stage.is_some() {
+            return self.stage_response(kind, payload, StagePhase::Other).await;
+        }
+        let id = self.send(kind, payload).await?;
+        self.await_reply(id).await
     }
 
     pub(super) async fn open_file(
@@ -336,17 +405,16 @@ impl Sftp {
         let mut request = string_field(path)?;
         request.extend_from_slice(&(FXF_WRITE | FXF_CREAT | FXF_EXCL).to_be_bytes());
         push_mode(&mut request, mode);
-        let open_id = self.send(OPEN, &request).await?;
+        let open_id = self.queue_packet(OPEN, &request)?;
         self.stage = Some(Stage {
             path: path.to_vec(),
             pending_open: Some(open_id),
+            pending_request: None,
             handle: None,
+            backup: None,
         });
-        let packet = self.receive().await?;
-        let (_, received, _) = reply_fields(&packet)?;
-        if open_id != received {
-            return Err(malformed());
-        }
+        self.flush_frame().await?;
+        let packet = self.await_reply(open_id).await?;
         if let Some(stage) = &mut self.stage {
             stage.pending_open = None;
         }
@@ -381,7 +449,11 @@ impl Sftp {
         push_string(&mut rename, &stage_path)?;
         push_string(&mut rename, path)?;
         let kind = if use_extension { EXTENDED } else { RENAME };
-        let code = status(&self.response(kind, &rename).await?)?;
+        let code = status(
+            &self
+                .stage_response(kind, &rename, StagePhase::Publishing)
+                .await?,
+        )?;
         if !use_extension
             && matches!(code, FX_FAILURE | FX_FILE_ALREADY_EXISTS)
             && let Some(attrs) = self.stat_optional(LSTAT, path).await?
@@ -398,11 +470,101 @@ impl Sftp {
             if !overwrite {
                 return Err(already_exists());
             }
-            let remove = self.response(REMOVE, &string_field(path)?).await?;
-            require_ok(&remove)?;
-            require_ok(&self.response(RENAME, &rename).await?)?;
-            self.stage = None;
-            return Ok(());
+            // Refuse to move an existing destination aside unless its file type
+            // is positively known to be a replaceable file or symlink so a
+            // directory cannot be displaced on servers omitting LSTAT mode bits.
+            if !matches!(attrs.kind(), Some(REGULAR | SYMLINK)) {
+                return Err(failed(
+                    "The existing remote destination type could not be verified as a replaceable file.",
+                ));
+            }
+            // Recoverable fallback when `posix-rename@openssh.com` is
+            // unavailable: record the backup path BEFORE moving the existing
+            // destination aside, verify the moved object's type, publish the
+            // stage, and reclaim the backup safely.
+            let backup = sibling_backup_path(path);
+            let mut move_aside = Vec::new();
+            push_string(&mut move_aside, path)?;
+            push_string(&mut move_aside, &backup)?;
+            if let Some(stage) = &mut self.stage {
+                stage.backup = Some((path.to_vec(), backup.clone()));
+            }
+            let aside_code = status(
+                &self
+                    .stage_response(RENAME, &move_aside, StagePhase::MovingAside)
+                    .await?,
+            )?;
+            if aside_code != FX_OK {
+                if let Some(stage) = &mut self.stage {
+                    stage.backup = None;
+                }
+                return Err(status_error(aside_code));
+            }
+            // Confirm the moved destination was not concurrently swapped for a
+            // directory or unknown type before publishing over its path.
+            let moved_attrs = self.stat_optional(LSTAT, &backup).await?;
+            let moved_is_dir = moved_attrs.as_ref().is_some_and(|a| a.is_directory());
+            let moved_ok = moved_attrs
+                .as_ref()
+                .is_some_and(|a| matches!(a.kind(), Some(REGULAR | SYMLINK)));
+            if moved_is_dir || !moved_ok {
+                let mut restore = Vec::new();
+                push_string(&mut restore, &backup)?;
+                push_string(&mut restore, path)?;
+                let restore_res = self
+                    .stage_response(RENAME, &restore, StagePhase::Restoring)
+                    .await
+                    .and_then(|packet| status(&packet));
+                if let Some(stage) = &mut self.stage {
+                    stage.backup = None;
+                }
+                return match restore_res {
+                    Ok(FX_OK) if moved_is_dir => Err(is_directory()),
+                    Ok(FX_OK) => Err(failed(
+                        "The existing remote destination type could not be verified as a replaceable file.",
+                    )),
+                    _ => Err(RemoteFailure::new(
+                        "SFTP_FAILED",
+                        format!(
+                            "SFTP destination could not be verified as a replaceable file and could not be restored; the original entry is preserved at '{}'.",
+                            String::from_utf8_lossy(&backup),
+                        ),
+                    )),
+                };
+            }
+            let publish_code = status(
+                &self
+                    .stage_response(RENAME, &rename, StagePhase::Publishing)
+                    .await?,
+            )?;
+            if publish_code == FX_OK {
+                self.stage = None;
+                self.published_backups.push(backup);
+                return Ok(());
+            }
+            let mut restore = Vec::new();
+            push_string(&mut restore, &backup)?;
+            push_string(&mut restore, path)?;
+            let restore_res = self
+                .stage_response(RENAME, &restore, StagePhase::Restoring)
+                .await
+                .and_then(|packet| status(&packet));
+            if let Some(stage) = &mut self.stage {
+                stage.backup = None;
+            }
+            match restore_res {
+                Ok(FX_OK) => return Err(status_error(publish_code)),
+                _ => {
+                    return Err(RemoteFailure::new(
+                        "SFTP_FAILED",
+                        format!(
+                            "SFTP publish failed ({}) and could not restore the original destination; the original file is preserved at '{}'.",
+                            status_error(publish_code).message,
+                            String::from_utf8_lossy(&backup),
+                        ),
+                    ));
+                }
+            }
         }
         if code != FX_OK {
             return Err(status_error(code));
@@ -411,46 +573,236 @@ impl Sftp {
         Ok(())
     }
 
-    pub(super) async fn cleanup_stage(&mut self) {
-        let Some(mut stage) = self.stage.clone() else {
-            return;
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+    pub(super) async fn cleanup_stage(&mut self) -> Option<String> {
+        let mut stage = self.stage.take()?;
+        let backup_for_warning = stage.backup.as_ref().map(|(_, backup)| backup.clone());
+        let outcome = tokio::time::timeout(Duration::from_secs(3), async {
             self.flush_frame().await?;
             if let Some(open_id) = stage.pending_open {
                 // Cancellation may have arrived while OPEN was still in flight.
-                let packet = self.receive().await?;
-                let (_, received, _) = reply_fields(&packet)?;
-                if received != open_id {
-                    return Err(malformed());
-                }
-                if let Some(stage) = &mut self.stage {
-                    stage.pending_open = None;
-                }
+                let packet = self.drain_through_packet(open_id).await?;
                 stage.handle = match parse_handle(&packet) {
                     Ok(handle) => Some(handle),
                     Err(_) if packet.first() == Some(&STATUS) && status(&packet)? != FX_OK => {
-                        return Ok(());
+                        return Ok(None);
                     }
                     Err(_) => None,
                 };
             }
+            let mut stage_published = false;
+            if let Some((req_id, phase)) = stage.pending_request {
+                let packet = self.drain_through_packet(req_id).await?;
+                match phase {
+                    StagePhase::MovingAside => {
+                        if packet.first() == Some(&STATUS) && status(&packet)? != FX_OK {
+                            stage.backup = None;
+                        }
+                    }
+                    StagePhase::Publishing => {
+                        if packet.first() == Some(&STATUS) && status(&packet)? == FX_OK {
+                            stage_published = true;
+                        }
+                    }
+                    StagePhase::Restoring => {
+                        if packet.first() == Some(&STATUS) && status(&packet)? == FX_OK {
+                            stage.backup = None;
+                        }
+                    }
+                    StagePhase::Other => {}
+                }
+            }
             if let Some(handle) = stage.handle {
                 let id = self.send(CLOSE, &string_field(&handle)?).await?;
-                self.drain_through(id).await?;
+                let _ = self.drain_through_packet(id).await?;
             }
-            let id = self.send(REMOVE, &string_field(&stage.path)?).await?;
-            self.drain_through(id).await
+            let mut warning = None;
+            if let Some((dest_path, backup_path)) = stage.backup {
+                let backup_display = String::from_utf8_lossy(&backup_path).into_owned();
+                if stage_published {
+                    warning = Some(format!(
+                        "The upload published right before cancellation; the original file is preserved at '{backup_display}'."
+                    ));
+                } else if self.stat_optional(LSTAT, &dest_path).await?.is_none() {
+                    if self.stat_optional(LSTAT, &backup_path).await?.is_some() {
+                        let mut restore = Vec::new();
+                        push_string(&mut restore, &backup_path)?;
+                        push_string(&mut restore, &dest_path)?;
+                        let packet = self.response(RENAME, &restore).await?;
+                        if status(&packet)? != FX_OK {
+                            warning = Some(format!(
+                                "Cleanup could not restore the original destination; the original file is preserved at '{backup_display}'."
+                            ));
+                        }
+                    } else {
+                        warning = Some(format!(
+                            "Cleanup could not confirm restoration of the original destination (backup '{backup_display}' was not found)."
+                        ));
+                    }
+                } else if self.stat_optional(LSTAT, &backup_path).await?.is_some() {
+                    warning = Some(format!(
+                        "The original file backup remains preserved at '{backup_display}'."
+                    ));
+                }
+            }
+            if !stage_published {
+                let id = self.send(REMOVE, &string_field(&stage.path)?).await?;
+                let _ = self.drain_through_packet(id).await?;
+            }
+            Ok::<Option<String>, RemoteFailure>(warning)
         })
         .await;
-        self.stage = None;
+        match outcome {
+            Ok(Ok(warning)) => warning,
+            _ => backup_for_warning.map(|backup| {
+                format!(
+                    "Cleanup could not confirm restoration of the original destination; the original file may be preserved at '{}'.",
+                    String::from_utf8_lossy(&backup)
+                )
+            }),
+        }
     }
 
-    async fn drain_through(&mut self, id: u32) -> Result<(), RemoteFailure> {
+    /// Reclaims published non-POSIX overwrite backups mid-session (e.g. between
+    /// files of a recursive directory upload) under the transfer's active
+    /// cancellation and idle-timeout budget so delayed `REMOVE` replies are
+    /// never abandoned on a channel that subsequent files will reuse.
+    pub(super) async fn reclaim_published_backups(&mut self) -> Result<(), RemoteFailure> {
+        while let Some(backup) = self.published_backups.pop() {
+            let backup_display = String::from_utf8_lossy(&backup).into_owned();
+            let payload = match string_field(&backup) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    self.warnings.push(format!(
+                        "Transfer published, but the temporary backup '{backup_display}' could not be removed ({}).",
+                        error.message
+                    ));
+                    continue;
+                }
+            };
+            let req_id = match self.queue_packet(REMOVE, &payload) {
+                Ok(id) => id,
+                Err(error) => {
+                    self.warnings.push(format!(
+                        "Transfer published, but the temporary backup '{backup_display}' could not be removed ({}).",
+                        error.message
+                    ));
+                    continue;
+                }
+            };
+            self.pending_backup_remove = Some((req_id, backup));
+            self.flush_frame().await?;
+            let packet = self.await_reply(req_id).await?;
+            self.pending_backup_remove = None;
+            if let Err(error) = require_ok(&packet) {
+                self.warnings.push(format!(
+                    "Transfer published, but the temporary backup '{backup_display}' could not be removed ({}).",
+                    error.message
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cleanup_published_backups(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        if let Some((req_id, backup)) = self.pending_backup_remove.take() {
+            let backup_display = String::from_utf8_lossy(&backup).into_owned();
+            let drained = tokio::time::timeout(Duration::from_secs(3), async {
+                self.flush_frame().await?;
+                let packet = self.drain_through_packet(req_id).await?;
+                require_ok(&packet)
+            })
+            .await;
+            match drained {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.warnings.push(format!(
+                        "Transfer published, but the temporary backup '{backup_display}' could not be removed ({}).",
+                        error.message
+                    ));
+                }
+                Err(_) => {
+                    self.warnings.push(format!(
+                        "Transfer published, but removing the temporary backup '{backup_display}' timed out; it may remain on the remote host."
+                    ));
+                    for skipped in std::mem::take(&mut self.published_backups) {
+                        self.warnings.push(format!(
+                            "Transfer published, but cleanup stopped before removing temporary backup '{}'; it may remain on the remote host.",
+                            String::from_utf8_lossy(&skipped)
+                        ));
+                    }
+                    return;
+                }
+            }
+        }
+        while let Some(backup) = self.published_backups.pop() {
+            let backup_display = String::from_utf8_lossy(&backup).into_owned();
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(3));
+            if remaining.is_zero() {
+                self.warnings.push(format!(
+                    "Transfer published, but cleanup timed out before removing temporary backup '{backup_display}'; it may remain on the remote host."
+                ));
+                continue;
+            }
+            let payload = match string_field(&backup) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    self.warnings.push(format!(
+                        "Transfer published, but the temporary backup '{backup_display}' could not be removed ({}).",
+                        error.message
+                    ));
+                    continue;
+                }
+            };
+            let req_id = match self.queue_packet(REMOVE, &payload) {
+                Ok(id) => id,
+                Err(error) => {
+                    self.warnings.push(format!(
+                        "Transfer published, but the temporary backup '{backup_display}' could not be removed ({}).",
+                        error.message
+                    ));
+                    continue;
+                }
+            };
+            self.pending_backup_remove = Some((req_id, backup));
+            let removed = tokio::time::timeout(remaining, async {
+                self.flush_frame().await?;
+                let packet = self.await_reply(req_id).await?;
+                require_ok(&packet)
+            })
+            .await;
+            self.pending_backup_remove = None;
+            match removed {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    self.warnings.push(format!(
+                        "Transfer published, but the temporary backup '{backup_display}' could not be removed ({}).",
+                        error.message
+                    ));
+                }
+                Err(_) => {
+                    self.warnings.push(format!(
+                        "Transfer published, but removing the temporary backup '{backup_display}' timed out; it may remain on the remote host."
+                    ));
+                    for skipped in std::mem::take(&mut self.published_backups) {
+                        self.warnings.push(format!(
+                            "Transfer published, but cleanup stopped before removing temporary backup '{}'; it may remain on the remote host.",
+                            String::from_utf8_lossy(&skipped)
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn drain_through_packet(&mut self, id: u32) -> Result<Vec<u8>, RemoteFailure> {
         loop {
             let packet = self.receive().await?;
             if reply_fields(&packet)?.1 == id {
-                return Ok(());
+                return Ok(packet);
             }
         }
     }

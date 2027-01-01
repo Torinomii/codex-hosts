@@ -191,7 +191,7 @@ impl HostsApp {
         let tunnels = Arc::clone(&self.tunnels);
         let alias = host.alias.clone();
         let (sender, receiver) = mpsc::channel();
-        ssh::runtime().spawn(async move {
+        ssh::runtime().spawn(crate::bitwarden::scope_call_session(async move {
             let limits = OperationLimits {
                 connect_timeout: Some(
                     host.advanced
@@ -211,7 +211,7 @@ impl HostsApp {
                 tunnels.stop(tunnel.id);
             }
             context.request_repaint();
-        });
+        }));
         self.tunnels_window.pending = Some(PendingStart {
             host_id,
             alias,
@@ -240,6 +240,7 @@ impl HostsApp {
                 self.tunnels.stop(tunnel.id);
             }
             Ok(tunnel) => self.probe_updates.push(ProbeUpdate {
+                target_id: Some(pending.host_id),
                 snapshot: Arc::clone(&pending.snapshot),
                 refreshed: Vec::new(),
                 verified: tunnel.verified_host_keys,

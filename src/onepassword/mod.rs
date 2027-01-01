@@ -126,6 +126,57 @@ impl<R: OpRunner> Op<R> {
         cli::parse_item_list(&stdout)
     }
 
+    /// Lists the vault's items under `CLI_GATE` while honoring the active GUI
+    /// operation's cancellation and timeout budget, returning a monotonic
+    /// listing sequence number stamped inside the gate so out-of-order
+    /// persistence never resurrects items removed by a newer listing.
+    pub(crate) async fn list_items_gated_with_seq(
+        &self,
+    ) -> Result<(u64, Vec<OpItemSummary>), OpError> {
+        let control = codex_hosts_bw::operation::Control::current();
+        if let Some(stopped) = control.as_ref().and_then(|c| c.snapshot().stopped) {
+            return Err(OpError::Run(match stopped {
+                codex_hosts_bw::operation::Stop::Cancelled => {
+                    codex_hosts_bw::BwRunError::CancelledBeforeSpawn
+                }
+                codex_hosts_bw::operation::Stop::TimedOut => {
+                    codex_hosts_bw::BwRunError::TimeoutBeforeSpawn(std::time::Duration::ZERO)
+                }
+            }));
+        }
+        let remaining = control
+            .as_ref()
+            .map(|c| c.remaining(std::time::Duration::from_secs(600)));
+        let _turn = tokio::select! {
+            biased;
+            _ = codex_hosts_bw::operation::cancelled(control.as_ref()) => {
+                let error = match control.as_ref().and_then(|c| c.snapshot().stopped) {
+                    Some(codex_hosts_bw::operation::Stop::TimedOut) => {
+                        codex_hosts_bw::BwRunError::TimeoutBeforeSpawn(std::time::Duration::ZERO)
+                    }
+                    _ => codex_hosts_bw::BwRunError::CancelledBeforeSpawn,
+                };
+                return Err(OpError::Run(error));
+            }
+            _ = async {
+                match remaining {
+                    Some(duration) => tokio::time::sleep(duration).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(control) = control.as_ref() {
+                    control.stop(codex_hosts_bw::operation::Stop::TimedOut);
+                }
+                return Err(OpError::Run(codex_hosts_bw::BwRunError::TimeoutBeforeSpawn(
+                    remaining.unwrap_or(std::time::Duration::ZERO),
+                )));
+            }
+            gate = CLI_GATE.lock() => gate,
+        };
+        let items = self.list_items().await?;
+        Ok((next_refresh_seq(), items))
+    }
+
     /// One whole item, password included.
     pub(crate) async fn get_item(&self, item_id: &str) -> Result<OpItem, OpError> {
         let (account, vault) = (&self.account.account_id, &self.account.vault_id);
@@ -137,7 +188,21 @@ impl<R: OpRunner> Op<R> {
 
     /// Writes the host into its item, or creates the item. An existing item
     /// whose version is not the one the editor read is left alone.
+    #[cfg(test)]
     pub(crate) async fn save(&self, write: &HostWrite) -> Result<OpItem, WriteFailure> {
+        self.save_checked(write, || Ok(())).await
+    }
+
+    /// Writes the host into its item, invoking `before_write` immediately
+    /// before EVERY `op item create` / `op item edit` attempt. For edits, any
+    /// pre-connection retry while starting the desktop app restarts the full
+    /// `get_item -> check_revision -> before_write` sequence so stale revisions
+    /// or switched destinations are never written.
+    pub(crate) async fn save_checked(
+        &self,
+        write: &HostWrite,
+        before_write: impl Fn() -> Result<(), RemoteFailure>,
+    ) -> Result<OpItem, WriteFailure> {
         let (account, vault) = (&self.account.account_id, &self.account.vault_id);
         let mut codex = write.codex_fields();
         let section: Vec<(&str, String)> = [DESCRIPTION_FIELD, TAGS_FIELD]
@@ -155,32 +220,133 @@ impl<R: OpRunner> Op<R> {
         let stdout = match write.external_id.as_deref() {
             None => {
                 let json = cli::new_item_json(&fields);
-                self.run(|| OpCall::item_create(account, vault, json.clone()))
-                    .await
+                run_with_app_start_checked(&self.runner, &self.exe, alias, &before_write, || {
+                    OpCall::item_create(account, vault, json.clone())
+                })
+                .await
             }
             Some(item_id) => {
-                let current = self
-                    .get_item(item_id)
-                    .await
-                    .map_err(|error| failure(error, alias))?;
-                vault_hosts::check_revision(
-                    &write.expected_revision,
-                    Some(&current.summary().version.to_string()),
-                )?;
-                let json = current
-                    .patched(&fields)
-                    .map_err(|error| failure(error, alias))?;
-                self.run(|| OpCall::item_edit(account, vault, item_id, json.clone()))
-                    .await
+                let mut retried = false;
+                let mut startup_deadline = None;
+                loop {
+                    let current = self
+                        .get_item(item_id)
+                        .await
+                        .map_err(|error| WriteFailure::BeforeWrite(failure(error, alias)))?;
+                    vault_hosts::check_revision(
+                        &write.expected_revision,
+                        Some(&current.summary().version.to_string()),
+                    )?;
+                    let actual_description = current
+                        .codex_field(DESCRIPTION_FIELD)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let actual_tags = vault_hosts::parse_tags(
+                        &current
+                            .codex_field(TAGS_FIELD)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                    );
+                    let mut resolved =
+                        write.resolved_codex_fields(&actual_description, &actual_tags);
+                    let json = if write.tags_only {
+                        let tags_section =
+                            [(TAGS_FIELD, resolved.remove(TAGS_FIELD).unwrap_or_default())];
+                        current.patched_codex_fields(&tags_section)
+                    } else {
+                        let mut edit_section: Vec<(&str, String)> = Vec::new();
+                        if !write.preserve_existing_description {
+                            edit_section.push((
+                                DESCRIPTION_FIELD,
+                                resolved.remove(DESCRIPTION_FIELD).unwrap_or_default(),
+                            ));
+                        }
+                        edit_section
+                            .push((TAGS_FIELD, resolved.remove(TAGS_FIELD).unwrap_or_default()));
+                        let edit_fields = cli::ItemFields {
+                            title: &write.name,
+                            host_uri: &write.host_uri,
+                            username: &write.username,
+                            password: &write.password,
+                            section: &edit_section,
+                        };
+                        current.patched(&edit_fields)
+                    }
+                    .map_err(|error| WriteFailure::BeforeWrite(failure(error, alias)))?;
+                    before_write().map_err(WriteFailure::BeforeWrite)?;
+                    let call = OpCall::item_edit(account, vault, item_id, json)
+                        .map_err(|error| WriteFailure::BeforeWrite(failure(error, alias)))?;
+                    let output = self.runner.run(&self.exe, call).await;
+                    match output {
+                        Ok(output) => {
+                            let before_connection = cli::failed_before_app_connection(&output);
+                            match cli::outcome(output) {
+                                Ok(stdout) => break Ok(stdout),
+                                Err(error) if error.retry_once() && before_connection => {
+                                    if !advance_app_startup(
+                                        &self.runner,
+                                        &mut retried,
+                                        &mut startup_deadline,
+                                    )
+                                    .await
+                                    {
+                                        cache::clear();
+                                        break Err(AttemptError::BeforeDispatch(failure(
+                                            error, alias,
+                                        )));
+                                    }
+                                }
+                                Err(error) => {
+                                    cache::clear();
+                                    break Err(if before_connection {
+                                        AttemptError::BeforeDispatch(failure(error, alias))
+                                    } else {
+                                        AttemptError::Op(error)
+                                    });
+                                }
+                            }
+                        }
+                        Err(error) if error.before_spawn() => {
+                            cache::clear();
+                            break Err(AttemptError::BeforeDispatch(failure(
+                                cli::run_failure(error),
+                                alias,
+                            )));
+                        }
+                        Err(error) => {
+                            cache::clear();
+                            break Err(AttemptError::Op(cli::run_failure(error)));
+                        }
+                    }
+                }
             }
         };
         let _ = vault_hosts::cache::reset(crate::model::VaultProvider::OnePassword);
-        let stdout = stdout.map_err(|error| failure(error, alias))?;
+        let stdout = match stdout {
+            Ok(stdout) => stdout,
+            Err(AttemptError::BeforeDispatch(error)) => {
+                return Err(WriteFailure::BeforeWrite(error));
+            }
+            Err(AttemptError::Op(OpError::TimedOut)) => {
+                return Err(WriteFailure::Remote(RemoteFailure::new(
+                    "ONEPASSWORD_UNAVAILABLE",
+                    format!(
+                        "1Password timed out while saving {alias}; verify the item in 1Password before retrying."
+                    ),
+                )));
+            }
+            Err(AttemptError::Op(other)) => {
+                return Err(WriteFailure::Remote(failure(other, alias)));
+            }
+        };
         cli::parse_item(stdout).map_err(|error| failure(error, alias).into())
     }
 
     /// Moves the item to the 1Password archive; an item already gone is
     /// fine.
+    #[cfg(test)]
     pub(crate) async fn archive(&self, item_id: &str) -> Result<(), OpError> {
         let (account, vault) = (&self.account.account_id, &self.account.vault_id);
         let result = self
@@ -194,19 +360,107 @@ impl<R: OpRunner> Op<R> {
     }
 }
 
+fn strict_settings() -> Result<OnePasswordSettings, RemoteFailure> {
+    HostStore::load()
+        .map(|store| store.onepassword)
+        .map_err(|error| RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string()))
+}
+
+fn verify_pinned_vault(
+    pinned: &OnePasswordSettings,
+    alias: &str,
+) -> Result<OnePasswordSettings, RemoteFailure> {
+    let live = strict_settings()?;
+    let pinned_account = pinned.account.as_ref();
+    let live_account = live.account.as_ref();
+    let same_target = match (pinned_account, live_account) {
+        (Some(a), Some(b)) => a.account_id == b.account_id && a.vault_id == b.vault_id,
+        _ => false,
+    };
+    if !same_target {
+        return Err(RemoteFailure::new(
+            "ONEPASSWORD_TARGET_CHANGED",
+            format!(
+                "The configured 1Password account or vault changed while transferring {alias}; refresh and retry."
+            ),
+        ));
+    }
+    Ok(live)
+}
+
+fn verify_live_account(
+    live: &OnePasswordSettings,
+    expected: &OnePasswordAccount,
+    alias: &str,
+) -> Result<(), RemoteFailure> {
+    if !live.enabled {
+        return Err(RemoteFailure::new(
+            "ONEPASSWORD_DISABLED",
+            "1Password is switched off in codex-hosts; enable it under Credential services in the window.",
+        ));
+    }
+    let matches = live.account.as_ref().is_some_and(|account| {
+        account.account_id == expected.account_id && account.vault_id == expected.vault_id
+    });
+    if !matches {
+        return Err(RemoteFailure::new(
+            "ONEPASSWORD_TARGET_CHANGED",
+            format!(
+                "The configured 1Password account or vault changed while updating {alias}; refresh and retry."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Saves a host the window edited into its 1Password item (or a new one)
 /// and reports the item as the host it now describes.
 pub(crate) async fn save_item(write: &HostWrite) -> Result<(ItemKey, HostFacts), WriteFailure> {
     let _turn = CLI_GATE.lock().await;
-    let op = Op::from_settings(&settings()?)?;
-    save_with(&op, write).await
+    let op = Op::from_settings(&strict_settings().map_err(WriteFailure::BeforeWrite)?)
+        .map_err(WriteFailure::BeforeWrite)?;
+    let expected = op.account.clone();
+    save_with_checked(&op, write, || {
+        let live = strict_settings()?;
+        verify_live_account(&live, &expected, &write.name)?;
+        Op::from_settings(&live)?;
+        Ok(())
+    })
+    .await
 }
 
+/// Saves a host into a pinned 1Password account/vault, refusing to proceed if
+/// another process switched or disabled the configured 1Password target before
+/// mutation dispatch.
+pub(crate) async fn save_item_pinned(
+    pinned: &OnePasswordSettings,
+    write: &HostWrite,
+) -> Result<(ItemKey, HostFacts), WriteFailure> {
+    let _turn = CLI_GATE.lock().await;
+    let live = verify_pinned_vault(pinned, &write.name).map_err(WriteFailure::BeforeWrite)?;
+    let op = Op::from_settings(&live).map_err(WriteFailure::BeforeWrite)?;
+    save_with_checked(&op, write, || {
+        let latest = verify_pinned_vault(pinned, &write.name)?;
+        Op::from_settings(&latest)?;
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
 async fn save_with<R: OpRunner>(
     op: &Op<R>,
     write: &HostWrite,
 ) -> Result<(ItemKey, HostFacts), WriteFailure> {
-    let item = op.save(write).await?;
+    save_with_checked(op, write, || Ok(())).await
+}
+
+async fn save_with_checked<R: OpRunner>(
+    op: &Op<R>,
+    write: &HostWrite,
+    before_write: impl Fn() -> Result<(), RemoteFailure>,
+) -> Result<(ItemKey, HostFacts), WriteFailure> {
+    let item = op.save_checked(write, before_write).await?;
     let facts = item_facts(&item).map_err(WriteFailure::Problem)?;
     Ok((op.item_key(&item.summary().id), facts))
 }
@@ -214,10 +468,26 @@ async fn save_with<R: OpRunner>(
 /// The host items of the configured vault, as their list entries describe
 /// them (no description or tags, nothing secret).
 pub(crate) async fn list_hosts() -> Result<Vec<(ItemKey, HostFacts)>, RemoteFailure> {
+    list_hosts_with(None).await
+}
+
+pub(crate) async fn list_hosts_pinned(
+    pinned: &OnePasswordSettings,
+) -> Result<Vec<(ItemKey, HostFacts)>, RemoteFailure> {
+    list_hosts_with(Some(pinned)).await
+}
+
+async fn list_hosts_with(
+    pinned: Option<&OnePasswordSettings>,
+) -> Result<Vec<(ItemKey, HostFacts)>, RemoteFailure> {
     let audit = crate::logging::Span::new("vault", "vault_refresh", None);
     let outcome = async {
         let _turn = CLI_GATE.lock().await;
-        let op = Op::from_settings(&settings()?)?;
+        let current = match pinned {
+            Some(expected) => verify_pinned_vault(expected, "1Password")?,
+            None => settings()?,
+        };
+        let op = Op::from_settings(&current)?;
         let items = op.list_items().await.map_err(|error| failure(error, ""))?;
         Ok(items
             .iter()
@@ -236,14 +506,111 @@ pub(crate) async fn list_hosts() -> Result<Vec<(ItemKey, HostFacts)>, RemoteFail
     outcome
 }
 
-/// Archives the item behind a 1Password host.
-pub(crate) async fn archive_item(host: &HostProfile) -> Result<(), RemoteFailure> {
+/// Archives the item behind a 1Password host after freshly verifying its
+/// account, vault, item ID, revision, and local store/credential guards under
+/// `credentials.lock -> hosts.lock` immediately before every CLI dispatch.
+pub(crate) async fn archive_item_guarded(
+    pinned: Option<&OnePasswordSettings>,
+    host: &HostProfile,
+    guard: &vault_hosts::DeleteLocalGuard,
+) -> Result<bool, vault_hosts::ArchiveError> {
     let _turn = CLI_GATE.lock().await;
-    let op = Op::from_settings(&settings()?)?;
+    let current = match pinned {
+        Some(expected) => verify_pinned_vault(expected, &host.alias)?,
+        None => strict_settings()?,
+    };
+    let op = Op::from_settings(&current)?;
     let item_id = external_id(host)?;
-    op.archive(&item_id)
-        .await
-        .map_err(|error| failure(error, &host.alias))
+    let key = op.item_key(&item_id);
+    if key.id != host.id {
+        cache::clear();
+        return Err(failure(OpError::BadId, &host.alias).into());
+    }
+    let pinned_pair = (op.account.account_id.clone(), op.account.vault_id.clone());
+    let target_pin = vault_hosts::TransferTargetPin {
+        provider: VaultProvider::OnePassword,
+        pinned_bw: None,
+        pinned_op: Some(&pinned_pair),
+    };
+    let mut retried = false;
+    let mut startup_deadline = None;
+    loop {
+        let current = match op.get_item(&item_id).await {
+            Ok(item) => item,
+            Err(OpError::ItemMissing) => {
+                // Match `Op::archive()` idempotency: an item already gone in
+                // 1Password succeeds ONLY after validating the same local
+                // destination, adoption, profile, secret, and dependency guards.
+                cache::clear();
+                let _ = crate::vault_hosts::cache::reset(VaultProvider::OnePassword);
+                return match vault_hosts::acquire_delete_local_guards(&target_pin, host.id, guard)
+                    .await?
+                {
+                    vault_hosts::DeleteGuardHold::Adopted => Ok(false),
+                    vault_hosts::DeleteGuardHold::Ready { .. } => Ok(true),
+                };
+            }
+            Err(error) => return Err(failure(error, &host.alias).into()),
+        };
+        if current.summary().id != item_id || current.summary().vault.id != op.account.vault_id {
+            return Err(failure(OpError::Parse, &host.alias).into());
+        }
+        let facts =
+            item_facts(&current).map_err(|problem| problem_failure(&host.alias, &problem))?;
+        let expected_revision = host
+            .vault()
+            .map(|item_ref| item_ref.revision_date.as_str())
+            .unwrap_or_default();
+        if expected_revision.is_empty()
+            || !vault_hosts::same_revision(expected_revision, &facts.revision)
+        {
+            return Err(RemoteFailure::new(
+                "ONEPASSWORD_ITEM_CHANGED",
+                format!(
+                    "The 1Password item behind {} changed since it was last loaded; it was kept in 1Password.",
+                    host.alias
+                ),
+            )
+            .into());
+        }
+        // Revalidate live destination, adoption, confirmed profile/secrets,
+        // and live jump-host dependents under `credentials.lock -> hosts.lock`
+        // immediately before EVERY `op item delete --archive` attempt, and
+        // release both locks before any desktop-start retry sleep.
+        let archive_outcome = {
+            let _hold = match vault_hosts::acquire_delete_local_guards(&target_pin, host.id, guard)
+                .await?
+            {
+                vault_hosts::DeleteGuardHold::Adopted => return Ok(false),
+                vault_hosts::DeleteGuardHold::Ready {
+                    _cred_lock,
+                    _hosts_lock,
+                } => (_cred_lock, _hosts_lock),
+            };
+            let call = OpCall::item_archive(&op.account.account_id, &op.account.vault_id, &item_id)
+                .map_err(|error| failure(error, &host.alias))?;
+            op.runner.run(&op.exe, call).await.map_err(cli::run_failure)
+        };
+        cache::clear();
+        let _ = crate::vault_hosts::cache::reset(VaultProvider::OnePassword);
+        match archive_outcome {
+            Ok(output) => {
+                let before_connection = cli::failed_before_app_connection(&output);
+                match cli::outcome(output) {
+                    Ok(_) | Err(OpError::ItemMissing) => return Ok(true),
+                    Err(error) if error.retry_once() && before_connection => {
+                        if !advance_app_startup(&op.runner, &mut retried, &mut startup_deadline)
+                            .await
+                        {
+                            return Err(failure(error, &host.alias).into());
+                        }
+                    }
+                    Err(error) => return Err(failure(error, &host.alias).into()),
+                }
+            }
+            Err(error) => return Err(failure(error, &host.alias).into()),
+        }
+    }
 }
 
 /// Creates a vault for the hosts, during setup.
@@ -256,6 +623,82 @@ pub(crate) async fn create_vault(
     let stdout =
         run_with_app_start(&RealRunner, exe, || OpCall::vault_create(account, name)).await?;
     cli::parse_vault(&stdout)
+}
+
+enum AttemptError {
+    BeforeDispatch(RemoteFailure),
+    Op(OpError),
+}
+
+async fn advance_app_startup<R: OpRunner>(
+    runner: &R,
+    retried: &mut bool,
+    startup_deadline: &mut Option<tokio::time::Instant>,
+) -> bool {
+    if !*retried {
+        *retried = true;
+        return true;
+    }
+    match *startup_deadline {
+        None => match runner.start_desktop_app().await {
+            Ok(true) => {
+                *startup_deadline =
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(15));
+            }
+            _ => return false,
+        },
+        Some(deadline) if tokio::time::Instant::now() >= deadline => return false,
+        Some(_) => {}
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    true
+}
+
+async fn run_with_app_start_checked<R: OpRunner>(
+    runner: &R,
+    exe: &OpExecutable,
+    alias: &str,
+    before_attempt: &impl Fn() -> Result<(), RemoteFailure>,
+    make: impl Fn() -> Result<OpCall, OpError>,
+) -> Result<Zeroizing<Vec<u8>>, AttemptError> {
+    let mut retried = false;
+    let mut startup_deadline = None;
+    loop {
+        before_attempt().map_err(AttemptError::BeforeDispatch)?;
+        let call = make().map_err(|error| AttemptError::BeforeDispatch(failure(error, alias)))?;
+        let output = match runner.run(exe, call).await {
+            Ok(output) => output,
+            Err(error) if error.before_spawn() => {
+                cache::clear();
+                return Err(AttemptError::BeforeDispatch(failure(
+                    cli::run_failure(error),
+                    alias,
+                )));
+            }
+            Err(error) => {
+                cache::clear();
+                return Err(AttemptError::Op(cli::run_failure(error)));
+            }
+        };
+        let before_connection = cli::failed_before_app_connection(&output);
+        match cli::outcome(output) {
+            Ok(stdout) => return Ok(stdout),
+            Err(error) if error.retry_once() && before_connection => {
+                if !advance_app_startup(runner, &mut retried, &mut startup_deadline).await {
+                    cache::clear();
+                    return Err(AttemptError::BeforeDispatch(failure(error, alias)));
+                }
+            }
+            Err(error) => {
+                cache::clear();
+                return Err(if before_connection {
+                    AttemptError::BeforeDispatch(failure(error, alias))
+                } else {
+                    AttemptError::Op(error)
+                });
+            }
+        }
+    }
 }
 
 /// Retains the transient-error retry, then opens the desktop app when it is
@@ -300,6 +743,7 @@ async fn run_with_app_start<R: OpRunner>(
 pub(crate) async fn check_cli(
     exe: &OpExecutable,
 ) -> Result<(String, Vec<cli::OpAccount>), OpError> {
+    let _turn = CLI_GATE.lock().await;
     let version = run_with_app_start(&RealRunner, exe, || Ok(OpCall::version())).await?;
     let (major, minor, patch) = cli::parse_version(&version)?;
     let accounts = run_with_app_start(&RealRunner, exe, || Ok(OpCall::account_list())).await?;
@@ -339,7 +783,7 @@ pub(crate) fn listed_facts(
 pub(crate) fn item_facts(item: &OpItem) -> Result<HostFacts, ItemProblem> {
     let username = item.username().map_err(|_| ItemProblem::NotLogin)?;
     let mut facts = base_facts(item.summary(), username)?;
-    facts.description = vault_hosts::description_line(
+    facts.description = vault_hosts::normalize_description(
         &item
             .codex_field(DESCRIPTION_FIELD)
             .ok()
@@ -363,6 +807,9 @@ fn base_facts(summary: &OpItemSummary, username: Option<String>) -> Result<HostF
     let alias = summary.title.trim();
     if alias.is_empty() {
         return Err(ItemProblem::NoName);
+    }
+    if !crate::model::valid_alias(alias) {
+        return Err(ItemProblem::InvalidName);
     }
     let uri = summary.host_uri().ok_or(ItemProblem::NoHostUri)?;
     let username = username
@@ -389,25 +836,61 @@ fn base_facts(summary: &OpItemSummary, username: Option<String>) -> Result<HostF
 }
 
 /// Mirrors the vault's listing into `store.hosts`.
+#[cfg(test)]
 pub(crate) fn reconcile<R: OpRunner>(
     op: &Op<R>,
     store: &mut HostStore,
     items: &[OpItemSummary],
 ) -> Reconciled {
+    reconcile_with_baseline(op, store, items, None)
+}
+
+pub(crate) fn reconcile_with_baseline<R: OpRunner>(
+    op: &Op<R>,
+    store: &mut HostStore,
+    items: &[OpItemSummary],
+    baseline: Option<&std::collections::HashMap<Uuid, String>>,
+) -> Reconciled {
+    reconcile_items_for_account(&op.account, store, items, baseline)
+}
+
+fn reconcile_items_for_account(
+    account: &OnePasswordAccount,
+    store: &mut HostStore,
+    items: &[OpItemSummary],
+    baseline: Option<&std::collections::HashMap<Uuid, String>>,
+) -> Reconciled {
+    let mut complete_ids = std::collections::HashSet::new();
     let listed = items
         .iter()
-        .filter(|item| item.vault.id == op.account.vault_id)
+        .filter(|item| item.vault.id == account.vault_id)
         .map(|item| {
-            let key = op.item_key(&item.id);
+            let key = ItemKey::onepassword(&account.account_id, &item.id);
+            let version = item.version.to_string();
             let known = store.hosts.iter().find(|host| host.id == key.id);
+            if known.is_some_and(|host| {
+                host.vault().is_some_and(|vault| {
+                    vault.metadata_complete
+                        && vault_hosts::same_revision(&vault.revision_date, &version)
+                })
+            }) {
+                complete_ids.insert(key.id);
+            }
             Listed {
                 facts: listed_facts(item, known),
                 key,
                 name: item.title.clone(),
+                revision: version,
             }
         })
         .collect();
-    vault_hosts::reconcile(store, VaultProvider::OnePassword, listed)
+    vault_hosts::reconcile_with_options(
+        store,
+        VaultProvider::OnePassword,
+        listed,
+        baseline,
+        Some(&complete_ids),
+    )
 }
 
 /// A user-facing failure: only what the user can do about it.
@@ -416,7 +899,7 @@ pub(crate) fn failure(error: OpError, alias: &str) -> RemoteFailure {
         OpError::NotOp => "The chosen file is not the 1Password CLI (op.exe 2.x); choose it again under Credential services in the codex-hosts window.".to_owned(),
         OpError::IntegrationOff => "Turn on Settings > Developer > Integrate with 1Password CLI in the 1Password app, then try again.".to_owned(),
         OpError::AppUnavailable => "Open the 1Password app, then try again.".to_owned(),
-        OpError::NotAuthorized => "1Password did not allow the request: unlock the 1Password app and approve its prompt, then try again.".to_owned(),
+        OpError::NotAuthorized | OpError::TimedOut => "1Password did not allow the request: unlock the 1Password app and approve its prompt, then try again.".to_owned(),
         OpError::ItemMissing => format!("The 1Password item behind {alias} no longer exists."),
         OpError::BadId | OpError::BadName | OpError::Parse | OpError::Cli { .. } | OpError::Run(_) => {
             format!("1Password could not be read ({error}).")
@@ -451,10 +934,14 @@ fn external_id(host: &HostProfile) -> Result<String, RemoteFailure> {
 /// drops its mirror.
 async fn read_item<R: OpRunner>(op: &Op<R>, host: &HostProfile) -> Result<OpItem, RemoteFailure> {
     let item_id = external_id(host)?;
+    let dest = crate::storage::VaultDestination::OnePassword {
+        account_id: op.account.account_id.clone(),
+        vault_id: op.account.vault_id.clone(),
+    };
     match op.get_item(&item_id).await {
         Ok(item) => Ok(item),
         Err(OpError::ItemMissing) => {
-            vault_hosts::drop_mirror(host.id);
+            vault_hosts::drop_mirror(&dest, host);
             Err(failure(OpError::ItemMissing, &host.alias))
         }
         Err(error) => Err(failure(error, &host.alias)),
@@ -474,14 +961,16 @@ pub(crate) async fn admit(host: &HostProfile) -> Result<AdmittedLogin, RemoteFai
         let op = Op::from_settings(&settings()?)?;
         let (read, fresh) = cache::read(&op, host).await?;
         cache_hit = !fresh;
-        let refreshed = match vault_hosts::persist_refreshed(&read.key, &read.facts) {
-            Ok(Some(stored)) => stored,
-            _ => {
-                let mut copy = host.clone();
-                vault_hosts::apply(&read.facts, &read.key, &mut copy);
-                copy
-            }
-        };
+        let has_populated_password = read
+            .password
+            .as_ref()
+            .is_some_and(|password| !password.is_empty());
+        let refreshed = vault_hosts::reload_admitted_host_with_password(
+            host,
+            &read.key,
+            &read.facts,
+            has_populated_password,
+        )?;
         if fresh {
             cache::remember(&op, &read)?;
         }
@@ -501,17 +990,56 @@ pub(crate) async fn admit(host: &HostProfile) -> Result<AdmittedLogin, RemoteFai
     outcome
 }
 
+static REFRESH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn last_persisted_refresh_map()
+-> &'static std::sync::Mutex<std::collections::HashMap<(String, String), u64>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), u64>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_refresh_seq() -> u64 {
+    REFRESH_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Returns `true` if `seq` has already been superseded by a newer listing
+/// persisted for `account`. Callers must hold `write_lock`.
+pub(crate) fn refresh_seq_superseded(account: &OnePasswordAccount, seq: u64) -> bool {
+    last_persisted_refresh_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(account.account_id.clone(), account.vault_id.clone()))
+        .is_some_and(|&persisted| persisted > seq)
+}
+
+/// Records `seq` as persisted for `account`. Callers must hold `write_lock`.
+pub(crate) fn mark_refresh_seq_persisted(account: &OnePasswordAccount, seq: u64) {
+    let mut map = last_persisted_refresh_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = map
+        .entry((account.account_id.clone(), account.vault_id.clone()))
+        .or_insert(0);
+    if seq > *entry {
+        *entry = seq;
+    }
+}
+
 /// Reads the login password of a 1Password host from its item; the item's
 /// username must still be the host's.
 pub(crate) async fn resolve_login_password(
     host: &HostProfile,
 ) -> Result<Zeroizing<String>, RemoteFailure> {
-    login_password(host).await?.ok_or_else(|| {
-        RemoteFailure::new(
+    match login_password(host).await? {
+        Some(password) => Ok(password),
+        None if host.advanced.allow_empty_vault_password => Ok(Zeroizing::new(String::new())),
+        None => Err(RemoteFailure::new(
             "ONEPASSWORD_ITEM_MISSING",
             format!("The 1Password item behind {} has no password.", host.alias),
-        )
-    })
+        )),
+    }
 }
 
 /// The password a 1Password host's item holds, `None` when it has none;
@@ -546,48 +1074,171 @@ pub(crate) async fn login_password(
     outcome
 }
 
-/// Lists the vault and mirrors it into the store (saved when something
-/// changed); the listing is returned too, so a caller that shows it does
-/// not start `op` again.
-pub(crate) async fn refresh_store<R: OpRunner>(
-    op: &Op<R>,
-) -> Result<(Reconciled, Vec<OpItemSummary>), RemoteFailure> {
+pub(crate) struct TransferItemRead {
+    pub(crate) password: Option<Zeroizing<String>>,
+    pub(crate) revision: Option<String>,
+    pub(crate) description: String,
+    pub(crate) tags: Vec<String>,
+}
+
+/// Reads a 1Password host's login password and complete metadata freshly for
+/// transfer (never from cache), verifying account, vault, item ID, revision,
+/// endpoint and username.
+pub(crate) async fn transfer_login_password(
+    pinned: Option<&OnePasswordSettings>,
+    host: &HostProfile,
+) -> Result<TransferItemRead, RemoteFailure> {
+    let _turn = CLI_GATE.lock().await;
+    let current = match pinned {
+        Some(expected) => verify_pinned_vault(expected, &host.alias)?,
+        None => strict_settings()?,
+    };
+    let op = Op::from_settings(&current)?;
+    let item_id = external_id(host)?;
+    let key = op.item_key(&item_id);
+    if key.id != host.id {
+        cache::clear();
+        return Err(failure(OpError::BadId, &host.alias));
+    }
+    let item = read_item(&op, host).await?;
+    if item.summary().id != item_id || item.summary().vault.id != op.account.vault_id {
+        return Err(failure(OpError::Parse, &host.alias));
+    }
+    let facts = item_facts(&item).map_err(|problem| problem_failure(&host.alias, &problem))?;
+    if let Some(item_ref) = host.vault()
+        && !item_ref.revision_date.is_empty()
+        && !vault_hosts::same_revision(&item_ref.revision_date, &facts.revision)
+    {
+        return Err(RemoteFailure::new(
+            "ONEPASSWORD_ITEM_CHANGED",
+            format!(
+                "The 1Password item behind {} changed since it was last loaded; refresh and retry.",
+                host.alias
+            ),
+        ));
+    }
+    if facts.protocol != host.protocol
+        || !facts.address.eq_ignore_ascii_case(host.address.trim())
+        || facts.port != host.port
+        || facts.username != host.username.trim()
+    {
+        return Err(RemoteFailure::new(
+            "ONEPASSWORD_ITEM_MISMATCH",
+            format!(
+                "The 1Password item behind {} now describes another endpoint or user; refresh and retry.",
+                host.alias
+            ),
+        ));
+    }
+    let password = item
+        .password()
+        .map_err(|error| failure(error, &host.alias))?;
+    let revision = (!facts.revision.is_empty()).then_some(facts.revision);
+    Ok(TransferItemRead {
+        password,
+        revision,
+        description: facts.description,
+        tags: facts.tags,
+    })
+}
+
+/// Mirrors the vault before an alias lookup fails, so a host created in
+/// 1Password moments ago is found. Releases `CLI_GATE` immediately after
+/// listing and performs store persistence on a blocking thread with bounded,
+/// drop-cancellable lock waits. `Ok(false)` when 1Password is off or not set up.
+pub(crate) async fn discover() -> Result<bool, RemoteFailure> {
+    let settings = settings()?;
+    if !settings.available() {
+        return Ok(false);
+    }
     let audit = crate::logging::Span::new("vault", "vault_refresh", None);
     let outcome = async {
-        let items = op
-            .list_items()
-            .await
-            .map_err(|error| failure(error, &op.account.vault_name))?;
-        let _write = crate::storage::write_lock();
-        let mut store = HostStore::load()
-            .map_err(|error| RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string()))?;
-        let result = reconcile(op, &mut store, &items);
-        if result.changed {
-            store.save().map_err(|error| {
+        let (account, refresh_seq, baseline, items) = {
+            let _turn = CLI_GATE.lock().await;
+            let op = Op::from_settings(&settings)?;
+            let baseline = vault_hosts::provider_mirror_baseline(
+                &HostStore::load().map_err(|error| {
+                    RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string())
+                })?,
+                VaultProvider::OnePassword,
+            );
+            let items = op
+                .list_items()
+                .await
+                .map_err(|error| failure(error, &op.account.vault_name))?;
+            (op.account, next_refresh_seq(), baseline, items)
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct CancelOnDrop(std::sync::Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let _guard = CancelOnDrop(std::sync::Arc::clone(&cancelled));
+        tokio::task::spawn_blocking(move || {
+            let is_cancelled = || cancelled.load(Ordering::Acquire);
+            let cancel_err = || {
+                RemoteFailure::new(
+                    "ONEPASSWORD_UNAVAILABLE",
+                    "The 1Password refresh was cancelled.",
+                )
+            };
+            if is_cancelled() {
+                return Err(cancel_err());
+            }
+            let Some(_locks) = crate::storage::acquire_write_and_credential_lock_cancellable(
+                Some(std::time::Duration::from_secs(15)),
+                &is_cancelled,
+            )
+            .map_err(|error| RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error))?
+            else {
+                return Err(cancel_err());
+            };
+            if refresh_seq_superseded(&account, refresh_seq) {
+                return Ok(true);
+            }
+            let mut store = HostStore::load().map_err(|error| {
                 RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string())
             })?;
-        }
-        Ok((result, items))
+            if is_cancelled() {
+                return Err(cancel_err());
+            }
+            if !store.onepassword.enabled {
+                return Err(RemoteFailure::new(
+                    "ONEPASSWORD_DISABLED",
+                    "1Password is switched off in codex-hosts; enable it under Credential services in the window.",
+                ));
+            }
+            if !store.onepassword.account.as_ref().is_some_and(|live| {
+                live.account_id == account.account_id && live.vault_id == account.vault_id
+            }) {
+                return Err(RemoteFailure::new(
+                    "ONEPASSWORD_TARGET_CHANGED",
+                    "The configured 1Password account or vault changed while refreshing; retry.",
+                ));
+            }
+            let result = reconcile_items_for_account(&account, &mut store, &items, Some(&baseline));
+            if is_cancelled() {
+                return Err(cancel_err());
+            }
+            if result.changed {
+                store.save().map_err(|error| {
+                    RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string())
+                })?;
+            }
+            mark_refresh_seq_persisted(&account, refresh_seq);
+            Ok(true)
+        })
+        .await
+        .map_err(|error| RemoteFailure::new("ONEPASSWORD_UNAVAILABLE", error.to_string()))?
     }
     .await;
     audit.finish(&outcome, || {
         vault_hosts::audit_metrics(VaultProvider::OnePassword, false)
     });
     outcome
-}
-
-/// Mirrors the vault before an alias lookup fails, so a host created in
-/// 1Password moments ago is found. `Ok(false)` when 1Password is off or not
-/// set up.
-pub(crate) async fn discover() -> Result<bool, RemoteFailure> {
-    let settings = settings()?;
-    if !settings.available() {
-        return Ok(false);
-    }
-    let _turn = CLI_GATE.lock().await;
-    let op = Op::from_settings(&settings)?;
-    refresh_store(&op).await?;
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -811,19 +1462,202 @@ mod tests {
         assert_eq!(host.username, "p0");
         assert_eq!(host.vault().unwrap().revision_date, "2");
         assert!(host.tags.is_empty(), "the list carries no tags");
+        assert!(
+            host.vault().unwrap().metadata_is_incomplete(),
+            "summary-only listing marks metadata incomplete"
+        );
+        // A second identical summary listing does not rewrite storage.
+        let second = reconcile(&op, &mut store, &items);
+        assert!(
+            !second.changed,
+            "identical summary listing must not rewrite"
+        );
 
         let item = runtime.block_on(op.get_item(ITEM)).unwrap();
         let facts = item_facts(&item).unwrap();
-        assert_eq!(facts.description, "P0 fake host");
+        assert_eq!(facts.description, "P0 fake host\nmore");
         assert_eq!(facts.tags, ["p0", "test"]);
         assert_eq!(facts.revision, "3");
         let stored = store.hosts.iter_mut().find(|h| h.id == host.id).unwrap();
         vault_hosts::apply(&facts, &op.item_key(ITEM), stored);
+        assert!(
+            !stored.vault().unwrap().metadata_is_incomplete(),
+            "full item read marks metadata complete"
+        );
 
         // A later listing keeps what the read found.
         let again = listed_facts(&items[0], Some(stored)).unwrap();
         assert_eq!(again.tags, ["p0", "test"]);
         assert!(runner.finished());
+    }
+
+    #[tokio::test]
+    async fn saving_tag_delta_on_summary_mirror_preserves_remote_metadata() {
+        let initial = item_json(ITEM, "p0-fake-host", 2, "pw");
+        let updated = serde_json::json!({
+            "id": ITEM,
+            "title": "p0-fake-host",
+            "version": 3,
+            "vault": { "id": VAULT, "name": "codex-hosts-test" },
+            "category": "LOGIN",
+            "urls": [{ "primary": true, "href": "ssh://192.0.2.10:2222" }],
+            "fields": [
+                { "id": "username", "type": "STRING", "purpose": "USERNAME", "label": "username", "value": "p0" },
+                { "id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password", "value": "pw" },
+                { "id": "d", "type": "STRING", "label": "description", "section": { "id": "s", "label": "codex-hosts" }, "value": "P0 fake host" },
+                { "id": "t", "type": "STRING", "label": "tags", "section": { "id": "s", "label": "codex-hosts" }, "value": "p0, test, web" }
+            ]
+        })
+        .to_string();
+        let runner = Scripted::new(vec![
+            (
+                vec!["item", "get", ITEM, "--vault", VAULT],
+                Some(0),
+                initial,
+                "",
+            ),
+            (
+                vec!["item", "edit", ITEM, "--vault", VAULT],
+                Some(0),
+                updated,
+                "",
+            ),
+        ]);
+        let op = Op::new(runner.clone(), stub_op("h1-preserve-meta"), account());
+        let mut write = host_write(Some(ITEM), "2");
+        write.description = String::new();
+        write.tags = vec!["web".to_owned()];
+        write.preserve_existing_description = true;
+        write.tag_delta = Some((vec!["web".to_owned()], Vec::new()));
+        let saved = op.save(&write).await.ok().expect("save should succeed");
+        let facts = item_facts(&saved).unwrap();
+        assert_eq!(facts.description, "P0 fake host");
+        assert_eq!(facts.tags, vec!["p0", "test", "web"]);
+        let payloads = runner.payloads();
+        assert_eq!(payloads.len(), 1);
+        let fields = payloads[0]["fields"].as_array().unwrap();
+        assert!(
+            fields.iter().any(|field| {
+                field["label"] == "description" && field["value"] == "P0 fake host\nmore"
+            }),
+            "outgoing edit payload must preserve existing remote description verbatim: {fields:?}"
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field["label"] == "tags" && field["value"] == "p0, test, web"),
+            "outgoing edit payload must merge remote tags with delta: {fields:?}"
+        );
+        assert!(runner.finished());
+
+        // A legacy serialized 1Password mirror (predating
+        // `metadata_complete`) deserializes as incomplete and stays incomplete
+        // across an unchanged summary refresh until a full read lands.
+        let legacy_json = serde_json::json!({
+            "provider": "onepassword",
+            "item_id": op.item_key(ITEM).id,
+            "external_id": ITEM,
+            "item_name": "p0-fake-host",
+            "revision_date": "2"
+        });
+        let legacy_ref: crate::model::VaultHostRef = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy_ref.metadata_is_incomplete());
+        let mut legacy_host = HostProfile::new("p0-fake-host".into());
+        legacy_host.id = op.item_key(ITEM).id;
+        legacy_host.address = "192.0.2.10".into();
+        legacy_host.port = 2222;
+        legacy_host.username = "p0".into();
+        legacy_host.login_password_id = None;
+        legacy_host.vault = Some(legacy_ref);
+        let mut legacy_store = HostStore::default();
+        legacy_store.hosts.push(legacy_host);
+        let summary_items: Vec<OpItemSummary> = serde_json::from_str(&item_list_json(&[(
+            ITEM,
+            "p0-fake-host",
+            2,
+            "ssh://p0@192.0.2.10:2222",
+        )]))
+        .unwrap();
+        let refresh = reconcile(&op, &mut legacy_store, &summary_items);
+        assert!(!refresh.changed);
+        assert!(
+            legacy_store.hosts[0]
+                .vault()
+                .unwrap()
+                .metadata_is_incomplete(),
+            "unchanged summary refresh must keep legacy mirror incomplete"
+        );
+
+        // A tags-only write preserves the remote title, URI,
+        // username, and full multiline description verbatim.
+        let multiline_item = serde_json::json!({
+            "id": ITEM,
+            "title": "remote-renamed-title",
+            "version": 4,
+            "vault": { "id": VAULT, "name": "codex-hosts-test" },
+            "category": "LOGIN",
+            "urls": [{ "primary": true, "href": "ssh://198.51.100.77:2222" }],
+            "fields": [
+                { "id": "username", "type": "STRING", "purpose": "USERNAME", "label": "username", "value": "remote-user" },
+                { "id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "label": "password", "value": "pw" },
+                { "id": "d", "type": "STRING", "label": "description", "section": { "id": "s", "label": "codex-hosts" }, "value": "line 1\nline 2" },
+                { "id": "t", "type": "STRING", "label": "tags", "section": { "id": "s", "label": "codex-hosts" }, "value": "p0" }
+            ]
+        })
+        .to_string();
+        let m3_runner = Scripted::new(vec![
+            (
+                vec!["item", "get", ITEM, "--vault", VAULT],
+                Some(0),
+                multiline_item.clone(),
+                "",
+            ),
+            (
+                vec!["item", "edit", ITEM, "--vault", VAULT],
+                Some(0),
+                multiline_item,
+                "",
+            ),
+        ]);
+        let m3_op = Op::new(m3_runner.clone(), stub_op("m3-tags-only"), account());
+        let mut tags_write = host_write(Some(ITEM), "4");
+        tags_write.name = "stale-local-alias".into();
+        tags_write.host_uri = "ssh://192.0.2.99:22".into();
+        tags_write.username = "stale-user".into();
+        tags_write.preserve_existing_description = true;
+        tags_write.tag_delta = Some((vec!["New York".into()], Vec::new()));
+        tags_write.tags_only = true;
+        m3_op
+            .save(&tags_write)
+            .await
+            .ok()
+            .expect("tags-only save should succeed");
+        let m3_payloads = m3_runner.payloads();
+        assert_eq!(m3_payloads.len(), 1);
+        assert_eq!(m3_payloads[0]["title"], "remote-renamed-title");
+        assert_eq!(
+            m3_payloads[0]["urls"][0]["href"],
+            "ssh://198.51.100.77:2222"
+        );
+        let m3_fields = m3_payloads[0]["fields"].as_array().unwrap();
+        assert!(
+            m3_fields
+                .iter()
+                .any(|f| f["purpose"] == "USERNAME" && f["value"] == "remote-user")
+        );
+        assert!(
+            m3_fields
+                .iter()
+                .any(|f| f["label"] == "description" && f["value"] == "line 1\nline 2")
+        );
+        let written_tags = m3_fields.iter().find(|f| f["label"] == "tags").unwrap()["value"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            vault_hosts::parse_tags(written_tags),
+            vec!["p0", "New York"]
+        );
+        assert!(m3_runner.finished());
     }
 
     fn host_write(external_id: Option<&str>, expected_revision: &str) -> HostWrite {
@@ -837,6 +1671,9 @@ mod tests {
             password: codex_hosts_bw::FieldEdit::Keep,
             description: "front".to_owned(),
             tags: vec!["web".to_owned()],
+            preserve_existing_description: false,
+            tag_delta: None,
+            tags_only: false,
             expected_revision: expected_revision.to_owned(),
         }
     }
@@ -922,8 +1759,32 @@ mod tests {
         .unwrap();
         assert_eq!(listed_facts(&items[0], None), Err(ItemProblem::NoHostUri));
         assert_eq!(listed_facts(&items[1], None), Err(ItemProblem::NoName));
+        items[1].title = "web\tprod".to_owned();
+        assert_eq!(listed_facts(&items[1], None), Err(ItemProblem::InvalidName));
         items[0].category = "PASSWORD".to_owned();
         assert_eq!(listed_facts(&items[0], None), Err(ItemProblem::NotLogin));
+    }
+
+    #[tokio::test]
+    async fn write_timeout_reports_unavailable_instead_of_locked() {
+        struct TimeoutRunner;
+        impl OpRunner for TimeoutRunner {
+            async fn run(
+                &self,
+                _exe: &OpExecutable,
+                _call: OpCall,
+            ) -> Result<codex_hosts_bw::BwOutput, codex_hosts_bw::BwRunError> {
+                Err(codex_hosts_bw::BwRunError::Timeout(
+                    std::time::Duration::from_secs(90),
+                ))
+            }
+        }
+        let op = Op::new(TimeoutRunner, stub_op("write-timeout"), account());
+        let err = match op.save(&host_write(None, "")).await {
+            Err(WriteFailure::Remote(err)) => err,
+            _ => panic!("expected RemoteFailure on write timeout"),
+        };
+        assert_eq!(err.code, "ONEPASSWORD_UNAVAILABLE");
     }
 
     /// Against the real CLI and app: `CODEX_HOSTS_OP_LIVE` = "<op.exe>|<account
@@ -996,5 +1857,56 @@ mod tests {
         assert_eq!(disabled.err().unwrap().code, "ONEPASSWORD_DISABLED");
         let unset = Op::from_settings(&OnePasswordSettings::default());
         assert_eq!(unset.err().unwrap().code, "ONEPASSWORD_NOT_CONFIGURED");
+    }
+
+    #[tokio::test]
+    async fn tags_only_edit_leaves_whitespace_only_description_untouched() {
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&item_json(ITEM, "p0-fake-host", 3, "pw")).unwrap();
+        let fields = raw["fields"].as_array_mut().unwrap();
+        for field in fields.iter_mut() {
+            if field["label"] == "description" {
+                field["value"] = serde_json::Value::String("   ".to_owned());
+            }
+        }
+        let initial_json = raw.to_string();
+        let mut updated = raw.clone();
+        updated["version"] = serde_json::json!(4);
+        for field in updated["fields"].as_array_mut().unwrap().iter_mut() {
+            if field["label"] == "tags" {
+                field["value"] = serde_json::Value::String("prod, web, lab".to_owned());
+            }
+        }
+        let runner = Scripted::new(vec![
+            (
+                vec!["item", "get", ITEM, "--vault", VAULT],
+                Some(0),
+                initial_json,
+                "",
+            ),
+            (
+                vec!["item", "edit", ITEM, "--vault", VAULT],
+                Some(0),
+                updated.to_string(),
+                "",
+            ),
+        ]);
+        let op = Op::new(runner, stub_op("r19-m1-tags"), account());
+        let mut write = host_write(Some(ITEM), "3");
+        write.tags_only = true;
+        write.preserve_existing_description = true;
+        write.tags = vec!["prod".into(), "web".into(), "lab".into()];
+        let saved = op.save(&write).await.ok().expect("tags-only edit succeeds");
+        let facts = item_facts(&saved).unwrap();
+        assert_eq!(facts.revision, "4");
+        let sent = &op.runner.payloads()[0];
+        let desc = sent["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["label"] == "description")
+            .expect("whitespace-only description field must not be removed");
+        assert_eq!(desc["value"], "   ");
+        assert!(op.runner.finished());
     }
 }

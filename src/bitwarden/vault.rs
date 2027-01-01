@@ -191,9 +191,11 @@ pub(crate) enum LoginStep {
     Cancelled,
 }
 
-/// A password read from a Login item.
-pub(crate) struct ResolvedPassword {
-    pub(crate) password: Zeroizing<String>,
+/// A verified Login item read for transfer: always returns the summary so
+/// callers validate folder, revision and endpoint even when the password is absent.
+pub(crate) struct VerifiedItemPassword {
+    pub(crate) summary: ItemSummary,
+    pub(crate) password: Option<Zeroizing<String>>,
 }
 
 /// One account's vault, for the duration of one operation.
@@ -279,7 +281,7 @@ impl<R: CliRunner> Vault<R> {
         Ok((version, support))
     }
 
-    async fn require_verified_for_write(&mut self) -> Result<(), VaultError> {
+    pub(crate) async fn require_verified_for_write(&mut self) -> Result<(), VaultError> {
         match self.version().await?.1 {
             VersionSupport::Verified => Ok(()),
             VersionSupport::Unverified => Err(VaultError::VersionUnverified),
@@ -420,7 +422,11 @@ impl<R: CliRunner> Vault<R> {
             BwInvocation::get_item(&self.exe, &self.profile, session, id)
         };
         let output = self.run_ok(invocation).await?;
-        Ok(VaultItem::parse(output.stdout)?)
+        let item = VaultItem::parse(output.stdout)?;
+        if item.summary().id != id {
+            return Err(VaultParseError::UnexpectedShape("a matching item id").into());
+        }
+        Ok(item)
     }
 
     /// One CLI read for a connection-test snapshot, retaining full items in
@@ -498,27 +504,28 @@ impl<R: CliRunner> Vault<R> {
         result
     }
 
-    /// Reads one Login item's password, refusing trashed items, other kinds,
-    /// and an account name that no longer matches the host.
-    pub(crate) async fn resolve_password(
+    /// Reads one Login item's summary and optional password for transfer,
+    /// normalizing empty passwords to `None` while preserving the summary so
+    /// callers verify folder, revision and endpoint even when no password is set.
+    pub(crate) async fn read_login_for_transfer(
         &mut self,
         item: Uuid,
         expected_username: Option<&str>,
-    ) -> Result<ResolvedPassword, VaultError> {
+    ) -> Result<VerifiedItemPassword, VaultError> {
         let item = self.get_item(item).await?;
         if item.is_deleted() {
             return Err(VaultError::ItemDeleted);
         }
         item.expect_kind(ItemKind::Login)
             .map_err(|_| VaultError::ItemKindMismatch)?;
-        let summary = item.summary();
+        let summary = item.summary().clone();
         if let Some(expected) = expected_username
-            && summary.username.as_deref() != Some(expected)
+            && summary.username.as_deref().map(str::trim) != Some(expected.trim())
         {
             return Err(VaultError::UsernameMismatch);
         }
-        let password = item.login_password()?.ok_or(VaultError::PasswordMissing)?;
-        Ok(ResolvedPassword { password })
+        let password = item.login_password()?;
+        Ok(VerifiedItemPassword { summary, password })
     }
 }
 
@@ -529,9 +536,10 @@ mod tests {
     use super::*;
     use crate::bitwarden::test_support::{Scripted, stub_bw};
 
-    static_assertions::assert_not_impl_any!(ResolvedPassword: Debug, Display, Clone);
+    static_assertions::assert_not_impl_any!(VerifiedItemPassword: Debug, Display, Clone);
 
     const LOGIN_JSON: &str = r#"{"object":"item","id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","type":1,"name":"host","login":{"username":"deploy","password":"pw-1"},"revisionDate":"2026-11-02T01:00:00.000Z","deletedDate":null}"#;
+    const EMPTY_PW_JSON: &str = r#"{"object":"item","id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","type":1,"name":"host","login":{"username":"deploy","password":""},"revisionDate":"2026-11-02T01:00:00.000Z","deletedDate":null}"#;
 
     fn vault(script: Scripted, session: Option<&str>) -> Vault<Scripted> {
         let (exe, profile) = stub_bw("vault");
@@ -548,14 +556,39 @@ mod tests {
         let script = Scripted::new(vec![
             (vec!["get", "item"], Some(0), LOGIN_JSON, ""),
             (vec!["get", "item"], Some(0), LOGIN_JSON, ""),
+            (vec!["get", "item"], Some(0), EMPTY_PW_JSON, ""),
+            (vec!["get", "item"], Some(0), LOGIN_JSON, ""),
         ]);
         let mut vault = vault(script, Some("SESSION-KEY"));
 
         let item = Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap();
-        let resolved = vault.resolve_password(item, Some("deploy")).await.unwrap();
-        assert_eq!(resolved.password.as_str(), "pw-1");
-        let mismatch = vault.resolve_password(item, Some("root")).await;
+        let resolved = vault
+            .read_login_for_transfer(item, Some("deploy"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.password.as_deref().map(String::as_str),
+            Some("pw-1")
+        );
+        let mismatch = vault.read_login_for_transfer(item, Some("root")).await;
         assert!(matches!(mismatch, Err(VaultError::UsernameMismatch)));
+        let empty = vault
+            .read_login_for_transfer(item, Some("deploy"))
+            .await
+            .unwrap();
+        assert_eq!(empty.password.as_deref().map(String::as_str), Some(""));
+        assert_eq!(
+            empty.summary.revision_date.as_deref(),
+            Some("2026-11-02T01:00:00.000Z")
+        );
+        // Mismatched item ID returned by `bw get item` is rejected.
+        let wrong_id = Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap();
+        assert!(
+            vault
+                .read_login_for_transfer(wrong_id, Some("deploy"))
+                .await
+                .is_err()
+        );
         assert_eq!(
             VaultError::UsernameMismatch.into_remote("box").code,
             "BITWARDEN_ITEM_MISMATCH"

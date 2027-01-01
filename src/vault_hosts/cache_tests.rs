@@ -5,32 +5,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use codex_hosts_bw::SessionKey;
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use super::*;
 use crate::model::{BitwardenProfile, OnePasswordAccount, ReauthPolicy};
+use crate::storage::HostStore;
+use crate::{bitwarden, onepassword};
 
 fn isolated(name: &str) -> bool {
-    if std::env::var("CODEX_HOSTS_ISOLATED_TEST").as_deref() == Ok(name) {
-        return true;
-    }
-    let directory =
-        std::env::temp_dir().join(format!("codex-hosts-login-cache-{}", Uuid::new_v4()));
-    std::fs::create_dir(&directory).unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--test-threads=1", "--nocapture"])
-        .env("CODEX_HOSTS_DATA_DIR", &directory)
-        .env("CODEX_HOSTS_ISOLATED_TEST", name)
-        .output()
-        .unwrap();
-    std::fs::remove_dir_all(directory).unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    print!("{}", String::from_utf8_lossy(&output.stdout));
-    false
+    crate::test_support::run_isolated(name)
 }
 
 fn example(name: &str) -> PathBuf {
@@ -160,6 +143,9 @@ fn onepassword_reuses_logins_and_checks_refreshes_writes_and_accounts() {
             password: codex_hosts_bw::FieldEdit::Keep,
             description: String::new(),
             tags: Vec::new(),
+            preserve_existing_description: false,
+            tag_delta: None,
+            tags_only: false,
             expected_revision: "1".into(),
         };
         assert!(

@@ -27,8 +27,8 @@ All SFTP tools require a saved SSH host and follow its pinned host keys, jump ch
 
 - Pass `background:true` to receive `status:"started"` and `transfer_id` immediately after validation and approval (up to 16 active transfers, 32 terminal snapshots kept per MCP server, each using a dedicated non-retained keepalive SSH connection).
 - `transfer_status`:
-  - With `transfer_id`: inspect one transfer; optional `wait_ms` (cap `60000`) waits for completion.
-  - Without `transfer_id`: list transfers newest first; optional `alias` filter.
+  - With `transfer_id`: inspect one transfer; optional `wait_ms` (cap `60000`) waits for completion. Returns `HOST_HIDDEN` if the target or any jump hop is hidden, removed, or disabled.
+  - Without `transfer_id`: list transfers newest first; optional `alias` filter. Omits transfers whose target or jump hop is hidden, removed, or disabled; unfiltered calls include `hidden_active_count` when active hidden transfers exist.
   - Passing `wait_ms` without `transfer_id`, or both `transfer_id` and `alias`, returns `SFTP_INVALID_OPTIONS`.
 - `transfer_cancel`: cancel by `transfer_id`, or omit to cancel all active transfers. Confirm completion via `transfer_status`.
 - Synchronous transfers emit MCP progress notifications when the client provides a progress token.

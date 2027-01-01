@@ -21,6 +21,9 @@ pub(crate) fn facts(item: &ItemSummary) -> Result<HostFacts, ItemProblem> {
     if alias.is_empty() {
         return Err(ItemProblem::NoName);
     }
+    if !crate::model::valid_alias(alias) {
+        return Err(ItemProblem::InvalidName);
+    }
     let uri = item.host_uri().ok_or(ItemProblem::NoHostUri)?;
     let username = item
         .username
@@ -40,7 +43,7 @@ pub(crate) fn facts(item: &ItemSummary) -> Result<HostFacts, ItemProblem> {
         address: uri.host.clone(),
         port: uri.port_or_default(),
         username,
-        description: vault_hosts::description_line(
+        description: vault_hosts::normalize_description(
             item.codex_field(DESCRIPTION_FIELD).unwrap_or_default(),
         ),
         tags: vault_hosts::parse_tags(item.codex_field(TAGS_FIELD).unwrap_or_default()),
@@ -50,17 +53,42 @@ pub(crate) fn facts(item: &ItemSummary) -> Result<HostFacts, ItemProblem> {
 
 /// Mirrors `items` (the folder's listing) into `store.hosts`; items outside
 /// `folder` or in the trash are ignored.
+#[cfg(test)]
 pub(crate) fn reconcile(store: &mut HostStore, items: &[ItemSummary], folder: Uuid) -> Reconciled {
+    reconcile_with_baseline(store, items, folder, None)
+}
+
+pub(crate) fn reconcile_with_baseline(
+    store: &mut HostStore,
+    items: &[ItemSummary],
+    folder: Uuid,
+    baseline: Option<&std::collections::HashMap<Uuid, String>>,
+) -> Reconciled {
     let listed = items
         .iter()
         .filter(|item| item.folder_id == Some(folder) && item.deleted_date.is_none())
         .map(|item| Listed {
             key: ItemKey::bitwarden(item.id),
             name: item.name.clone(),
+            revision: item.revision_date.clone().unwrap_or_default(),
             facts: facts(item),
         })
         .collect();
-    vault_hosts::reconcile(store, VaultProvider::Bitwarden, listed)
+    let populated_passwords: std::collections::HashSet<Uuid> = items
+        .iter()
+        .filter(|item| {
+            item.folder_id == Some(folder) && item.deleted_date.is_none() && item.has_password
+        })
+        .map(|item| item.id)
+        .collect();
+    vault_hosts::reconcile_with_password_presence(
+        store,
+        VaultProvider::Bitwarden,
+        listed,
+        baseline,
+        None,
+        Some(&populated_passwords),
+    )
 }
 
 #[cfg(test)]
@@ -78,6 +106,7 @@ mod tests {
             folder_id: Some(folder()),
             organization_id: None,
             username: username.map(str::to_owned),
+            has_password: false,
             uris: vec!["https://wiki.example".to_owned(), uri.to_owned()],
             codex_fields: BTreeMap::from([
                 (TAGS_FIELD.to_owned(), "prod, web web".to_owned()),
@@ -111,7 +140,7 @@ mod tests {
         assert_eq!(read.address, "10.0.0.5");
         assert_eq!(read.port, 2222);
         assert_eq!(read.username, "deploy");
-        assert_eq!(read.description, "front door");
+        assert_eq!(read.description, "front door\nsecond line");
         assert_eq!(read.tags, ["prod", "web"]);
         assert_eq!(read.revision, "2026-11-03T00:00:00.000Z");
 
@@ -134,6 +163,10 @@ mod tests {
         assert_eq!(
             facts(&item(1, "  ", "ssh://u@host", None)),
             Err(ItemProblem::NoName)
+        );
+        assert_eq!(
+            facts(&item(1, "web\tprod", "ssh://u@host", None)),
+            Err(ItemProblem::InvalidName)
         );
         let mut note = item(1, "n", "ssh://u@host", None);
         note.kind = ItemKind::SecureNote;
@@ -208,6 +241,20 @@ mod tests {
         let gone = reconcile(&mut store, &[], folder());
         assert!(gone.changed);
         assert_eq!(gone.hosts, 0);
+
+        // Control chars and oversized names report InvalidName, not NoName.
+        assert_eq!(
+            facts(&item(6, "   ", "ssh://u@h", None)),
+            Err(ItemProblem::NoName)
+        );
+        assert_eq!(
+            facts(&item(7, "web\tprod", "ssh://u@h", None)),
+            Err(ItemProblem::InvalidName)
+        );
+        assert_eq!(
+            facts(&item(8, &"a".repeat(257), "ssh://u@h", None)),
+            Err(ItemProblem::InvalidName)
+        );
         assert_eq!(store.hosts.len(), 1, "only the local host remains");
     }
 }

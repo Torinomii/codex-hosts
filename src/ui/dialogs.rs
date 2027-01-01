@@ -591,6 +591,8 @@ impl HostsApp {
             self.delete_prompt = false;
             if confirm {
                 self.remove_selected();
+            } else {
+                self.delete_confirm_snapshot = None;
             }
         }
     }
@@ -701,6 +703,8 @@ impl HostsApp {
             self.batch_delete_prompt = false;
             if confirm {
                 self.remove_batch();
+            } else {
+                self.batch_delete_snapshot = None;
             }
         }
     }

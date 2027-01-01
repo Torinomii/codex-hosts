@@ -17,15 +17,20 @@ use super::bitwarden::{
 };
 use crate::bitwarden::{Account, Vault, VaultError, hosts};
 use crate::i18n::Catalog;
-use crate::model::{BitwardenSettings, HostProfile, VaultProvider};
+use crate::model::{BitwardenSettings, HostProfile, OnePasswordSettings, VaultProvider};
 use crate::vault_hosts::{self, HostFacts, HostWrite, ItemKey};
+
+pub(super) struct ReadTransferSecret {
+    pub(super) password: Option<Zeroizing<String>>,
+    pub(super) revision: Option<String>,
+    pub(super) metadata: Option<(String, Vec<String>)>,
+}
 
 /// What a window job asks of the password managers, whichever holds the
 /// item. The window's worker passes the real CLIs; tests pass a fake.
 pub(super) trait Vaults {
-    /// The login password the item behind `host` holds, `None` when it has
-    /// none.
-    fn read_password(&mut self, host: &HostProfile) -> JobResult<Option<Zeroizing<String>>>;
+    /// The login password and observed revision of the item behind `host`.
+    fn read_password(&mut self, host: &HostProfile) -> JobResult<ReadTransferSecret>;
     /// The host items of `provider`'s folder or vault.
     fn list(&mut self, provider: VaultProvider) -> JobResult<Vec<(ItemKey, HostFacts)>>;
     /// Writes the item `write` names (or creates it) and reports the host
@@ -34,41 +39,128 @@ pub(super) trait Vaults {
     fn save(&mut self, write: HostWrite) -> JobResult<(ItemKey, HostFacts)>;
     /// Moves the item behind `host` to its trash or archive.
     fn remove(&mut self, host: &HostProfile) -> JobResult<()>;
+    /// Moves the item behind `host` to its trash or archive after enforcing
+    /// `guard` under `credentials.lock -> hosts.lock` immediately before every
+    /// provider mutation dispatch. Returns `Ok(true)` if removed, `Ok(false)`
+    /// if skipped because `require_unadopted` detected local adoption.
+    fn remove_guarded(
+        &mut self,
+        host: &HostProfile,
+        guard: &vault_hosts::DeleteLocalGuard,
+    ) -> JobResult<bool> {
+        let _ = guard;
+        self.remove(host).map(|()| true)
+    }
+    /// Moves a newly created orphan item to trash or archive ONLY after
+    /// verifying under cross-process `hosts.lock` that `host.id` is still not
+    /// mirrored in `hosts.json`. Returns `Ok(true)` if removed, `Ok(false)` if
+    /// another process adopted it.
+    fn remove_if_unadopted(&mut self, host: &HostProfile) -> JobResult<bool> {
+        self.remove_guarded(
+            host,
+            &vault_hosts::DeleteLocalGuard {
+                require_unadopted: true,
+                ..Default::default()
+            },
+        )
+    }
 }
 
 /// One password manager as a job reaches it: only what its CLI needs.
 trait VaultBackend {
-    fn read_password(&mut self, host: &HostProfile) -> JobResult<Option<Zeroizing<String>>>;
+    fn read_password(&mut self, host: &HostProfile) -> JobResult<ReadTransferSecret>;
     fn list(&mut self) -> JobResult<Vec<(ItemKey, HostFacts)>>;
     fn save(&mut self, write: HostWrite) -> JobResult<(ItemKey, HostFacts)>;
-    fn remove(&mut self, host: &HostProfile) -> JobResult<()>;
+    fn remove_guarded(
+        &mut self,
+        host: &HostProfile,
+        guard: &vault_hosts::DeleteLocalGuard,
+    ) -> JobResult<bool>;
 }
 
 /// Bitwarden through the vault the job unlocked, limited to the hosts
 /// folder.
 struct BitwardenBackend {
     vault: Vault,
+    profile_id: Uuid,
     folder: Option<Uuid>,
 }
 
-impl VaultBackend for BitwardenBackend {
-    fn read_password(&mut self, host: &HostProfile) -> JobResult<Option<Zeroizing<String>>> {
-        let Some(item) = host.vault() else {
-            return Ok(None);
-        };
-        match block_on(
-            self.vault
-                .resolve_password(item.item_id, Some(host.username.trim())),
-        )? {
-            Ok(resolved) => Ok(Some(resolved.password)),
-            Err(VaultError::PasswordMissing) => Ok(None),
-            Err(error) => Err(error.into()),
+impl BitwardenBackend {
+    /// Verifies against fresh `hosts.json` that Bitwarden is still enabled and
+    /// still points to the same account profile and folder before running a
+    /// vault operation.
+    fn verify_live_target(&self) -> JobResult<()> {
+        let store = crate::storage::HostStore::load().map_err(|error| {
+            JobError::Preflight(vault_hosts::VaultPreflightError::Storage(error.to_string()))
+        })?;
+        if !store.bitwarden.enabled {
+            return Err(JobError::Preflight(
+                vault_hosts::VaultPreflightError::BitwardenDisabled,
+            ));
         }
+        if store
+            .bitwarden
+            .profile
+            .as_ref()
+            .map(|profile| (profile.id, profile.folder_id))
+            != Some((self.profile_id, self.folder))
+        {
+            return Err(JobError::Preflight(
+                vault_hosts::VaultPreflightError::TargetChanged,
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl VaultBackend for BitwardenBackend {
+    fn read_password(&mut self, host: &HostProfile) -> JobResult<ReadTransferSecret> {
+        let Some(item_ref) = host.vault() else {
+            return Ok(ReadTransferSecret {
+                password: None,
+                revision: None,
+                metadata: None,
+            });
+        };
+        // Compare normalized host facts below so URI-only usernames
+        // (e.g. `telnet://ops@switch.local`) and trimmed usernames match mirrors.
+        let verified = block_on(async {
+            let _gate = crate::bitwarden::CLI_GATE.lock().await;
+            self.vault
+                .read_login_for_transfer(item_ref.item_id, None)
+                .await
+        })??;
+        if verified.summary.folder_id != self.folder {
+            return Err(JobError::Conflict);
+        }
+        if !item_ref.revision_date.is_empty() {
+            vault_hosts::check_revision(
+                &item_ref.revision_date,
+                verified.summary.revision_date.as_deref(),
+            )?;
+        }
+        let facts = hosts::facts(&verified.summary).map_err(JobError::Problem)?;
+        if facts.protocol != host.protocol
+            || !facts.address.eq_ignore_ascii_case(host.address.trim())
+            || facts.port != host.port
+            || facts.username != host.username.trim()
+        {
+            return Err(VaultError::UsernameMismatch.into());
+        }
+        Ok(ReadTransferSecret {
+            password: verified.password,
+            revision: verified.summary.revision_date.filter(|rev| !rev.is_empty()),
+            metadata: Some((facts.description, facts.tags)),
+        })
     }
 
     fn list(&mut self) -> JobResult<Vec<(ItemKey, HostFacts)>> {
         let folder = self.folder;
-        let items = block_on(self.vault.list_items(folder))??;
+        let items = block_on(async {
+            let _gate = crate::bitwarden::CLI_GATE.lock().await;
+            self.vault.list_items(folder).await
+        })??;
         Ok(items
             .iter()
             .filter(|item| item.folder_id == folder && item.deleted_date.is_none())
@@ -81,47 +173,176 @@ impl VaultBackend for BitwardenBackend {
     }
 
     fn save(&mut self, write: HostWrite) -> JobResult<(ItemKey, HostFacts)> {
-        let item = match write.item_id {
-            None => block_on(self.vault.create_item(host_item_json(&write, self.folder)))??,
-            Some(id) => {
-                let current = block_on(self.vault.get_item(id))??;
-                vault_hosts::check_revision(
-                    &write.expected_revision,
-                    current.summary().revision_date.as_deref(),
-                )?;
-                let fields = write.codex_fields();
-                let name = write.name.trim().to_owned();
-                let HostWrite {
-                    username,
-                    password,
-                    host_uri,
-                    ..
-                } = write;
-                let summary = current.summary();
-                let patch = LoginPatch {
-                    name: (name != summary.name).then_some(name),
-                    username: if Some(username.as_str()) == summary.username.as_deref() {
-                        FieldEdit::Keep
+        let item = block_on(async {
+            let _gate = crate::bitwarden::CLI_GATE.lock().await;
+            match write.item_id {
+                None => {
+                    // Complete CLI version verification BEFORE the final live
+                    // destination check so a slow `bw --version` probe cannot
+                    // outlive the destination check, and probe errors stay BeforeWrite.
+                    self.vault
+                        .require_verified_for_write()
+                        .await
+                        .map_err(|error| JobError::before_write(error.into()))?;
+                    self.verify_live_target().map_err(JobError::before_write)?;
+                    Ok::<_, JobError>(
+                        self.vault
+                            .create_item(host_item_json(&write, self.folder))
+                            .await?,
+                    )
+                }
+                Some(id) => {
+                    if write.expected_revision.is_empty() {
+                        return Err(JobError::before_write(JobError::Conflict));
+                    }
+                    // Force a fresh sync before comparing folder and revision so
+                    // local cipher cache never masks an edit or folder move made elsewhere.
+                    self.vault
+                        .sync()
+                        .await
+                        .map_err(|error| JobError::before_write(error.into()))?;
+                    let current = self
+                        .vault
+                        .get_item(id)
+                        .await
+                        .map_err(|error| JobError::before_write(error.into()))?;
+                    if current.summary().folder_id != self.folder {
+                        return Err(JobError::before_write(JobError::Conflict));
+                    }
+                    vault_hosts::check_revision(
+                        &write.expected_revision,
+                        current.summary().revision_date.as_deref(),
+                    )
+                    .map_err(|error| JobError::before_write(error.into()))?;
+                    let current_description = current
+                        .summary()
+                        .codex_field(vault_hosts::DESCRIPTION_FIELD)
+                        .unwrap_or_default();
+                    let current_tags = vault_hosts::parse_tags(
+                        current
+                            .summary()
+                            .codex_field(vault_hosts::TAGS_FIELD)
+                            .unwrap_or_default(),
+                    );
+                    let mut fields =
+                        write.resolved_codex_fields(current_description, &current_tags);
+                    let summary = current.summary();
+                    let patch = if write.tags_only {
+                        let tags_update = std::collections::BTreeMap::from([(
+                            vault_hosts::TAGS_FIELD.to_owned(),
+                            fields.remove(vault_hosts::TAGS_FIELD),
+                        )]);
+                        LoginPatch {
+                            name: None,
+                            username: FieldEdit::Keep,
+                            password: FieldEdit::Keep,
+                            host_uri: None,
+                            codex_fields: None,
+                            codex_field_updates: Some(tags_update),
+                        }
                     } else {
-                        FieldEdit::Set(username)
-                    },
-                    password,
-                    host_uri: Some(host_uri),
-                    codex_fields: Some(fields),
-                };
-                let json = current.apply_login_patch(&patch)?;
-                block_on(self.vault.edit_item(id, json))??
+                        let name = write.name.trim().to_owned();
+                        let HostWrite {
+                            username,
+                            password,
+                            host_uri,
+                            preserve_existing_description,
+                            ..
+                        } = write;
+                        let mut exact_updates = std::collections::BTreeMap::from([(
+                            vault_hosts::TAGS_FIELD.to_owned(),
+                            fields.remove(vault_hosts::TAGS_FIELD),
+                        )]);
+                        if !preserve_existing_description {
+                            exact_updates.insert(
+                                vault_hosts::DESCRIPTION_FIELD.to_owned(),
+                                fields.remove(vault_hosts::DESCRIPTION_FIELD),
+                            );
+                        }
+                        LoginPatch {
+                            name: (name != summary.name).then_some(name),
+                            username: if Some(username.as_str()) == summary.username.as_deref() {
+                                FieldEdit::Keep
+                            } else {
+                                FieldEdit::Set(username)
+                            },
+                            password,
+                            host_uri: Some(host_uri),
+                            codex_fields: None,
+                            codex_field_updates: Some(exact_updates),
+                        }
+                    };
+                    let json = current
+                        .apply_login_patch(&patch)
+                        .map_err(|error| JobError::before_write(JobError::from(error)))?;
+                    self.vault
+                        .require_verified_for_write()
+                        .await
+                        .map_err(|error| JobError::before_write(error.into()))?;
+                    self.verify_live_target().map_err(JobError::before_write)?;
+                    Ok(self.vault.edit_item(id, json).await?)
+                }
             }
-        };
+        })??;
         let facts = hosts::facts(item.summary()).map_err(JobError::Problem)?;
         Ok((ItemKey::bitwarden(item.summary().id), facts))
     }
 
-    fn remove(&mut self, host: &HostProfile) -> JobResult<()> {
-        if let Some(item) = host.vault() {
-            block_on(self.vault.delete_item(item.item_id))??;
+    fn remove_guarded(
+        &mut self,
+        host: &HostProfile,
+        guard: &vault_hosts::DeleteLocalGuard,
+    ) -> JobResult<bool> {
+        self.remove_inner(host, guard)
+    }
+}
+
+impl BitwardenBackend {
+    fn remove_inner(
+        &mut self,
+        host: &HostProfile,
+        guard: &vault_hosts::DeleteLocalGuard,
+    ) -> JobResult<bool> {
+        let Some(item_ref) = host.vault() else {
+            return Ok(false);
+        };
+        if item_ref.revision_date.is_empty() {
+            return Err(JobError::Conflict);
         }
-        Ok(())
+        let target_pin = vault_hosts::TransferTargetPin {
+            provider: VaultProvider::Bitwarden,
+            pinned_bw: Some((self.profile_id, self.folder)),
+            pinned_op: None,
+        };
+        block_on(async {
+            let _gate = crate::bitwarden::CLI_GATE.lock().await;
+            // Bitwarden CLI `get item` reads local cipher state; force `bw sync`
+            // immediately before verifying revision and deleting.
+            self.vault.sync().await?;
+            let current = self.vault.get_item(item_ref.item_id).await?;
+            if current.summary().folder_id != self.folder {
+                return Err(JobError::Conflict);
+            }
+            vault_hosts::check_revision(
+                &item_ref.revision_date,
+                current.summary().revision_date.as_deref(),
+            )?;
+            // Complete CLI version verification BEFORE acquiring local locks
+            // and validating live destination, profile, secret digest, and
+            // jump-host dependents.
+            self.vault.require_verified_for_write().await?;
+            let _hold = match vault_hosts::acquire_delete_local_guards(&target_pin, host.id, guard)
+                .await?
+            {
+                vault_hosts::DeleteGuardHold::Adopted => return Ok(false),
+                vault_hosts::DeleteGuardHold::Ready {
+                    _cred_lock,
+                    _hosts_lock,
+                } => (_cred_lock, _hosts_lock),
+            };
+            self.vault.delete_item(item_ref.item_id).await?;
+            Ok::<bool, JobError>(true)
+        })?
     }
 }
 
@@ -154,26 +375,52 @@ pub(super) fn host_item_json(write: &HostWrite, folder: Option<Uuid>) -> Zeroizi
     Zeroizing::new(item.to_string().into_bytes())
 }
 
-/// 1Password through `op`, which waits for the app's own prompt and keeps
-/// its own gate; there is nothing to open first.
-struct OnePasswordBackend;
+/// 1Password through `op`, pinned to the account and vault configured when
+/// the job started so a concurrent settings switch cannot write into another vault.
+struct OnePasswordBackend {
+    pinned: Option<OnePasswordSettings>,
+}
 
 impl VaultBackend for OnePasswordBackend {
-    fn read_password(&mut self, host: &HostProfile) -> JobResult<Option<Zeroizing<String>>> {
-        Ok(block_on(crate::onepassword::login_password(host))??)
+    fn read_password(&mut self, host: &HostProfile) -> JobResult<ReadTransferSecret> {
+        let read = block_on(crate::onepassword::transfer_login_password(
+            self.pinned.as_ref(),
+            host,
+        ))??;
+        Ok(ReadTransferSecret {
+            password: read.password,
+            revision: read.revision,
+            metadata: Some((read.description, read.tags)),
+        })
     }
 
     fn list(&mut self) -> JobResult<Vec<(ItemKey, HostFacts)>> {
-        Ok(block_on(crate::onepassword::list_hosts())??)
+        let items = match self.pinned.as_ref() {
+            Some(pinned) => block_on(crate::onepassword::list_hosts_pinned(pinned))??,
+            None => block_on(crate::onepassword::list_hosts())??,
+        };
+        Ok(items)
     }
 
     fn save(&mut self, write: HostWrite) -> JobResult<(ItemKey, HostFacts)> {
-        Ok(block_on(crate::onepassword::save_item(&write))??)
+        let saved = match self.pinned.as_ref() {
+            Some(pinned) => block_on(crate::onepassword::save_item_pinned(pinned, &write))??,
+            None => block_on(crate::onepassword::save_item(&write))??,
+        };
+        Ok(saved)
     }
 
-    fn remove(&mut self, host: &HostProfile) -> JobResult<()> {
-        block_on(crate::onepassword::archive_item(host))??;
-        Ok(())
+    fn remove_guarded(
+        &mut self,
+        host: &HostProfile,
+        guard: &vault_hosts::DeleteLocalGuard,
+    ) -> JobResult<bool> {
+        let removed = block_on(crate::onepassword::archive_item_guarded(
+            self.pinned.as_ref(),
+            host,
+            guard,
+        ))??;
+        Ok(removed)
     }
 }
 
@@ -198,9 +445,23 @@ impl LiveVaults {
         let result = work(self.backend(provider)?);
         if provider == VaultProvider::OnePassword {
             let status = match &result {
-                Ok(_) | Err(JobError::Conflict | JobError::Problem(_)) => Ok(()),
-                Err(JobError::Remote(error)) => Err(error.code),
-                Err(_) => Err("ONEPASSWORD_UNAVAILABLE"),
+                Ok(_) => Ok(()),
+                Err(error) => match error.inner() {
+                    JobError::Conflict | JobError::Problem(_) | JobError::Preflight(_) => Ok(()),
+                    JobError::Remote(error)
+                        if matches!(
+                            error.code,
+                            "ONEPASSWORD_ITEM_MISSING"
+                                | "ONEPASSWORD_ITEM_CHANGED"
+                                | "ONEPASSWORD_TARGET_CHANGED"
+                                | "ONEPASSWORD_ITEM_MISMATCH"
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    JobError::Remote(error) => Err(error.code),
+                    _ => Err("ONEPASSWORD_UNAVAILABLE"),
+                },
             };
             if self
                 .onepassword_result
@@ -225,10 +486,14 @@ impl LiveVaults {
 }
 
 impl Vaults for LiveVaults {
-    fn read_password(&mut self, host: &HostProfile) -> JobResult<Option<Zeroizing<String>>> {
+    fn read_password(&mut self, host: &HostProfile) -> JobResult<ReadTransferSecret> {
         match host.vault_provider() {
             Some(provider) => self.with_provider(provider, |backend| backend.read_password(host)),
-            None => Ok(None),
+            None => Ok(ReadTransferSecret {
+                password: None,
+                revision: None,
+                metadata: None,
+            }),
         }
     }
 
@@ -241,9 +506,20 @@ impl Vaults for LiveVaults {
     }
 
     fn remove(&mut self, host: &HostProfile) -> JobResult<()> {
+        self.remove_guarded(host, &vault_hosts::DeleteLocalGuard::default())
+            .map(drop)
+    }
+
+    fn remove_guarded(
+        &mut self,
+        host: &HostProfile,
+        guard: &vault_hosts::DeleteLocalGuard,
+    ) -> JobResult<bool> {
         match host.vault_provider() {
-            Some(provider) => self.with_provider(provider, |backend| backend.remove(host)),
-            None => Ok(()),
+            Some(provider) => {
+                self.with_provider(provider, |backend| backend.remove_guarded(host, guard))
+            }
+            None => Ok(false),
         }
     }
 }
@@ -251,6 +527,8 @@ impl Vaults for LiveVaults {
 /// What a worker needs from the window to open the password managers.
 pub(super) struct VaultAccess {
     pub(super) settings: BitwardenSettings,
+    /// Pinned 1Password account/vault settings for this job, if configured.
+    pub(super) onepassword: Option<OnePasswordSettings>,
     /// The Bitwarden session the window holds, if any.
     pub(super) memory: Option<SessionKey>,
     pub(super) max_age: u64,
@@ -269,7 +547,9 @@ impl VaultAccess {
     ) -> Result<JobResult<LiveVaults>, String> {
         let mut vaults = LiveVaults {
             bitwarden: None,
-            onepassword: OnePasswordBackend,
+            onepassword: OnePasswordBackend {
+                pinned: self.onepassword,
+            },
             onepassword_result: None,
         };
         if providers.contains(&VaultProvider::Bitwarden) {
@@ -283,6 +563,7 @@ impl VaultAccess {
                 Ok(vault) => {
                     vaults.bitwarden = Some(BitwardenBackend {
                         vault,
+                        profile_id: account.id(),
                         folder: self.folder,
                     });
                 }
@@ -328,6 +609,9 @@ mod tests {
             password: FieldEdit::Set(Zeroizing::new("pw".to_owned())),
             description: " front door ".to_owned(),
             tags: vec!["prod".to_owned(), "web".to_owned()],
+            preserve_existing_description: false,
+            tag_delta: None,
+            tags_only: false,
             expected_revision: String::new(),
         };
         let folder = Uuid::from_u128(7);
@@ -351,7 +635,7 @@ mod tests {
     fn a_password_manager_the_job_did_not_open_reads_as_locked() {
         let mut vaults = LiveVaults {
             bitwarden: None,
-            onepassword: OnePasswordBackend,
+            onepassword: OnePasswordBackend { pinned: None },
             onepassword_result: None,
         };
         let write = HostWrite {
@@ -364,6 +648,9 @@ mod tests {
             password: FieldEdit::Keep,
             description: String::new(),
             tags: Vec::new(),
+            preserve_existing_description: false,
+            tag_delta: None,
+            tags_only: false,
             expected_revision: String::new(),
         };
         assert!(vaults.save(write).is_err_and(|error| error.is_locked()));
@@ -377,7 +664,7 @@ mod tests {
         assert!(
             vaults
                 .read_password(&local)
-                .is_ok_and(|password| password.is_none())
+                .is_ok_and(|read| read.password.is_none())
         );
         assert!(vaults.remove(&local).is_ok());
     }

@@ -78,6 +78,9 @@ pub struct ItemSummary {
     pub organization_id: Option<Uuid>,
     /// Login username (Login items).
     pub username: Option<String>,
+    /// Whether the Login item currently holds a non-empty password, derived
+    /// during parsing without retaining the password value.
+    pub has_password: bool,
     /// Login URIs as stored; the first `ssh://` or `telnet://` one describes
     /// the host (see [`ItemSummary::host_uri`]).
     pub uris: Vec<String>,
@@ -129,11 +132,57 @@ struct ItemHeader {
     ssh_key: Option<SshKeyHeader>,
 }
 
+fn deserialize_nonempty_secret_presence<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use zeroize::Zeroize;
+
+    struct PresenceVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PresenceVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an optional string")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(false)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(!v.is_empty())
+        }
+
+        fn visit_string<E>(self, mut v: String) -> Result<Self::Value, E> {
+            let present = !v.is_empty();
+            v.zeroize();
+            Ok(present)
+        }
+    }
+
+    deserializer.deserialize_option(PresenceVisitor)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LoginHeader {
     #[serde(default)]
     username: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nonempty_secret_presence")]
+    password: bool,
     #[serde(default)]
     uris: Vec<UriHeader>,
 }
@@ -170,11 +219,12 @@ impl From<ItemHeader> for ItemSummary {
             .ssh_key
             .map(|key| (key.public_key, key.key_fingerprint))
             .unwrap_or_default();
-        let (username, uris) = header
+        let (username, has_password, uris) = header
             .login
             .map(|login| {
                 (
                     login.username,
+                    login.password,
                     login.uris.into_iter().filter_map(|uri| uri.uri).collect(),
                 )
             })
@@ -195,6 +245,7 @@ impl From<ItemHeader> for ItemSummary {
             folder_id: header.folder_id,
             organization_id: header.organization_id,
             username,
+            has_password,
             uris,
             codex_fields,
             public_key,
@@ -241,6 +292,10 @@ pub struct LoginPatch {
     /// Replaces the complete set of `codex-hosts:` text fields; the user's
     /// other custom fields are kept.
     pub codex_fields: Option<BTreeMap<String, String>>,
+    /// Exact-label updates for individual `codex-hosts:<key>` text fields
+    /// (`Some(value)` sets/replaces, `None` removes), leaving every other
+    /// `codex-hosts:*` and user custom field untouched.
+    pub codex_field_updates: Option<BTreeMap<String, Option<String>>>,
 }
 
 impl Default for LoginPatch {
@@ -251,6 +306,7 @@ impl Default for LoginPatch {
             password: FieldEdit::Keep,
             host_uri: None,
             codex_fields: None,
+            codex_field_updates: None,
         }
     }
 }
@@ -436,6 +492,55 @@ impl VaultItem {
                     "type": FIELD_TYPE_TEXT,
                     "linkedId": null,
                 }));
+            }
+        }
+        if let Some(updates) = &patch.codex_field_updates {
+            let fields = object
+                .entry("fields")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            let Value::Array(fields) = fields else {
+                return Err(VaultParseError::UnexpectedShape("a field array"));
+            };
+            for (key, next_value) in updates {
+                let target_name = format!("{CODEX_FIELD_PREFIX}{key}");
+                let mut replaced = false;
+                let mut i = 0;
+                while i < fields.len() {
+                    let matches_exact = fields[i]
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| name == target_name)
+                        && fields[i]
+                            .get("type")
+                            .and_then(Value::as_u64)
+                            .is_none_or(|kind| kind == u64::from(FIELD_TYPE_TEXT));
+                    if !matches_exact {
+                        i += 1;
+                        continue;
+                    }
+                    match next_value {
+                        Some(val) if !replaced => {
+                            if let Some(obj) = fields[i].as_object_mut() {
+                                obj.insert("value".to_owned(), Value::String(val.clone()));
+                            }
+                            replaced = true;
+                            i += 1;
+                        }
+                        _ => {
+                            fields.remove(i);
+                        }
+                    }
+                }
+                if let Some(val) = next_value
+                    && !replaced
+                {
+                    fields.push(serde_json::json!({
+                        "name": target_name,
+                        "value": val,
+                        "type": FIELD_TYPE_TEXT,
+                        "linkedId": null,
+                    }));
+                }
             }
         }
         serde_json::to_vec(&value)
@@ -642,6 +747,29 @@ mod tests {
         .unwrap();
         assert_eq!(added["login"]["uris"][0]["uri"], "ssh://ops@10.0.0.9");
         assert_eq!(added["login"]["uris"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn exact_codex_field_updates_leave_other_prefixed_fields_untouched() {
+        let raw = r#"{"object":"item","id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","type":1,"name":"build-box","folderId":"11111111-1111-1111-1111-111111111111","fields":[{"name":"codex-hosts:owner","value":"ops","type":0,"linkedId":null},{"name":"codex-hosts:description","value":"front door\nsecond line","type":0,"linkedId":null},{"name":"codex-hosts:tags","value":"prod","type":0,"linkedId":null}],"login":{"uris":[{"match":null,"uri":"ssh://deploy@10.0.0.5:22"}],"username":"deploy","password":"pw"},"revisionDate":"2026-11-03T00:00:00.000Z"}"#;
+        let item = VaultItem::parse(Zeroizing::new(raw.as_bytes().to_vec())).unwrap();
+        let patch = LoginPatch {
+            codex_field_updates: Some(BTreeMap::from([(
+                "tags".to_owned(),
+                Some("prod, web".to_owned()),
+            )])),
+            ..LoginPatch::default()
+        };
+        let patched: Value =
+            serde_json::from_slice(&item.apply_login_patch(&patch).unwrap()).unwrap();
+        let fields = patched["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0]["name"], "codex-hosts:owner");
+        assert_eq!(fields[0]["value"], "ops");
+        assert_eq!(fields[1]["name"], "codex-hosts:description");
+        assert_eq!(fields[1]["value"], "front door\nsecond line");
+        assert_eq!(fields[2]["name"], "codex-hosts:tags");
+        assert_eq!(fields[2]["value"], "prod, web");
     }
 
     #[test]

@@ -101,8 +101,8 @@ pub async fn login(
         }
         if let Some(reason) = control.snapshot().stopped {
             return Err(match reason {
-                Stop::Cancelled => BwRunError::Cancelled,
-                Stop::TimedOut => BwRunError::Timeout(timeout),
+                Stop::Cancelled => BwRunError::CancelledBeforeSpawn,
+                Stop::TimedOut => BwRunError::TimeoutBeforeSpawn(timeout),
             }
             .into());
         }
